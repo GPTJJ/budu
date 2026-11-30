@@ -1086,3 +1086,177 @@ test('D11: 上面的判据在状态机层面同样成立 —— D1/D5 都到不�
   for (let i = 0; i < 3; i++) { ok.state.claimable = true; await ok.sync.tick() }
   assert.equal(ok.state.row.status, 'SYNCED')
 })
+
+test('CITY-01: 同城跑腿 upload 使用 logistics_type=2，严禁传 express_company/tracking_no/contact', async () => {
+  const { LOGISTICS_TYPE_CITY } = await import('../server/wechat-shipping-info.js')
+  const { buildCityItemDesc } = await import('../server/online-wechat-shipping-sync.js')
+
+  assert.equal(LOGISTICS_TYPE_CITY, 2)
+  const descNoTracking = buildCityItemDesc('72%黑巧克力*2', '美团跑腿', '')
+  assert.equal(descNoTracking, '美团跑腿 - 72%黑巧克力*2')
+  const descWithTracking = buildCityItemDesc('72%黑巧克力*2', '闪送', 'SS12345')
+  assert.equal(descWithTracking, '闪送(SS12345) - 72%黑巧克力*2')
+
+  const longDesc = buildCityItemDesc('手工黑巧克力礼盒装限定款'.repeat(5), '美团跑腿', 'MT99999999')
+  assert.ok(Buffer.byteLength(longDesc, 'utf8') <= 120)
+  assert.ok(longDesc.endsWith('...'))
+
+  const { shipping, calls } = client()
+  const res = await shipping.upload({
+    method: 'CITY',
+    fulfillmentType: 'city',
+    logisticsType: 2,
+    transactionId: TRANSACTION,
+    openid: 'oBuyerOpenId123456',
+    itemDesc: descNoTracking,
+    uploadTime: new Date('2026-11-30T07:50:00.123Z'),
+  })
+  assert.equal(res.status, 'ACCEPTED')
+  const up = uploadCalls(calls)
+  assert.equal(up.length, 1)
+  const capturedBody = up[0].body
+  assert.equal(capturedBody.logistics_type, 2)
+  assert.equal(capturedBody.shipping_list.length, 1)
+  assert.deepEqual(capturedBody.shipping_list[0], { item_desc: '美团跑腿 - 72%黑巧克力*2' })
+  assert.equal('express_company' in capturedBody.shipping_list[0], false)
+  assert.equal('tracking_no' in capturedBody.shipping_list[0], false)
+  assert.equal('contact' in capturedBody.shipping_list[0], false)
+  assert.match(capturedBody.upload_time, /\+08:00$/)
+})
+
+test('CITY-02: 同城跑腿全状态机 register → upload(logistics_type=2) → verify → SYNCED（空单号与带单号）', async () => {
+  for (const cityTrackingNo of [null, 'SS2026113001']) {
+    let traceRead = false
+    const auth = {
+      id: 'auth-city-1',
+      settlementId: SETTLEMENT,
+      method: 'DELIVERY',
+      fulfillmentType: 'city',
+      deliveryProvider: '闪送',
+      carrierCode: null,
+      trackingNo: cityTrackingNo,
+      createdAt: SHIPPED_AT,
+    }
+    const { sync, state, calls } = service({
+      authorization: auth,
+      trace: { get receiverPhone() { traceRead = true; return '13800138000' } },
+    }, {
+      verify: {
+        errcode: 0,
+        order: {
+          order_state: 2,
+          shipping: {
+            logistics_type: 2,
+            finish_shipping: true,
+            shipping_list: [],
+          },
+        },
+      },
+    })
+
+    const reg = await sync.register({ settlementId: SETTLEMENT })
+    assert.equal(reg.status, 'PENDING_UPLOAD')
+    assert.equal(state.row.logisticsType, 2)
+    assert.equal(state.row.deliveryId, null)
+    assert.equal(state.row.trackingNo, null)
+
+    await sync.tick()
+    assert.equal(state.row.status, 'PENDING_VERIFY')
+    state.claimable = true
+    await sync.tick()
+    assert.equal(state.row.status, 'SYNCED')
+    assert.equal(traceRead, false, '同城跑腿不得读取 OnlineLogisticsTrace')
+    const uploadCall = calls.find(c => c.url.includes('upload_shipping_info'))
+    assert.ok(uploadCall)
+    assert.equal(uploadCall.body.logistics_type, 2)
+    assert.equal(uploadCall.body.shipping_list[0].express_company, undefined)
+    assert.equal(uploadCall.body.shipping_list[0].tracking_no, undefined)
+    assert.equal(
+      uploadCall.body.shipping_list[0].item_desc,
+      cityTrackingNo ? `闪送(${cityTrackingNo}) - 92%生巧克力*1` : '闪送 - 92%生巧克力*1',
+    )
+  }
+})
+
+test('CITY-03: createOnlineFulfillment.authorize 支持 fulfillmentType=city 空单号与渠道校验', async () => {
+  const { createOnlineFulfillment } = await import('../server/online-fulfillment.js')
+  let createdAuth = null
+  const fakePrisma = {
+    async $transaction(fn) {
+      return fn({
+        $executeRaw: async () => 1,
+        $queryRaw: async () => [],
+        onlineSettlement: {
+          async findUnique() {
+            return {
+              id: SETTLEMENT,
+              status: 'PAID',
+              paidAt: SHIPPED_AT,
+              cancelledAt: null,
+              version: 1,
+              quoteId: 'quote-1',
+              tenders: [{ type: 'WECHAT', amountCents: 10000, status: 'SUCCEEDED' }],
+              compensations: [],
+              refunds: [],
+              quote: { id: 'quote-1', fulfillmentMethod: 'DELIVERY' },
+            }
+          },
+        },
+        onlineCheckoutQuote: {
+          async findUnique() {
+            return {
+              id: 'quote-1',
+              snapshot: { fulfillment: 'DELIVERY' },
+            }
+          },
+        },
+        onlineRefund: {
+          async count() {
+            return 0
+          },
+        },
+        onlineFulfillmentAuthorization: {
+          async findUnique() {
+            return createdAuth
+          },
+          async create({ data }) {
+            createdAuth = { id: 'auth-city-created', createdAt: SHIPPED_AT, ...data }
+            return createdAuth
+          },
+        },
+      })
+    },
+  }
+
+  const fulfillment = createOnlineFulfillment(fakePrisma, {
+    authorize: async () => ({ actorId: 'merchant-1' }),
+  })
+  // 缺少配送渠道 → 400
+  await assert.rejects(
+    () => fulfillment.authorize({
+      requestKey: 'fulfill-city-req-001',
+      settlementId: SETTLEMENT,
+      actorId: 'merchant-1',
+      fulfillmentType: 'city',
+      deliveryProvider: '',
+      trackingNo: '',
+    }),
+    err => err.status === 400,
+  )
+
+  // 正常同城跑腿（空单号）→ 授权成功
+  const res = await fulfillment.authorize({
+    requestKey: 'fulfill-city-req-002',
+    settlementId: SETTLEMENT,
+    actorId: 'merchant-1',
+    fulfillmentType: 'city',
+    deliveryProvider: '美团跑腿',
+    trackingNo: '',
+  })
+  assert.equal(res.method, 'DELIVERY')
+  assert.equal(res.fulfillmentType, 'city')
+  assert.equal(res.deliveryProvider, '美团跑腿')
+  assert.equal(res.carrierCode, null)
+  assert.equal(res.trackingNo, null)
+  assert.ok(res.authorizedAt)
+})

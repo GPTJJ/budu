@@ -66,11 +66,11 @@ export function createOnlineMerchantRouter({ db, gatewayConfig, logistics = null
   }))
   router.post('/fulfill', handle(async (body, actor, s) => {
     const receipt = await fulfillment.authorize({ settlementId: s.id, actor, requestKey: body.requestKey,
-      method: body.method, carrierCode: body.carrierCode, trackingNo: body.trackingNo })
+      fulfillmentType: body.fulfillmentType, method: body.method,
+      carrierCode: body.carrierCode ?? body.expressCompany, deliveryProvider: body.deliveryProvider, trackingNo: body.trackingNo })
     // 微信「发货信息管理」同步的接入点：履约事实已经 durable，这里只做一次幂等
     // 登记（一行 INSERT），真正的微信调用交给后台 worker。
-    // DELIVERY 与 PICKUP 都登记：官方支持 logistics_type=4「用户自提」，
-    // 商家「确认取货」同样需要在微信侧录入发货信息，否则这笔资金永远不能结算。
+    // DELIVERY（express=1 / city=2）与 PICKUP（4）均登记。
     // 绝不 gate、绝不抛出、绝不改返回：微信同步失败不得变成商家眼里的「发货/取货失败」。
     if (shippingSync) {
       try {
@@ -81,9 +81,17 @@ export function createOnlineMerchantRouter({ db, gatewayConfig, logistics = null
           String((error && error.message) || error).slice(0, 80))
       }
     }
-    return { authorizationId: receipt.id, settlementId: s.id, requestKey: receipt.requestKey,
-      status: receipt.method === 'DELIVERY' ? 'SHIPPED' : 'PICKED_UP', carrier: receipt.carrierCode,
-      trackingNo: receipt.trackingNo, shippedAt: receipt.authorizedAt.toISOString() }
+    return {
+      authorizationId: receipt.id,
+      settlementId: s.id,
+      requestKey: receipt.requestKey,
+      status: receipt.method === 'DELIVERY' ? 'SHIPPED' : 'PICKED_UP',
+      fulfillmentType: receipt.fulfillmentType || (receipt.method === 'PICKUP' ? 'pickup' : 'express'),
+      carrier: receipt.carrierCode,
+      deliveryProvider: receipt.deliveryProvider ?? null,
+      trackingNo: receipt.trackingNo,
+      shippedAt: receipt.authorizedAt.toISOString(),
+    }
   }))
   // WeChat logistics reporting, deliberately separate from /fulfill: the
   // shipment is already committed before this is called, and a failure here is

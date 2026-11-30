@@ -33,7 +33,7 @@
 import crypto from 'node:crypto'
 import { httpError } from './pos-core.js'
 import { resolveShippingDeliveryId, shippingCarrierRequiresContact } from './wechat-delivery-codes.js'
-import { toWechatReceiverContact, LOGISTICS_TYPE_EXPRESS, LOGISTICS_TYPE_SELF_PICKUP } from './wechat-shipping-info.js'
+import { toWechatReceiverContact, LOGISTICS_TYPE_EXPRESS, LOGISTICS_TYPE_CITY, LOGISTICS_TYPE_SELF_PICKUP } from './wechat-shipping-info.js'
 
 const hash = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const MAX_ATTEMPTS = 12
@@ -57,6 +57,22 @@ function cleanText(value, max) {
  * 微信强制 item_desc 非空；过长的商品名要**截断**而不是整条丢弃，否则一笔正常
  * 发货会因为商品名太长而永远无法同步。控制字符仍然拒绝。
  */
+function truncateUtf8Bytes(value, maxBytes) {
+  const source = String(value == null ? '' : value)
+  if (Buffer.byteLength(source, 'utf8') <= maxBytes) return source
+  const ellipsis = maxBytes > 3 ? '...' : ''
+  const limit = maxBytes - Buffer.byteLength(ellipsis, 'utf8')
+  let out = ''
+  let used = 0
+  for (const ch of source) {
+    const size = Buffer.byteLength(ch, 'utf8')
+    if (used + size > limit) break
+    out += ch
+    used += size
+  }
+  return `${out}${ellipsis}`
+}
+
 export function buildItemDesc(lines) {
   if (!Array.isArray(lines)) return ''
   const parts = []
@@ -68,7 +84,16 @@ export function buildItemDesc(lines) {
   }
   const joined = parts.join('; ')
   if (!joined) return ''
-  return joined.length <= ITEM_DESC_MAX ? joined : `${joined.slice(0, ITEM_DESC_MAX - 3)}...`
+  return Buffer.byteLength(joined, 'utf8') <= ITEM_DESC_MAX ? joined : truncateUtf8Bytes(joined, ITEM_DESC_MAX)
+}
+
+export function buildCityItemDesc(baseDesc, deliveryProvider, trackingNo) {
+  const goods = cleanText(baseDesc, 500)
+  const provider = cleanText(deliveryProvider, 80)
+  if (!goods || !provider) return ''
+  const no = cleanText(trackingNo, 80)
+  const full = `${provider}${no ? `(${no})` : ''} - ${goods}`
+  return truncateUtf8Bytes(full, ITEM_DESC_MAX)
 }
 
 /**
@@ -102,6 +127,7 @@ export function createOnlineWechatShippingSync(prisma, { shipping, appId, batchS
 
       const method = authorization.method
       if (method !== 'DELIVERY' && method !== 'PICKUP') throw httpError('履约方式无效', 409)
+      const fulfillmentType = authorization.fulfillmentType || (method === 'PICKUP' ? 'pickup' : 'express')
 
       const uploadTime = authorization.createdAt instanceof Date
         ? authorization.createdAt
@@ -110,18 +136,29 @@ export function createOnlineWechatShippingSync(prisma, { shipping, appId, batchS
       let logisticsType = LOGISTICS_TYPE_SELF_PICKUP
       let deliveryId = null
       let trackingNo = null
-      if (method === 'DELIVERY') {
-        logisticsType = LOGISTICS_TYPE_EXPRESS
-        trackingNo = cleanText(authorization.trackingNo, 128)
-        if (!trackingNo) throw httpError('该订单缺少运单号', 409)
-        const tracked = resolveShippingDeliveryId(authorization.carrierCode)
-        // 映射不到就保持 null；绝不用 'UNMAPPED_…' 这类串冒充微信 delivery_id。
-        deliveryId = tracked ? tracked.deliveryId : null
+      let fingerprint
+      if (fulfillmentType === 'city') {
+        const provider = cleanText(authorization.deliveryProvider, 80)
+        if (!provider) throw httpError('该订单缺少同城配送渠道', 409)
+        const cityTrackingNo = cleanText(authorization.trackingNo, 80) || null
+        logisticsType = LOGISTICS_TYPE_CITY
+        fingerprint = hash({
+          method, fulfillmentType: 'city', logisticsType, deliveryProvider: provider,
+          cityTrackingNo, uploadTime: uploadTime.toISOString(),
+        })
+      } else {
+        if (method === 'DELIVERY') {
+          logisticsType = LOGISTICS_TYPE_EXPRESS
+          trackingNo = cleanText(authorization.trackingNo, 128)
+          if (!trackingNo) throw httpError('该订单缺少运单号', 409)
+          const tracked = resolveShippingDeliveryId(authorization.carrierCode)
+          // 映射不到就保持 null；绝不用 'UNMAPPED_…' 这类串冒充微信 delivery_id。
+          deliveryId = tracked ? tracked.deliveryId : null
+        }
+        // 指纹含 method：DELIVERY 与 PICKUP 是两份不同的发货信息，绝不能被当成同一个
+        // payload 互相覆盖。
+        fingerprint = hash({ method, logisticsType, deliveryId, trackingNo, uploadTime: uploadTime.toISOString() })
       }
-
-      // 指纹含 method：DELIVERY 与 PICKUP 是两份不同的发货信息，绝不能被当成同一个
-      // payload 互相覆盖。
-      const fingerprint = hash({ method, logisticsType, deliveryId, trackingNo, uploadTime: uploadTime.toISOString() })
 
       const existing = await tx.onlineWechatShippingSync.findUnique({ where: { settlementId } })
       if (existing) {
@@ -131,7 +168,7 @@ export function createOnlineWechatShippingSync(prisma, { shipping, appId, batchS
         return presentation(existing)
       }
 
-      const unmapped = method === 'DELIVERY' && deliveryId === null
+      const unmapped = method === 'DELIVERY' && logisticsType === LOGISTICS_TYPE_EXPRESS && deliveryId === null
       const created = await tx.onlineWechatShippingSync.create({ data: {
         id: 'owss-' + hash(settlementId),
         settlementId,
@@ -296,15 +333,16 @@ export function createOnlineWechatShippingSync(prisma, { shipping, appId, batchS
 
     const authorization = await prisma.onlineFulfillmentAuthorization.findUnique({
       where: { settlementId: row.settlement_id },
-      select: { id: true, method: true, trackingNo: true },
+      select: { id: true, method: true, fulfillmentType: true, deliveryProvider: true, trackingNo: true },
     })
     if (!authorization || authorization.id !== row.authorization_id
       || authorization.method !== row.method) {
       await settle(row, { status: 'FAILED', error: 'SHIPPING_AUTHORIZATION_MISMATCH' })
       return { status: 'FAILED' }
     }
-    // 只有快递才需要运单号；自提没有也不需要。
-    if (row.method === 'DELIVERY' && !authorization.trackingNo) {
+    const isCity = Number(row.logistics_type) === LOGISTICS_TYPE_CITY
+    // 只有标准快递才需要运单号；同城跑腿与自提不强制运单号。
+    if (row.method === 'DELIVERY' && !isCity && !authorization.trackingNo) {
       await settle(row, { status: 'FAILED', error: 'SHIPPING_AUTHORIZATION_MISMATCH' })
       return { status: 'FAILED' }
     }
@@ -312,22 +350,18 @@ export function createOnlineWechatShippingSync(prisma, { shipping, appId, batchS
     const quote = await prisma.onlineCheckoutQuote.findUnique({
       where: { id: settlement.quoteId }, select: { snapshot: true },
     })
-    const itemDesc = buildItemDesc(quote?.snapshot?.lines)
+    const baseItemDesc = buildItemDesc(quote?.snapshot?.lines)
+    const itemDesc = isCity
+      ? buildCityItemDesc(baseItemDesc, authorization.deliveryProvider, authorization.trackingNo)
+      : baseItemDesc
     if (!itemDesc) {
-      await settle(row, { status: 'FAILED', error: 'SHIPPING_ITEM_DESC_MISSING' })
+      await settle(row, { status: 'FAILED', error: isCity ? 'SHIPPING_CITY_ITEM_DESC_MISSING' : 'SHIPPING_ITEM_DESC_MISSING' })
       return { status: 'FAILED' }
     }
 
-    // 顺丰要求联系方式（官方：「当发货的物流公司为顺丰时，联系方式为必填」）。
-    // 来源是与 trace_waybill 共享的既有边缘事实（同一笔发货），**只读、不写**，
-    // 数据库里的 receiverPhone 保持原值；掩码只在发给微信的 payload 构建阶段发生。
-    // 两种情况必须区分开：
-    //   - 号码还没到（空）      → 可重试，等它出现，绝不编造
-    //   - 号码存在但不可掩码    → 永久性数据问题，fail closed 且不调用微信
-    // 只有快递 + 顺丰才需要联系方式，而且它来自与 trace_waybill 共享的既有边缘事实。
-    // 自提一律**不读** OnlineLogisticsTrace（显式按 method 短路，不依赖 delivery_id 的取值）。
+    // 只有标准快递 + 顺丰才需要联系方式；同城跑腿与自提一律不读 OnlineLogisticsTrace。
     let receiverContact = ''
-    if (row.method === 'DELIVERY' && shippingCarrierRequiresContact(row.delivery_id)) {
+    if (row.method === 'DELIVERY' && !isCity && shippingCarrierRequiresContact(row.delivery_id)) {
       const trace = await prisma.onlineLogisticsTrace.findUnique({
         where: { settlementId: row.settlement_id }, select: { receiverPhone: true },
       })
@@ -349,7 +383,9 @@ export function createOnlineWechatShippingSync(prisma, { shipping, appId, batchS
 
     const verifyNow = async () => {
       const outcome = await shipping.verify({
-        method: row.method, transactionId: tender.providerTransactionId,
+        method: isCity ? 'CITY' : row.method,
+        logisticsType: Number(row.logistics_type),
+        transactionId: tender.providerTransactionId,
         trackingNo: row.tracking_no, deliveryId: row.delivery_id,
       })
       if (outcome.status === 'SHIPPED') { await settle(row, { status: 'SYNCED' }); return { status: 'SYNCED' } }
@@ -389,7 +425,8 @@ export function createOnlineWechatShippingSync(prisma, { shipping, appId, batchS
     }
 
     const outcome = await shipping.upload({
-      method: row.method,
+      method: isCity ? 'CITY' : row.method,
+      logisticsType: Number(row.logistics_type),
       transactionId: tender.providerTransactionId,
       openid: identity.openId,
       deliveryId: row.delivery_id,

@@ -2731,7 +2731,9 @@ model OnlineFulfillmentAuthorization {
   requestKey         String           @map("request_key")
   requestFingerprint String           @map("request_fingerprint")
   method             String
+  fulfillmentType    String?          @map("fulfillment_type")
   carrierCode        String?          @map("carrier_code")
+  deliveryProvider   String?          @map("delivery_provider")
   trackingNo         String?          @map("tracking_no")
   actorId            String           @map("actor_id")
   settlementVersion  Int              @map("settlement_version")

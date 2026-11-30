@@ -36,6 +36,7 @@ import { shippingCarrierRequiresContact } from './wechat-delivery-codes.js'
  * 我们只用 1 与 4；2/3 不在 BUDU 的业务里。这是该枚举的**唯一**权威定义处。
  */
 export const LOGISTICS_TYPE_EXPRESS = 1
+export const LOGISTICS_TYPE_CITY = 2
 export const LOGISTICS_TYPE_SELF_PICKUP = 4
 
 const UPLOAD_ENDPOINT = 'https://api.weixin.qq.com/wxa/sec/order/upload_shipping_info'
@@ -201,15 +202,18 @@ export function createWechatShippingInfo({ config, fetchImpl = fetch, now = Date
    *     delivery_mode 只能是 1：官方注意事项 5 明确「分拆发货仅支持使用物流快递发货」。
    */
   function buildUpload(input) {
-    const method = input?.method === 'PICKUP' ? 'PICKUP' : 'DELIVERY'
+    const isCity = Number(input?.logisticsType) === LOGISTICS_TYPE_CITY
+      || input?.fulfillmentType === 'city'
+      || input?.method === 'CITY'
+    const method = isCity ? 'CITY' : (input?.method === 'PICKUP' ? 'PICKUP' : 'DELIVERY')
     const transactionId = text(input?.transactionId, 64)
     const openid = text(input?.openid, 128)
     const itemDesc = text(input?.itemDesc, 120)
     const uploadTime = toWechatUploadTime(input?.uploadTime)
 
-    // Every one of these is a WeChat-mandatory field for BOTH modes. Refusing locally
+    // Every one of these is a WeChat-mandatory field for ALL modes. Refusing locally
     // is better than letting WeChat reject the shipment and burn the one re-ship chance.
-    if (!transactionId || !openid || !itemDesc || !uploadTime) return null
+    if (!transactionId || !openid || !itemDesc || Buffer.byteLength(itemDesc, 'utf8') > 120 || !uploadTime) return null
 
     if (method === 'PICKUP') {
       return {
@@ -217,6 +221,18 @@ export function createWechatShippingInfo({ config, fetchImpl = fetch, now = Date
         logistics_type: LOGISTICS_TYPE_SELF_PICKUP,
         delivery_mode: DELIVERY_MODE_UNIFIED,
         // 自提也必须有 shipping_list（官方：必填，多重性 [1,15]），但条目里只有商品描述。
+        shipping_list: [{ item_desc: itemDesc }],
+        upload_time: uploadTime,
+        payer: { openid },
+      }
+    }
+
+    if (method === 'CITY') {
+      return {
+        order_key: { order_number_type: 2, transaction_id: transactionId },
+        logistics_type: LOGISTICS_TYPE_CITY,
+        delivery_mode: DELIVERY_MODE_UNIFIED,
+        // 同城配送：禁止传 express_company / tracking_no / contact，仅传 item_desc。
         shipping_list: [{ item_desc: itemDesc }],
         upload_time: uploadTime,
         payer: { openid },
@@ -290,11 +306,12 @@ export function createWechatShippingInfo({ config, fetchImpl = fetch, now = Date
      *   `SHIPPED` is the only value that may drive the sync to SYNCED: it means
      *   WeChat itself lists this tracking number for this order.
      */
-    async verify({ transactionId, method, trackingNo, deliveryId }) {
+    async verify({ transactionId, method, logisticsType: expectedLogisticsType, trackingNo, deliveryId }) {
       const txn = text(transactionId, 64)
-      const mode = method === 'PICKUP' ? 'PICKUP' : 'DELIVERY'
+      const isCity = Number(expectedLogisticsType) === LOGISTICS_TYPE_CITY || method === 'CITY'
+      const mode = isCity ? 'CITY' : (method === 'PICKUP' ? 'PICKUP' : 'DELIVERY')
       const waybill = mode === 'DELIVERY' ? text(trackingNo, 128) : ''
-      // 快递没有运单号就谈不上核实；自提不看运单号。
+      // 快递没有运单号就谈不上核实；同城跑腿与自提不看运单号。
       if (!txn) return { status: 'FAILED', code: 0 }
       if (mode === 'DELIVERY' && !waybill) return { status: 'FAILED', code: 0 }
 
@@ -317,13 +334,9 @@ export function createWechatShippingInfo({ config, fetchImpl = fetch, now = Date
       const logisticsType = Number(shipping.logistics_type)
       const list = Array.isArray(shipping.shipping_list) ? shipping.shipping_list : []
 
-      if (mode === 'PICKUP') {
-        // 自提无法用运单号判断，只能按官方 get_order 契约确认：
-        //   1. 微信记录的 logistics_type 确实 = 4（用户自提）
-        //   2. order_state 已进入发货后的合法状态
-        //   3. 官方 finish_shipping（是否已完成全部发货）为 true
-        if (logisticsType !== LOGISTICS_TYPE_SELF_PICKUP) {
-          // 微信已发货，但不是「用户自提」—— 绝不声称 SYNCED。
+      if (mode === 'PICKUP' || mode === 'CITY') {
+        const targetType = mode === 'CITY' ? LOGISTICS_TYPE_CITY : LOGISTICS_TYPE_SELF_PICKUP
+        if (logisticsType !== targetType) {
           return ORDER_STATE_SHIPPED.has(state) ? { status: 'MISMATCH', code: 0 } : { status: 'PENDING', code: 0 }
         }
         if (!ORDER_STATE_SHIPPED.has(state)) return { status: 'PENDING', code: 0 }
