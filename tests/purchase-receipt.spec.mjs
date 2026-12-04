@@ -838,3 +838,132 @@ test('retired old purchase entry is absent and its API cannot return history', a
   }
   await snap(page, 'old-entry-removed', testInfo);
 });
+
+async function createMaterial(page, body) {
+  const r = await page.request.post('/api/v2/transfer-master-items', { data: body });
+  const d = await r.json();
+  expect(r.status(), JSON.stringify(d)).toBe(201);
+  return d.item;
+}
+
+test('绑定商品改名后，供应商卡片与采购备单弹窗自动同步最新名称且不丢失', async ({ page }) => {
+  await visit(page);
+  const createdItem = await createMaterial(page, {
+    category: 'material',
+    name: 'balls 礼盒手提袋',
+    enabled: true,
+    sortOrder: 0,
+    salePriceCents: '10',
+    costPriceCents: '10',
+    unit: '个'
+  });
+  const matId = createdItem.id;
+  await api(page, '/procurement/items/' + matId + '/purchase-purpose', {
+    requestKey: randomUUID(),
+    version: createdItem.version,
+    purchaseEnabled: true
+  }, 'PATCH');
+  const supplierRes = await api(page, '/procurement/suppliers', {
+    requestKey: randomUUID(),
+    name: '天津工厂改名验证供应商',
+    productIds: [matId]
+  });
+  const supplierId = supplierRes.supplier.id;
+
+  // 在商品中心（物料 CRUD 接口）修改商品名称，模拟空格/连字符/括号调整
+  const latestMat = (await api(page, '/transfer-master-items?category=material')).rows.find(x => x.id === matId);
+  const renamedName = 'balls -礼盒手提袋（新款）';
+  await api(page, '/transfer-master-items/' + matId, {
+    category: 'material',
+    name: renamedName,
+    enabled: true,
+    sortOrder: latestMat.sortOrder,
+    salePriceCents: latestMat.salePriceCents || '10',
+    unit: latestMat.unit || '个',
+    version: latestMat.version
+  }, 'PUT');
+
+  // 刷新采购入库页面，验证供应商卡片与采购备单弹窗均自动更新为新名称且不丢失
+  await visit(page);
+  await page.getByRole('button', { name: '采购供应商', exact: true }).click();
+  const card = page.locator('article').filter({ hasText: '天津工厂改名验证供应商' });
+  await expect(card).toContainText(renamedName);
+
+  await page.getByRole('button', { name: '采购单', exact: true }).click();
+  await page.getByRole('button', { name: '新建备单', exact: true }).click();
+  await page.getByLabel('采购供应商', { exact: true }).selectOption(supplierId);
+  await expect(page.getByRole('dialog').getByText(renamedName, { exact: true })).toBeVisible();
+  await expect(page.getByRole('dialog')).toContainText('SKU ' + latestMat.sku);
+  await page.getByLabel('收货门店', { exact: true }).selectOption('synth-1');
+  await quantity(page, 1).fill('50');
+  await unit(page, 1).fill('个');
+  const { payload } = await saveAndCapture(page);
+  expect(payload.content.items).toEqual([{ itemId: matId, quantity: '50', unit: '个' }]);
+});
+
+test('已绑定但停用采购用途的商品在卡片与备单明确提示，维护供应商可解除勾选不死锁', async ({ page }) => {
+  await visit(page);
+  const m1 = await createMaterial(page, {
+    category: 'material',
+    name: '死锁验证正常物料',
+    enabled: true,
+    sortOrder: 0,
+    salePriceCents: '10',
+    costPriceCents: '10',
+    unit: '个'
+  });
+  const m2 = await createMaterial(page, {
+    category: 'material',
+    name: '死锁验证停用物料',
+    enabled: true,
+    sortOrder: 0,
+    salePriceCents: '10',
+    costPriceCents: '10',
+    unit: '个'
+  });
+  await api(page, '/procurement/items/' + m1.id + '/purchase-purpose', {
+    requestKey: randomUUID(),
+    version: m1.version,
+    purchaseEnabled: true
+  }, 'PATCH');
+  const m2Enabled = (await api(page, '/procurement/items/' + m2.id + '/purchase-purpose', {
+    requestKey: randomUUID(),
+    version: m2.version,
+    purchaseEnabled: true
+  }, 'PATCH')).item;
+  const supplierRes = await api(page, '/procurement/suppliers', {
+    requestKey: randomUUID(),
+    name: '停用解除验证供应商',
+    productIds: [m1.id, m2.id]
+  });
+  const supplierId = supplierRes.supplier.id;
+
+  // 关闭 m2 的“可用于采购”
+  await api(page, '/procurement/items/' + m2.id + '/purchase-purpose', {
+    requestKey: randomUUID(),
+    version: m2Enabled.version + 1,
+    purchaseEnabled: false
+  }, 'PATCH');
+
+  await visit(page);
+  // 1. 采购备单弹窗展示启用的 m1，并对已绑定但未开启采购的 m2 给出明确提示
+  await page.getByRole('button', { name: '新建备单', exact: true }).click();
+  await page.getByLabel('采购供应商', { exact: true }).selectOption(supplierId);
+  await expect(page.getByRole('dialog').getByText('死锁验证正常物料', { exact: true })).toBeVisible();
+  await expect(page.getByRole('dialog')).toContainText('死锁验证停用物料');
+  await expect(page.getByRole('dialog')).toContainText('未开启“可用于采购”');
+  await page.getByRole('dialog').getByRole('button', { name: '关闭', exact: true }).click();
+
+  // 2. 采购供应商卡片明确区分支撑，进入维护供应商可看到停用项并一键取消勾选后成功保存
+  await page.getByRole('button', { name: '采购供应商', exact: true }).click();
+  const card = page.locator('article').filter({ hasText: '停用解除验证供应商' });
+  await expect(card).toContainText('死锁验证正常物料');
+  await expect(card).toContainText('另有 1 项已绑定商品未开启“可用于采购”');
+  await card.getByRole('button', { name: '维护供应商', exact: true }).click();
+  await expect(page.getByLabel('绑定死锁验证停用物料', { exact: true })).toBeChecked();
+  await page.getByRole('button', { name: '取消勾选全部未启用项', exact: true }).click();
+  await expect(page.getByLabel('绑定死锁验证停用物料', { exact: true })).not.toBeChecked();
+  await page.getByRole('button', { name: '保存采购供应商', exact: true }).click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(card).not.toContainText('未开启“可用于采购”');
+});

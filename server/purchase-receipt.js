@@ -736,6 +736,7 @@ purchaseReceiptRouter.get('/procurement/items', wrap(async req => {
       select: {
         id: true,
         name: true,
+        sku: true,
         category: true,
         purchaseEnabled: true,
         procurementSupplierId: true,
@@ -743,8 +744,7 @@ purchaseReceiptRouter.get('/procurement/items', wrap(async req => {
       },
       orderBy: {
         name: 'asc'
-      },
-      take: 1000
+      }
     })
   };
 }));
@@ -789,7 +789,12 @@ purchaseReceiptRouter.get('/procurement/suppliers', wrap(async req => {
           select: {
             id: true,
             name: true,
+            sku: true,
+            category: true,
             purchaseEnabled: true
+          },
+          orderBy: {
+            name: 'asc'
           }
         }
       },
@@ -809,7 +814,8 @@ purchaseReceiptRouter.get('/procurement/suppliers/:id/products', wrap(async req 
       },
       select: {
         id: true,
-        name: true
+        name: true,
+        sku: true
       },
       orderBy: {
         name: 'asc'
@@ -837,11 +843,36 @@ async function saveSupplier(req, update) {
     };
     const name = String(req.body.name || '').trim();
     if (!name || name.length > 50) throw fail('供应商名称应为1–50字');
-    const productIds = req.body.productIds;
-    if (!Array.isArray(productIds) || productIds.length > 1000 || new Set(productIds).size !== productIds.length) throw fail('绑定商品不正确');
+    const hasProductIds = req.body.productIds !== undefined;
+    const hasProductSkus = req.body.productSkus !== undefined;
     const supplierId = update ? req.params.id : id('ps');
     // Common advisory lock prevents binding paths from taking item sets out of order.
     await tx.$queryRawUnsafe("SELECT true AS locked FROM pg_advisory_xact_lock(hashtextextended('procurement-binding',0))");
+    let productIds;
+    if (hasProductIds) {
+      if (!Array.isArray(req.body.productIds) || req.body.productIds.some(x => typeof x !== 'string' || !x.trim()) || req.body.productIds.length > 1000 || new Set(req.body.productIds).size !== req.body.productIds.length) throw fail('绑定商品不正确');
+      productIds = req.body.productIds;
+    } else if (hasProductSkus) {
+      const skus = req.body.productSkus;
+      if (!Array.isArray(skus) || skus.some(x => typeof x !== 'string' || !x.trim()) || skus.length > 1000 || new Set(skus).size !== skus.length) throw fail('绑定商品 SKU 不正确');
+      const matched = skus.length ? await tx.inventoryItem.findMany({
+        where: {
+          sku: {
+            in: skus
+          }
+        },
+        select: {
+          id: true,
+          sku: true
+        }
+      }) : [];
+      const bySku = new Map(matched.map(x => [x.sku, x.id]));
+      const missing = skus.filter(s => !bySku.has(s));
+      if (missing.length) throw fail('商品 SKU 不存在：' + missing.join('、'), 404);
+      productIds = skus.map(s => bySku.get(s));
+    } else {
+      throw fail('绑定商品不正确');
+    }
     const oldProducts = update ? await tx.inventoryItem.findMany({
       where: {
         procurementSupplierId: supplierId

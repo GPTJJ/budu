@@ -49,6 +49,7 @@ export default function PurchaseReceiptPage({
     [history, setHistory] = useState([]),
     [draft, setDraft] = useState(null),
     [supplier, setSupplier] = useState(null),
+    [supplierProductSearch, setSupplierProductSearch] = useState(''),
     [receipt, setReceipt] = useState(null),
     [action, setAction] = useState(null),
     [reason, setReason] = useState(''),
@@ -163,14 +164,21 @@ export default function PurchaseReceiptPage({
     await refresh(d.order.id);
     setNotice('采购清单已保存；实际微信下单后再标记');
   });
+  const productById = new Map(products.map(p => [p.id, p]));
   const activeSupplierProducts = draft ? products.filter(p => p.purchaseEnabled && p.procurementSupplierId === draft.content.supplierId) : [];
   const activeSupplierProductIds = new Set(activeSupplierProducts.map(p => p.id));
   const staleDraftItems = draft ? draft.content.items.filter(x => !activeSupplierProductIds.has(x.itemId)) : [];
-  const draftProducts = [...new Map([...activeSupplierProducts, ...staleDraftItems.map(x => ({
-    id: x.itemId,
-    name: products.find(p => p.id === x.itemId)?.name || x.productNameSnapshot || '历史商品',
-    stale: true
-  }))].map(p => [p.id, p])).values()];
+  const staleDraftItemIds = new Set(staleDraftItems.map(x => x.itemId));
+  const disabledSupplierProducts = draft && draft.content.supplierId ? products.filter(p => !p.purchaseEnabled && p.procurementSupplierId === draft.content.supplierId && !staleDraftItemIds.has(p.id)) : [];
+  const draftProducts = [...new Map([...activeSupplierProducts, ...staleDraftItems.map(x => {
+    const current = productById.get(x.itemId);
+    return {
+      id: x.itemId,
+      name: current?.name || x.productNameSnapshot || '历史商品',
+      sku: current?.sku || '',
+      stale: true
+    };
+  })].map(p => [p.id, p])).values()];
   const changeDraftProduct = (itemId, field, value) => setDraft(d => {
     const existing = d.content.items.find(x => x.itemId === itemId);
     return {
@@ -262,19 +270,30 @@ export default function PurchaseReceiptPage({
   });
   const editSupplier = s => {
     supplierKey.current = requestKey();
+    setSupplierProductSearch('');
+    setError('');
     setSupplier(s ? {
       ...s,
-      productIds: s.products.map(x => x.id)
+      productIds: [...new Set((s.products || []).map(x => x.id))]
     } : {
       name: '',
       productIds: []
     });
   };
   const saveSupplier = () => run(async () => {
+    const uniqueProductIds = [...new Set(supplier.productIds || [])];
+    const disabledSelected = uniqueProductIds
+      .map(pid => productById.get(pid) || (supplier.products || []).find(x => x.id === pid))
+      .filter(item => item && !item.purchaseEnabled);
+    if (disabledSelected.length) {
+      throw new Error('存在未开启“可用于采购”的已勾选商品，请先取消勾选或在商品中心开启后再保存');
+    }
     await api('/v2/procurement/suppliers' + (supplier.id ? '/' + supplier.id : ''), {
       method: supplier.id ? 'PUT' : 'POST',
       body: JSON.stringify({
-        ...supplier,
+        name: supplier.name,
+        version: supplier.version,
+        productIds: uniqueProductIds,
         requestKey: supplierKey.current
       })
     });
@@ -290,6 +309,33 @@ export default function PurchaseReceiptPage({
   });
   const list = orders.filter(o => (!storeFilter || o.storeKey === storeFilter) && (!statusFilter || o.status === statusFilter));
   const lineName = id => detail?.lines.find(x => x.id === id)?.productNameSnapshot || '商品';
+  const supplierProductMap = new Map();
+  if (supplier) {
+    for (const p of products) {
+      if (p.purchaseEnabled || supplier.productIds.includes(p.id) || (supplier.id && p.procurementSupplierId === supplier.id)) {
+        supplierProductMap.set(p.id, p);
+      }
+    }
+    for (const p of supplier.products || []) {
+      if (!supplierProductMap.has(p.id)) {
+        supplierProductMap.set(p.id, {
+          ...p,
+          procurementSupplierId: supplier.id || null
+        });
+      }
+    }
+  }
+  const supplierSearchQuery = supplierProductSearch.trim().toLowerCase();
+  const supplierAllEditableProducts = [...supplierProductMap.values()].sort((a, b) => {
+    const aDisabledChecked = !a.purchaseEnabled && supplier?.productIds.includes(a.id) ? 0 : 1;
+    const bDisabledChecked = !b.purchaseEnabled && supplier?.productIds.includes(b.id) ? 0 : 1;
+    if (aDisabledChecked !== bDisabledChecked) return aDisabledChecked - bDisabledChecked;
+    return String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN');
+  });
+  const supplierDisabledChecked = supplier ? supplierAllEditableProducts.filter(p => !p.purchaseEnabled && supplier.productIds.includes(p.id)) : [];
+  const supplierVisibleProducts = supplierSearchQuery
+    ? supplierAllEditableProducts.filter(p => [p.name, p.sku].some(v => String(v || '').toLowerCase().includes(supplierSearchQuery)))
+    : supplierAllEditableProducts;
   return <main className="mx-auto max-w-5xl space-y-4 p-3 text-slate-800 sm:p-5">
  <div className="flex flex-wrap items-center justify-between gap-3"><h2 className="text-xl font-black">采购入库</h2><button className={btn} onClick={onBack}>返回</button></div>
  {error && <p role="alert" className="break-words rounded-xl bg-rose-50 p-3 text-rose-700">{error}</p>}{notice && <p role="status" className="rounded-xl bg-budu-50 p-3 text-sm">{notice}</p>}
@@ -302,10 +348,15 @@ export default function PurchaseReceiptPage({
       }}>采购供应商</button>}<button className={btn} onClick={() => { setReturnOrigin(''); setTab('returns'); setDetail(null); }}>退货记录</button><button className={btn} onClick={() => { setTab('history'); setDetail(null); }}>历史查询／Excel</button></div>
  {tab === 'returns' && <PurchaseReturnsPanel key={currentUser.id + ':' + returnOrigin} currentUser={currentUser} stores={stores} originalOrderId={returnOrigin} />}
  {tab === 'history' && <ProcurementHistoryPanel currentUser={currentUser} stores={stores} />}
- {tab === 'suppliers' && <section className="space-y-3"><button className={primary} onClick={() => editSupplier()}>新建采购供应商</button>{suppliers.map(s => <article key={s.id} className="rounded-2xl border bg-white p-4"><p className="break-words font-bold">{s.name}</p><p className="mt-2 text-sm">{s.products.map(x => x.name).join('、') || '尚未绑定商品'}</p><button className={btn + ' mt-3'} onClick={() => editSupplier(s)}>维护供应商</button></article>)}</section>}
+ {tab === 'suppliers' && <section className="space-y-3"><button className={primary} onClick={() => editSupplier()}>新建采购供应商</button>{suppliers.map(s => {
+        const boundProducts = (s.products || []).map(x => productById.get(x.id) || x);
+        const enabledProducts = boundProducts.filter(x => x.purchaseEnabled);
+        const disabledProducts = boundProducts.filter(x => !x.purchaseEnabled);
+        return <article key={s.id} className="rounded-2xl border bg-white p-4"><p className="break-words font-bold">{s.name}</p><p className="mt-2 text-sm">{enabledProducts.map(x => x.name).join('、') || (disabledProducts.length ? '暂无已开启“可用于采购”的商品' : '尚未绑定商品')}</p>{disabledProducts.length > 0 && <p className="mt-2 break-words rounded-xl bg-amber-50 p-2.5 text-xs text-amber-800">另有 {disabledProducts.length} 项已绑定商品未开启“可用于采购”（采购备单中不会显示）：{disabledProducts.map(x => x.sku ? `${x.name}（${x.sku}）` : x.name).join('、')}</p>}<button className={btn + ' mt-3'} onClick={() => editSupplier(s)}>维护供应商</button></article>;
+      })}</section>}
  {tab === 'orders' && !detail && <><div className="flex flex-wrap gap-2">{manage && <button className={primary} onClick={() => editDraft()}>新建备单</button>}<select aria-label="筛选门店" className={input + ' !w-auto'} value={storeFilter} onChange={e => setStoreFilter(e.target.value)}><option value="">授权门店</option>{stores.map(s => <option key={s.key} value={s.key}>{s.name}</option>)}</select><select aria-label="筛选状态" className={input + ' !w-auto'} value={statusFilter} onChange={e => setStatusFilter(e.target.value)}><option value="">全部状态</option>{Object.entries(labels).slice(0, 5).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></div>{list.map(o => <button key={o.id} onClick={() => run(() => openDetail(o.id))} className="block w-full rounded-2xl border border-slate-100 bg-white p-4 text-left"><p className="break-words font-bold">{o.supplierNameSnapshot || '未选供应商'}</p><p className="mt-2 text-sm">{o.storeNameSnapshot || '未选门店'} · {labels[o.status]}</p></button>)}</>}
  {detail && tab === 'orders' && <section className="space-y-4">
- <button className={btn} onClick={() => setDetail(null)}>返回采购单列表</button><article className="rounded-2xl border bg-white p-4"><p className="break-words text-lg font-bold">{detail.supplierNameSnapshot || '未选供应商'}</p><p className="mt-2">{detail.storeNameSnapshot || '未选门店'} · <span data-testid="order-state">{labels[detail.status]}</span></p><h3 className="mt-4 font-bold">原要货清单</h3>{(detail.status === 'DRAFT' ? detail.draftContent.items || [] : detail.lines).map((l, i) => <div key={l.id || i} className="mt-3 rounded-xl bg-slate-50 p-3"><p className="break-words font-semibold">{l.productNameSnapshot}</p><p className="mt-1">要货 {l.orderedQty || l.quantity || '未填'} {l.unitSnapshot || l.unit}</p>{l.id && <p className="mt-1 text-sm" data-testid="approved-total">累计已核准 {detail.approved.find(x => x.orderLineId === l.id)?.quantity || '0'} {l.unitSnapshot} · 待核准 {detail.pending.find(x => x.orderLineId === l.id)?.quantity || '0'} {l.unitSnapshot}</p>}</div>)}<div className="mt-4 flex flex-wrap gap-2">{['ORDERED', 'RECEIVING', 'CLOSED'].includes(detail.status) && <button className={btn} disabled={busy} onClick={() => { setReturnOrigin(detail.id); setDetail(null); setTab('returns'); }}>登记退货</button>}{manage && <button className={btn} disabled={busy} onClick={exportImage}>导出采购图片</button>}{manage && !detail.receipts.length && ['DRAFT', 'ORDERED'].includes(detail.status) && <><button className={btn} onClick={() => editDraft(detail)}>修改要货清单</button><button className={btn} disabled={busy} onClick={() => orderAction('cancel')}>取消采购单</button></>}{manage && detail.status === 'DRAFT' && <button className={primary} disabled={busy} onClick={() => orderAction('mark-ordered')}>标记已下单</button>}{['ORDERED', 'RECEIVING'].includes(detail.status) && <button className={primary} disabled={busy || !storeOperating(detail.storeKey)} onClick={() => startReceipt()}>登记收货</button>}{dev && ['ORDERED', 'RECEIVING'].includes(detail.status) && <button className={btn} disabled={busy} onClick={() => orderAction('close')}>手动结束收货</button>}{dev && detail.status === 'CLOSED' && <button className={primary} onClick={() => {
+ <button className={btn} onClick={() => setDetail(null)}>返回采购单列表</button><article className="rounded-2xl border bg-white p-4"><p className="break-words text-lg font-bold">{detail.supplierNameSnapshot || '未选供应商'}</p><p className="mt-2">{detail.storeNameSnapshot || '未选门店'} · <span data-testid="order-state">{labels[detail.status]}</span></p><h3 className="mt-4 font-bold">原要货清单</h3>{(detail.status === 'DRAFT' ? detail.draftContent.items || [] : detail.lines).map((l, i) => <div key={l.id || l.itemId || i} className="mt-3 rounded-xl bg-slate-50 p-3"><p className="break-words font-semibold">{detail.status === 'DRAFT' ? productById.get(l.itemId)?.name || l.productNameSnapshot : l.productNameSnapshot}</p><p className="mt-1">要货 {l.orderedQty || l.quantity || '未填'} {l.unitSnapshot || l.unit}</p>{l.id && <p className="mt-1 text-sm" data-testid="approved-total">累计已核准 {detail.approved.find(x => x.orderLineId === l.id)?.quantity || '0'} {l.unitSnapshot} · 待核准 {detail.pending.find(x => x.orderLineId === l.id)?.quantity || '0'} {l.unitSnapshot}</p>}</div>)}<div className="mt-4 flex flex-wrap gap-2">{['ORDERED', 'RECEIVING', 'CLOSED'].includes(detail.status) && <button className={btn} disabled={busy} onClick={() => { setReturnOrigin(detail.id); setDetail(null); setTab('returns'); }}>登记退货</button>}{manage && <button className={btn} disabled={busy} onClick={exportImage}>导出采购图片</button>}{manage && !detail.receipts.length && ['DRAFT', 'ORDERED'].includes(detail.status) && <><button className={btn} onClick={() => editDraft(detail)}>修改要货清单</button><button className={btn} disabled={busy} onClick={() => orderAction('cancel')}>取消采购单</button></>}{manage && detail.status === 'DRAFT' && <button className={primary} disabled={busy} onClick={() => orderAction('mark-ordered')}>标记已下单</button>}{['ORDERED', 'RECEIVING'].includes(detail.status) && <button className={primary} disabled={busy || !storeOperating(detail.storeKey)} onClick={() => startReceipt()}>登记收货</button>}{dev && ['ORDERED', 'RECEIVING'].includes(detail.status) && <button className={btn} disabled={busy} onClick={() => orderAction('close')}>手动结束收货</button>}{dev && detail.status === 'CLOSED' && <button className={primary} onClick={() => {
             setReason('');
             setAction({
               name: 'reopen',
@@ -370,21 +421,29 @@ export default function PurchaseReceiptPage({
             }
           }))}><option value="">请选择</option>{draft.content.storeKey && !storeOperating(draft.content.storeKey) && <option value={draft.content.storeKey} disabled>{stores.find(s => s.key === draft.content.storeKey)?.name || draft.content.storeKey}（不可新建业务）</option>}{newStores.map(s => <option key={s.key} value={s.key}>{s.name}</option>)}</select></label>{!draft.content.supplierId && <p className="text-sm text-slate-500">请选择采购供应商</p>}{draft.content.supplierId && !draftProducts.length && <p className="text-sm text-slate-500">该供应商暂无可采购商品</p>}{draftProducts.map((p, i) => {
           const l = draft.content.items.find(x => x.itemId === p.id);
-          return <div key={p.id} className={'min-w-0 rounded-xl p-3 ' + (p.stale ? 'border border-rose-200 bg-rose-50' : 'bg-slate-50')}><p className="break-words font-semibold">{p.name}</p>{p.stale && <p className="mt-1 text-sm font-semibold text-rose-700">已不再可采购</p>}<div className="mt-2 grid grid-cols-2 gap-2"><input aria-label={'要货数量' + (i + 1)} className={input} inputMode="decimal" value={l?.quantity ?? ''} onChange={e => changeDraftProduct(p.id, 'quantity', e.target.value)} placeholder="数量" /><input aria-label={'要货单位' + (i + 1)} className={input} value={l?.unit ?? ''} onChange={e => changeDraftProduct(p.id, 'unit', e.target.value)} placeholder="单位" /></div>{p.stale && <button className={btn + ' mt-2 !text-rose-700'} onClick={() => setDraft(d => ({
+          return <div key={p.id} className={'min-w-0 rounded-xl p-3 ' + (p.stale ? 'border border-rose-200 bg-rose-50' : 'bg-slate-50')}><p className="break-words font-semibold">{p.name}</p>{p.sku && <p className="mt-0.5 break-all text-xs text-slate-400">SKU {p.sku}</p>}{p.stale && <p className="mt-1 text-sm font-semibold text-rose-700">已不再可采购</p>}<div className="mt-2 grid grid-cols-2 gap-2"><input aria-label={'要货数量' + (i + 1)} className={input} inputMode="decimal" value={l?.quantity ?? ''} onChange={e => changeDraftProduct(p.id, 'quantity', e.target.value)} placeholder="数量" /><input aria-label={'要货单位' + (i + 1)} className={input} value={l?.unit ?? ''} onChange={e => changeDraftProduct(p.id, 'unit', e.target.value)} placeholder="单位" /></div>{p.stale && <button className={btn + ' mt-2 !text-rose-700'} onClick={() => setDraft(d => ({
             ...d,
             content: {
               ...d.content,
               items: d.content.items.filter(x => x.itemId !== p.id)
             }
           }))}>从本次采购移除</button>}</div>;
-        })}<button className={primary + ' w-full'} disabled={busy || !storeOperating(draft.content.storeKey)} onClick={saveDraft}>保存备单</button></div></Sheet>}
+        })}{disabledSupplierProducts.length > 0 && <p className="break-words rounded-xl bg-amber-50 p-3 text-xs leading-5 text-amber-800">提示：该供应商另有 {disabledSupplierProducts.length} 项已绑定商品未开启“可用于采购”，暂不显示在备单中：{disabledSupplierProducts.map(p => p.sku ? `${p.name}（${p.sku}）` : p.name).join('、')}。</p>}<button className={primary + ' w-full'} disabled={busy || !storeOperating(draft.content.storeKey)} onClick={saveDraft}>保存备单</button></div></Sheet>}
  {supplier && <Sheet error={error} title="采购供应商维护" onClose={() => setSupplier(null)}><input aria-label="供应商名称" className={input} value={supplier.name} onChange={e => setSupplier(s => ({
         ...s,
         name: e.target.value
-      }))} /><h4 className="mt-4 font-bold">绑定采购商品</h4><div className="mt-3 space-y-2">{products.filter(p => p.purchaseEnabled).map(p => <label key={p.id} className="flex items-start gap-3 rounded-xl border p-3 text-sm"><input className="mt-1" type="checkbox" aria-label={'绑定' + p.name} disabled={!!p.procurementSupplierId && p.procurementSupplierId !== supplier.id} checked={supplier.productIds.includes(p.id)} onChange={e => setSupplier(s => ({
+      }))} /><div className="mt-4 flex flex-wrap items-center justify-between gap-2"><h4 className="font-bold">绑定采购商品</h4><span className="text-xs text-slate-500">已选 {supplier.productIds.length} 项（按商品唯一标识绑定）</span></div><input aria-label="搜索商品名称或SKU" className={input + ' mt-2'} value={supplierProductSearch} onChange={e => setSupplierProductSearch(e.target.value)} placeholder="搜索商品名称或 SKU" />{supplierDisabledChecked.length > 0 && <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"><p className="break-words">当前有 {supplierDisabledChecked.length} 项已绑定商品在商品中心未开启“可用于采购”，无法直接保存。请取消勾选或在商品中心重新开启“可用于采购”。</p><button type="button" className={btn + ' mt-2 !min-h-9 !px-3 !py-1.5 !text-xs'} onClick={() => setSupplier(s => ({
+        ...s,
+        productIds: s.productIds.filter(pid => !supplierDisabledChecked.some(item => item.id === pid))
+      }))}>取消勾选全部未启用项</button></div>}<div className="mt-3 space-y-2">{supplierVisibleProducts.map(p => {
+        const checked = supplier.productIds.includes(p.id);
+        const ownedByOther = !!p.procurementSupplierId && p.procurementSupplierId !== supplier.id;
+        const disabledForPurchase = !p.purchaseEnabled;
+        return <label key={p.id} className={'flex items-start gap-3 rounded-xl border p-3 text-sm ' + (disabledForPurchase && checked ? 'border-amber-300 bg-amber-50/70' : '')}><input className="mt-1" type="checkbox" aria-label={'绑定' + p.name} disabled={ownedByOther || (disabledForPurchase && !checked)} checked={checked} onChange={e => setSupplier(s => ({
             ...s,
-            productIds: e.target.checked ? [...s.productIds, p.id] : s.productIds.filter(id => id !== p.id)
-          }))} /><span className="break-words">{p.name}{p.procurementSupplierId && p.procurementSupplierId !== supplier.id ? '（已有其他供应商）' : ''}</span></label>)}</div><button className={primary + ' mt-4 w-full'} disabled={busy} onClick={saveSupplier}>保存采购供应商</button></Sheet>}
+            productIds: e.target.checked ? [...new Set([...s.productIds, p.id])] : s.productIds.filter(id => id !== p.id)
+          }))} /><span className="min-w-0 flex-1"><span className="block break-words font-medium">{p.name}{ownedByOther ? '（已有其他供应商）' : ''}{disabledForPurchase ? '（未开启“可用于采购”）' : ''}</span>{p.sku && <span className="mt-0.5 block break-all text-xs text-slate-400">SKU {p.sku}</span>}</span></label>;
+      })}{!supplierVisibleProducts.length && <p className="text-sm text-slate-500">没有匹配的商品</p>}</div><button className={primary + ' mt-4 w-full'} disabled={busy} onClick={saveSupplier}>保存采购供应商</button></Sheet>}
  {receipt && <Sheet error={error} title="登记收货" onClose={() => {
       if (window.confirm('关闭后未提交的输入将丢失，是否关闭？')) setReceipt(null);
     }}><label className="block">实际收货日期<input type="date" aria-label="实际收货日期" className={input} value={receipt.receivedDate} onChange={e => setReceipt(r => ({
