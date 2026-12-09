@@ -17,7 +17,7 @@ const BACKEND_ACTIONS = [
   'sweet_card.batch_archived', 'sweet_card.batch_created', 'sweet_card.batch_restored', 'sweet_card.bound',
   'sweet_card.card_delivery_activated', 'sweet_card.claim_asset_created', 'sweet_card.claim_asset_reissued',
   'sweet_card.claim_asset_revoked', 'sweet_card.claim_credential_issued', 'sweet_card.claim_credential_revoked',
-  'sweet_card.claim_url_link_created', 'sweet_card.credential_replaced', 'sweet_card.electronic_card_generated',
+  'sweet_card.claim_url_link_created', 'sweet_card.claim_qrcode_created', 'sweet_card.credential_replaced', 'sweet_card.electronic_card_generated',
   'sweet_card.lost', 'sweet_card.miniprogram_bound', 'sweet_card.miniprogram_claimed',
   'sweet_card.presentation_exported', 'sweet_card.presentation_updated',
   'sweet_card.production_test_allowlist_disabled', 'sweet_card.production_test_allowlist_enabled',

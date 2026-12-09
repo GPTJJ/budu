@@ -28,6 +28,7 @@ export const AUDIT_EVENT_LABELS = {
   'sweet_card.qr_exported': '生成微信转发链接',
   'sweet_card.presentation_exported': '生成微信转发链接',
   'sweet_card.claim_url_link_created': '生成微信转发链接',
+  'sweet_card.claim_qrcode_created': '生成甜意卡分享码',
   'sweet_card.presentation_updated': '修改卡面赠言',
   'sweet_card.card_delivery_activated': '交付激活甜意卡',
   // 领取与绑定
