@@ -1,4 +1,4 @@
-import { api } from './api'
+import { api } from './api.js'
 
 export const SWEET_CARD_DEFAULT_NOTE = 'With a little sweetness, from budu.'
 export const CLAIM_PAGE_PATH = 'pages/sweet-card-claim/sweet-card-claim'
@@ -129,6 +129,29 @@ export async function requestClaimShareLink(cardId) {
   }
 }
 
+export const QR_DATA_URL_PATTERN = /^data:image\/(png|jpeg);base64,[A-Za-z0-9+/]+=*$/
+
+/** 环境 B 海报：复用卡上现有有效领取凭证，由服务端出官方小程序码（不会重新签发凭证）。 */
+export async function requestClaimQrCode(cardId) {
+  const result = await api(`/v2/sweet-cards/cards/${encodeURIComponent(cardId)}/claim-qrcode`, { method: 'POST', body: JSON.stringify({}) })
+  const qrDataUrl = String(result && result.qrDataUrl || '')
+  if (!QR_DATA_URL_PATTERN.test(qrDataUrl)) {
+    const error = new Error('小程序码生成结果不可用')
+    error.code = 'CLAIM_QRCODE_INVALID'
+    throw error
+  }
+  return {
+    qrDataUrl,
+    claimTokenId: result.claimTokenId || null,
+    credentialId: result.credentialId || null,
+    expiresAt: result.expiresAt || null,
+    envVersion: result.envVersion || '',
+    notice: result.notice || '',
+    noticeDetail: result.noticeDetail || '',
+    auditState: result.auditState || '',
+  }
+}
+
 export function shareFailureMessage(error) {
   const code = String(error && (error.code || error.data?.code || error.message) || '')
   const wechatErrcode = error && (error.data?.wechatErrcode || error.wechatErrcode)
@@ -138,8 +161,10 @@ export function shareFailureMessage(error) {
       ? `微信拒绝生成转发链接（错误码 ${wechatErrcode}），请稍后重试或改用小程序内转发`
       : '微信拒绝生成转发链接，请稍后重试或改用小程序内转发'
   }
+  if (/CLAIM_QRCODE_INVALID/.test(code)) return '小程序码生成结果不可用，请稍后重试'
   if (/URL_SCHEME_TOKEN_UNAVAILABLE|URL_LINK_TOKEN_UNAVAILABLE/.test(code)) return '微信登录凭据获取失败，请稍后重试或改用小程序内转发'
   if (/CLAIM_REFERENCE_INVALID/.test(code)) return '这张卡的领取凭据引用无效，请重新生成电子卡'
+  if (/小程序码生成失败/.test(String(error?.message || ''))) return '小程序码生成失败，请稍后重试；原领取凭证未变更'
   if (/NOT_CONFIGURED|UNAVAILABLE|SERVER_ERROR|UPSTREAM_ERROR/.test(code)) return '微信链接服务当前不可用，请改用小程序内转发'
   if (/CLAIM_CREDENTIAL/.test(code)) return '这张卡还没有可用的领取凭据，请先生成电子卡'
   if (/URL_LINK_INVALID|URL_SCHEME_INVALID/.test(code)) return '微信链接生成结果不可用，请稍后重试'

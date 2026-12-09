@@ -1,4 +1,4 @@
-import { createOfficialClaimCode } from './sweet-card-wechat-code.js'
+import { createOfficialClaimCode, claimEnvVersion } from './sweet-card-wechat-code.js'
 import { createClaimShareLink } from './sweet-card-url-link.js'
 import crypto from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -41,7 +41,7 @@ import {
   renderPhysicalClaimAsset,
   renderSweetCardPresentation,
 } from './sweet-card-presentation.js'
-import { issueSweetCardClaimCredential, revokeSweetCardClaimCredential } from './sweet-card-claim.js'
+import { issueSweetCardClaimCredential, revokeSweetCardClaimCredential, claimSceneReference } from './sweet-card-claim.js'
 import { assertNewRedemptionAccess, hasNormalPosForStore, rejectSpoof } from './sweet-card-availability.js'
 import { mirrorUsersToKv } from './user-store.js'
 import { lockSweetCardAccount } from './sweet-card-account-lock.js'
@@ -796,6 +796,67 @@ sweetCardRouter.post('/sweet-cards/cards/:id/claim-url-link', wrap(async (req, r
     expireDays: link.expireDays,
     envVersion: link.envVersion,
     expiresAt: claimToken.expiresAt,
+    auditState,
+    ...(releasePagePending ? {
+      notice: 'CLAIM_RELEASE_PAGE_PENDING',
+      noticeDetail: '小程序正式版还没更新到免密领取页，好友打开会看到旧版领取页',
+    } : {}),
+  })
+}))
+
+// 环境 B 海报：复用卡上现有有效领取凭证出官方小程序码；不签发、不作废任何凭证。
+sweetCardRouter.post('/sweet-cards/cards/:id/claim-qrcode', wrap(async (req, res) => {
+  requireDb(); requireControlledClaimPresentation(req); requireAdmin(req, SWEET_CARD_CAPABILITIES.ISSUE); assertSweetCardEnabled()
+  const now = new Date()
+  const card = await prisma.sweetCardAccount.findUnique({
+    where: { id: req.params.id },
+    include: {
+      binding: true,
+      claim: { select: { claimedAt: true } },
+      claimTokens: { where: { revokedAt: null, consumedAt: null, expiresAt: { gt: now } }, orderBy: { createdAt: 'desc' }, take: 1 },
+    },
+  })
+  if (!card) throw httpError('甜意卡不存在', 404)
+  if (card.claim) throw httpError('这张甜意卡已被领取，无法再次转发', 409)
+  if (card.binding) throw httpError('这张卡已绑定客户，无法转发领取', 409)
+  if (!['CREATED', 'ACTIVE'].includes(card.status) || (card.expiresAt && card.expiresAt <= now)) {
+    throw httpError('当前卡状态不可转发', 409)
+  }
+  const claimToken = card.claimTokens[0]
+  if (!claimToken) {
+    throw Object.assign(httpError('这张卡还没有可用的领取凭据，请先生成电子卡', 409), { publicCode: 'CLAIM_CREDENTIAL_REQUIRED' })
+  }
+  // 审计 credential_id 外键指向 SweetCardCredential，不是 claim token（否则 P2003）。
+  const linkedCredential = await prisma.sweetCardCredential.findFirst({
+    where: { accountId: card.id, revokedAt: null },
+    orderBy: { createdAt: 'desc' },
+    select: { id: true },
+  })
+  const qrDataUrl = await createOfficialClaimCode({ credentialId: claimToken.id })
+  let auditState = 'RECORDED'
+  try {
+    await audit(prisma, who(req.user), 'sweet_card.claim_qrcode_created', {
+      accountId: card.id, credentialId: linkedCredential?.id || null,
+    }, {
+      purpose: 'MINIPROGRAM_CLAIM', channel: 'WXACODE', claimTokenId: claimToken.id, economicMutation: false,
+    })
+  } catch (error) {
+    console.error('[sweet-card] claim_qrcode audit failed', {
+      accountId: card.id, claimTokenId: claimToken.id, code: error?.code,
+    })
+    auditState = 'PENDING'
+  }
+  const envVersion = claimEnvVersion()
+  const releasePagePending = envVersion === 'release'
+    && String(process.env.SWEET_CARD_CLAIM_RELEASE_READY || '').trim().toLowerCase() !== 'true'
+  res.set('Cache-Control', 'no-store')
+  res.json({
+    ok: true,
+    qrDataUrl,
+    claimTokenId: claimToken.id,
+    credentialId: claimSceneReference(claimToken.id),
+    expiresAt: claimToken.expiresAt,
+    envVersion,
     auditState,
     ...(releasePagePending ? {
       notice: 'CLAIM_RELEASE_PAGE_PENDING',
