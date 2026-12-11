@@ -44,7 +44,7 @@ export function createOnlineCheckoutRouter({db,gatewayConfig,paymentService,wech
     }catch(error){
       const status=Number(error?.status)
       if (error?.code === 'STORE_CLOSED') return res.status(409).json({ok:false,error:'STORE_CLOSED',code:'STORE_CLOSED',message:error.message})
-      return res.status([400,401,403,404,409,429].includes(status)?status:503).json({ok:false,error:status===409 && ['ONLINE_QUOTE_EXPIRED','CATALOG_MAPPING_REQUIRED'].includes(error?.code)?error.code:'ONLINE_CHECKOUT_REQUEST_FAILED'})
+      return res.status([400,401,403,404,409,429].includes(status)?status:503).json({ok:false,error:status===409 && ['ONLINE_QUOTE_EXPIRED','CATALOG_MAPPING_REQUIRED','SWEET_CARD_NO_ELIGIBLE_ITEMS'].includes(error?.code)?error.code:'ONLINE_CHECKOUT_REQUEST_FAILED'})
     }
   }
   router.post('/capabilities',handle(async(body,customer)=>{
@@ -59,7 +59,21 @@ export function createOnlineCheckoutRouter({db,gatewayConfig,paymentService,wech
       const available=await sweetCardAvailableBalance(db,a)
       if(available.availableCents>0n)cards.push({walletRef:claim.id,label:`甜意卡 · ${a.publicCardNo.slice(-4)}`,availableCents:String(available.availableCents)})
     }
-    return {enabled:true,userId:customer.userId,stores,cards}
+    let blockedProductIds=[]
+    if(db.sweetCardCategoryPolicy && db.onlineProductPolicy){
+      const [blockedPolicies,productPolicies]=await Promise.all([
+        db.sweetCardCategoryPolicy.findMany({where:{blocked:true},select:{categoryId:true}}),
+        db.onlineProductPolicy.findMany({where:{namespace:'cloudbase-miniprogram'},select:{externalProductId:true,enabled:true,product:{select:{productCategoryId:true}}}}),
+      ])
+      const blockedCategoryIds=new Set(blockedPolicies.map(p=>p.categoryId))
+      const allowedByProduct=new Map()
+      for(const p of productPolicies){
+        const allowed=Boolean(p.enabled) && !blockedCategoryIds.has(p.product?.productCategoryId)
+        allowedByProduct.set(p.externalProductId,(allowedByProduct.get(p.externalProductId)||false)||allowed)
+      }
+      blockedProductIds=[...allowedByProduct.entries()].filter(([,allowed])=>!allowed).map(([id])=>id).sort()
+    }
+    return {enabled:true,userId:customer.userId,stores,cards,blockedProductIds}
   }))
   router.post('/quote',handle(async(body,customer)=>{
     const c=body.catalog,i=body.intent

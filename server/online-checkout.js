@@ -142,6 +142,9 @@ export function createOnlineCheckout(prisma, { resolveCatalog, validateFulfillme
           // Immutable customer selections for trusted commerce draft recovery.
           // Labels/prices still come from the server catalog, never these strings.
           commerceIntent: { lines: intent.lines, storeRef: intent.storeRef ?? null } }
+        if (intent.walletRef && cents(snapshot.eligibleMerchandiseCents) === 0n) {
+          throw Object.assign(httpError('当前订单没有可用甜意卡抵扣的商品', 409), { code: 'SWEET_CARD_NO_ELIGIBLE_ITEMS' })
+        }
         snapshot.lines = snapshot.lines.map((line, i) => ({ ...line, canonicalProductId: lines[i].canonicalProductId,
           // Server catalogue labels/selections, never client-supplied prices or
           // presentation strings. Fulfillment needs the purchased SKU choices.

@@ -1522,6 +1522,13 @@ onlineCatalogRouter.post('/online-catalog/products', wrap(async (req, res) => {
       const salePriceCents = yuanToCentsValue(body.salePrice, '售价')
       const costPriceCents = yuanToCentsValue(body.costPrice, '成本价')
       if (salePriceCents <= 0n) throw httpError('售价必须大于 0')
+      let productCategoryId = null
+      if (body.productCategoryId !== undefined && body.productCategoryId !== null && String(body.productCategoryId).trim() !== '') {
+        const catId = text(body.productCategoryId, 120, 'OS 商品分类', true)
+        const posCategory = await tx.productCategory.findUnique({ where: { id: catId } })
+        if (!posCategory || !posCategory.isActive) throw httpError('OS 商品分类不存在或已停用', 409)
+        productCategoryId = posCategory.id
+      }
       item = await tx.inventoryItem.create({
         data: {
           id: `it-${crypto.randomUUID()}`,
@@ -1530,6 +1537,7 @@ onlineCatalogRouter.post('/online-catalog/products', wrap(async (req, res) => {
           unit: text(body.unit || '份', 20, '单位') || '份',
           spec: text(body.spec, 60, '规格'),
           category: 'product',
+          productCategoryId,
           salePriceCents,
           costPriceCents,
           isActive: true,
