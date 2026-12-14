@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowLeft, Building2, CalendarDays, CheckCircle2, ChevronDown, FileSpreadsheet, Pencil, ShieldAlert, Users, WalletCards,
+  ArrowLeft, Building2, CalendarDays, CheckCircle2, ChevronDown, ClipboardCheck, FileSpreadsheet, Pencil, ShieldAlert, Users, WalletCards,
 } from 'lucide-react'
 import { allStores, closedStoreMessage, isOperatingStore } from '../utils/selectors'
 import useOperatingStores from '../hooks/useOperatingStores'
@@ -11,7 +11,7 @@ import { loadUserData, onUserDataUpdated, refreshDailyStoreStaffMonth } from '..
 import BuduSuccessFeedback from './feedback/BuduSuccessFeedback'
 import { t } from '../utils/text'
 import StoreEntryExportModal from './StoreEntryExportModal'
-import { DAILY_ENTRY_CAPABILITIES, hasDailyEntryCapability, canCorrectDailyPerformance } from '../../shared/accountPermissions'
+import { DAILY_ENTRY_CAPABILITIES, MODULE_KEYS, hasDailyEntryCapability, hasModuleAccess, canCorrectDailyPerformance } from '../../shared/accountPermissions'
 import DailyHistoricalCorrection from './DailyHistoricalCorrection'
 import { OverlayPanel, OverlayViewport } from './overlay/OverlayPrimitives'
 import ledgerStyles from './DailyFactLedger.module.css'
@@ -204,7 +204,7 @@ function StaffMultiSelect({ participants, selectedRows, onToggle, disabled }) {
   )
 }
 
-export default function StoreEntryPage({ user, onBack, registerNavigationGuard }) {
+export default function StoreEntryPage({ user, onBack, onNavigate, registerNavigationGuard }) {
   const operating = useOperatingStores()
   const directory = useStoreDirectory()
   // 门店范围：与全局 Header 同口径——超管/财务/管理员全量，其余角色仅限账号绑定门店
@@ -662,6 +662,11 @@ export default function StoreEntryPage({ user, onBack, registerNavigationGuard }
           {statusBadge()}
           {dirty && <span data-testid="daily-entry-dirty" className="rounded-lg bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-600">有未确认修改</span>}
           {confirmed && <span className="rounded-lg bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-600">已确认{overview?.entry?.confirmedBy ? ` · ${overview.entry.confirmedBy}` : ''}</span>}
+          {onNavigate && hasModuleAccess(user, MODULE_KEYS.INVENTORY_DAILY_COUNT) && (
+            <button type="button" onClick={() => onNavigate('inventory-daily-count')} className="inline-flex min-h-10 items-center gap-1.5 rounded-xl border border-budu-200 bg-budu-50 px-3 py-2 text-xs font-semibold text-budu-700 transition hover:bg-budu-100">
+              <ClipboardCheck className="h-4 w-4" />{t('去每日盘点')}
+            </button>
+          )}
           <button onClick={() => setExportOpen(true)} className="btn-secondary px-3 py-2"><FileSpreadsheet className="h-4 w-4 text-budu-600" />{t('表格导出')}</button>
         </div>
       </div>

@@ -21,6 +21,7 @@ export const MODULE_KEYS = Object.freeze({
   PRODUCT_CENTER: 'product-center',
   INVENTORY_TRANSFER: 'inventory-transfer',
   INVENTORY_PURCHASE: 'inventory-purchase',
+  INVENTORY_DAILY_COUNT: 'inventory-daily-count',
   PARTNER_MANAGEMENT: 'partner-management',
   PARTNER_REPLENISHMENT_REVIEW: 'partner-replenishment-review',
   PRODUCT_MATERIAL_MANAGEMENT: 'product-material-management',
@@ -52,6 +53,7 @@ export const MODULE_GROUPS = Object.freeze([
     { key: MODULE_KEYS.PRODUCT_MATERIAL_MANAGEMENT, label: '商品中心 · 物料管理' },
   ] },
   { key: 'inventory', label: '库存管理', modules: [
+    { key: MODULE_KEYS.INVENTORY_DAILY_COUNT, label: '每日盘点' },
     { key: MODULE_KEYS.INVENTORY_TRANSFER, label: '门店调拨' },
     { key: MODULE_KEYS.INVENTORY_PURCHASE, label: '采购入库' },
   ] },
@@ -162,7 +164,7 @@ export function canManageMpConsoleAccess(user) {
 const MANAGER_DEFAULTS = Object.freeze([
   MODULE_KEYS.OVERVIEW, MODULE_KEYS.ANALYSIS, MODULE_KEYS.STAFF, MODULE_KEYS.STAFF_PAYROLL,
   MODULE_KEYS.STORE_ENTRY, MODULE_KEYS.STORE_SCHEDULE, MODULE_KEYS.STORE_MAILING, MODULE_KEYS.STORE_POS,
-  MODULE_KEYS.PRODUCT_CENTER, MODULE_KEYS.INVENTORY_TRANSFER, MODULE_KEYS.INVENTORY_PURCHASE,
+  MODULE_KEYS.PRODUCT_CENTER, MODULE_KEYS.INVENTORY_DAILY_COUNT, MODULE_KEYS.INVENTORY_TRANSFER, MODULE_KEYS.INVENTORY_PURCHASE,
   MODULE_KEYS.PRODUCT_MATERIAL_MANAGEMENT,
   MODULE_KEYS.FINANCE_INVOICE, MODULE_KEYS.APPROVAL, MODULE_KEYS.SETTINGS,
   MODULE_KEYS.EMPLOYEE_PROFILE,
@@ -264,9 +266,12 @@ function normalizeModules(value, role, legacyAssetCenter) {
   const defaults = new Set(defaultModuleKeys(role, legacyAssetCenter))
   return Object.fromEntries(ALL_MODULE_KEYS.map((key) => {
     if (key === MODULE_KEYS.PARTNER_MANAGEMENT) return [key, role === 'developer' || role === 'admin']
+    const compatDefault =
+      key === MODULE_KEYS.PRODUCT_MATERIAL_MANAGEMENT ||
+      key === MODULE_KEYS.INVENTORY_DAILY_COUNT
     return [key,
       source
-        ? (key === MODULE_KEYS.PRODUCT_MATERIAL_MANAGEMENT && !Object.prototype.hasOwnProperty.call(source, key)
+        ? (compatDefault && !Object.prototype.hasOwnProperty.call(source, key)
             ? defaults.has(key)
             : source[key] === true)
         : defaults.has(key),

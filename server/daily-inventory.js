@@ -1,0 +1,1361 @@
+// 每日库存盘点 API（Phase 1 独立快照，不写入/覆盖 StockBalance 与 StockLedger）
+// 严格执行：账号门店隔离、北京时间（Asia/Shanghai）隔天锁定、门店最早盘点时间软提醒、完整前后快照审计
+import { Router } from 'express'
+import crypto from 'node:crypto'
+import * as XLSX from 'xlsx'
+import { prisma, dbReady } from './pg.js'
+import { httpError } from './pos-core.js'
+import { FIXED_STORES, fixedStoreName } from '../shared/storeDirectory.js'
+import {
+  ensureDailyInventoryTemplates,
+  ensureStoreDailyInventoryInitialized,
+  STORE_EARLIEST_TIMES,
+} from './daily-inventory-seed.js'
+
+export const dailyInventoryRouter = Router()
+
+const wrap = (fn) => async (req, res) => {
+  try {
+    await fn(req, res)
+  } catch (err) {
+    const status = err.status || 500
+    if (status >= 500) console.error('[daily-inventory]', err)
+    const body = { error: err.message || '服务器错误' }
+    if (err.code) body.code = err.code
+    if (err.extra && typeof err.extra === 'object') Object.assign(body, err.extra)
+    res.status(status).json(body)
+  }
+}
+
+function makeError(message, status = 400, code = '', extra = null) {
+  const err = httpError(message, status)
+  if (code) err.code = code
+  if (extra) err.extra = extra
+  return err
+}
+
+/** 获取北京时间（Asia/Shanghai）当前日期与时分 */
+export function getShanghaiNow(now = new Date()) {
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+  const parts = Object.fromEntries(fmt.formatToParts(now).map((p) => [p.type, p.value]))
+  const hh = parts.hour === '24' ? '00' : parts.hour
+  return {
+    dateStr: `${parts.year}-${parts.month}-${parts.day}`,
+    timeStr: `${hh}:${parts.minute}`,
+  }
+}
+
+function parseDateStr(raw, fallbackDateStr = '') {
+  const str = String(raw || fallbackDateStr || '').trim()
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(str)) throw makeError('日期格式应为 YYYY-MM-DD', 400)
+  const d = new Date(`${str}T00:00:00.000Z`)
+  if (Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== str) {
+    throw makeError('无效日期', 400)
+  }
+  return { dateStr: str, dateObj: d }
+}
+
+function formatDateOnly(value) {
+  if (!value) return ''
+  return new Date(value).toISOString().slice(0, 10)
+}
+
+function isAdminOrDev(user) {
+  return Boolean(user && ['developer', 'admin'].includes(user.role))
+}
+
+function isSuperScope(user) {
+  return Boolean(user && ['developer', 'admin', 'finance'].includes(user.role))
+}
+
+function isOverviewRole(user) {
+  return Boolean(user && ['developer', 'admin', 'finance', 'manager'].includes(user.role))
+}
+
+function userDisplayName(user) {
+  return String(user?.displayName || user?.username || '').trim()
+}
+
+async function listOperatingStores(db = prisma) {
+  const rows = await db.store.findMany({
+    where: { active: true },
+    orderBy: { createdAt: 'asc' },
+    select: { key: true, name: true },
+  })
+  if (rows.length > 0) return rows
+  return FIXED_STORES.map((s) => ({ key: s.key, name: s.name }))
+}
+
+async function accessibleStoresFor(user, db = prisma) {
+  const all = await listOperatingStores(db)
+  if (isSuperScope(user)) return all
+  const bound = new Set(Array.isArray(user?.storeKeys) ? user.storeKeys.map((k) => String(k || '').trim()).filter(Boolean) : [])
+  const filtered = all.filter((s) => bound.has(s.key))
+  // 若本地库尚未建 Store 行但用户绑定了已知门店 key，仍保留名称回退
+  for (const key of bound) {
+    if (!filtered.some((s) => s.key === key)) {
+      filtered.push({ key, name: fixedStoreName(key, key) })
+    }
+  }
+  return filtered
+}
+
+function assertStoreAccess(user, storeKey) {
+  const key = String(storeKey || '').trim()
+  if (!key) throw makeError('请指定门店', 400)
+  if (isSuperScope(user)) return key
+  const bound = Array.isArray(user?.storeKeys) ? user.storeKeys : []
+  if (!bound.includes(key)) throw makeError('无权访问该门店的每日盘点', 403, 'STORE_FORBIDDEN')
+  return key
+}
+
+const NON_TRANSFER_PARTNER_CATEGORIES = new Set(['senxing', 'shop_12'])
+
+const INVENTORY_ITEM_SELECT = {
+  id: true,
+  name: true,
+  sku: true,
+  category: true,
+  unit: true,
+  isActive: true,
+  transferEnabled: true,
+  transferBoxEnabled: true,
+  transferPieceEnabled: true,
+  transferBoxWeightGrams: true,
+  transferPieceWeightGrams: true,
+  productCategoryId: true,
+  productCategory: { select: { id: true, name: true } },
+}
+
+export function serializeInventoryItemSummary(row) {
+  if (!row) return null
+  return {
+    id: row.id,
+    name: row.name,
+    sku: row.sku || '',
+    category: row.category,
+    unit: row.unit || '',
+    isActive: Boolean(row.isActive),
+    transferEnabled: Boolean(row.transferEnabled),
+    transferBoxEnabled: Boolean(row.transferBoxEnabled),
+    transferPieceEnabled: Boolean(row.transferPieceEnabled),
+    transferBoxWeightGrams: row.transferBoxWeightGrams ?? null,
+    transferPieceWeightGrams: row.transferPieceWeightGrams ?? null,
+    productCategoryName: row.productCategory?.name || '',
+  }
+}
+
+/** 判定盘点项是否满足门店调拨（POST /v2/transfer-requests）的真实校验口径 */
+export function evaluateTransferability(item) {
+  const inv = item?.inventoryItem || null
+  const catCode = item?.category?.code || item?.categoryCode || ''
+  if (!inv) {
+    if (NON_TRANSFER_PARTNER_CATEGORIES.has(catCode)) {
+      return { transferable: false, nonTransferReason: '非调拨合作品' }
+    }
+    return { transferable: false, nonTransferReason: '未关联商品中心 SKU' }
+  }
+  if (!['product', 'material'].includes(inv.category)) {
+    return { transferable: false, nonTransferReason: '该 SKU 分类不支持门店调拨' }
+  }
+  if (!inv.transferEnabled) {
+    return { transferable: false, nonTransferReason: '该 SKU 未开启调拨' }
+  }
+  const packaged = Boolean(inv.transferBoxEnabled || inv.transferPieceEnabled)
+  if (packaged) {
+    const boxReady = Boolean(inv.transferBoxEnabled && Number(inv.transferBoxWeightGrams) > 0)
+    const pieceReady = Boolean(inv.transferPieceEnabled && Number(inv.transferPieceWeightGrams) > 0)
+    if (!boxReady && !pieceReady) {
+      return { transferable: false, nonTransferReason: '该 SKU 未配置箱/颗调拨规格' }
+    }
+  }
+  return { transferable: true, nonTransferReason: '' }
+}
+
+/** 计算缺货/偏低记录的统一补货建议与可调拨状态 */
+export function computeReplenishment(item, record) {
+  const flag = isLowOrOut(item, record)
+  if (!flag.isOut && !flag.isLow) return null
+  const urgency = flag.isOut ? 'out' : 'low'
+  let suggestedQty = null
+  if (
+    item.inputType === 'integer'
+    && Number.isInteger(item.targetStock)
+    && item.targetStock > 0
+    && record?.intValue !== null
+    && record?.intValue !== undefined
+  ) {
+    suggestedQty = Math.max(1, item.targetStock - record.intValue)
+  }
+  const prefix = urgency === 'out' ? '缺货' : '偏低'
+  const unitSuffix = item.unit ? ` ${item.unit}` : ''
+  const suggestionLabel = suggestedQty !== null
+    ? `${prefix} · 建议补 ${suggestedQty}${unitSuffix}`
+    : (urgency === 'out' ? '缺货 · 急补' : '偏低 · 建议补')
+  const { transferable, nonTransferReason } = evaluateTransferability(item)
+  return {
+    urgency,
+    suggestedQty,
+    suggestionLabel,
+    transferable,
+    nonTransferReason,
+  }
+}
+
+export function levelLabel(val) {
+  if (val === 2) return '充足'
+  if (val === 1) return '偏低需补'
+  if (val === 0) return '缺货'
+  return ''
+}
+
+function isLowOrOut(item, record) {
+  if (!record) return { isOut: false, isLow: false }
+  if (item.inputType === 'level') {
+    if (record.levelValue === 0) return { isOut: true, isLow: false }
+    if (record.levelValue === 1) return { isOut: false, isLow: true }
+    return { isOut: false, isLow: false }
+  }
+  if (record.intValue === null || record.intValue === undefined) return { isOut: false, isLow: false }
+  const thr = item.lowThreshold ?? 0
+  if (record.intValue === 0) return { isOut: true, isLow: false }
+  if (record.intValue <= thr) return { isOut: false, isLow: true }
+  return { isOut: false, isLow: false }
+}
+
+function assertNotFutureDate(dateStr, todayStr) {
+  if (dateStr > todayStr) {
+    throw makeError('不可对未来日期进行盘点', 400, 'FUTURE_DATE_FORBIDDEN')
+  }
+}
+
+/** 评估当前用户对该门店指定日期盘点单的读写权限 */
+function evaluateSheetPermissions(user, dateStr, sheet, todayStr) {
+  const isFutureDate = dateStr > todayStr
+  const isLockedByDate = dateStr < todayStr
+  const isSubmitted = sheet?.status === 'submitted'
+  const adminDev = isAdminOrDev(user)
+  let canEdit = false
+  let canSubmit = false
+  let canRevise = false
+  let lockReason = ''
+
+  if (isFutureDate) {
+    lockReason = '不可对未来日期进行盘点'
+  } else if (isLockedByDate) {
+    // 隔天起自动锁定：仅 developer/admin 可通过 /revise 填原因修正
+    canRevise = adminDev
+    lockReason = adminDev
+      ? '已跨日自动锁定，需使用管理员受控修正并填写原因'
+      : '已跨日自动锁定，仅管理员或开发者可修正'
+  } else if (!isSubmitted) {
+    canEdit = true
+    canSubmit = true
+  } else {
+    // 当天已提交：原盘点人、本店店长、admin/developer 可修改（需走 submit 留痕）
+    const isOriginalCounter = Boolean(sheet.counterUserId && sheet.counterUserId === user?.id)
+    const isStoreManager = user?.role === 'manager'
+    const canSameDayModify = adminDev || isStoreManager || isOriginalCounter
+    canEdit = canSameDayModify
+    canSubmit = canSameDayModify
+    if (!canSameDayModify) {
+      lockReason = `当日已由 ${sheet.counterName || '他人'} 提交，仅原盘点人、本店店长或管理员可修改`
+    }
+  }
+
+  return {
+    canEdit,
+    canSubmit,
+    canRevise,
+    isFutureDate,
+    isLockedByDate,
+    isSubmitted,
+    lockReason,
+    canViewOverview: isOverviewRole(user),
+    canManageConfig: adminDev,
+  }
+}
+
+/** 加载门店启用分类与品项 */
+async function loadEnabledStoreItems(storeKey, db = prisma) {
+  await ensureStoreDailyInventoryInitialized(storeKey, db)
+  const links = await db.dailyInventoryStoreItem.findMany({
+    where: {
+      storeKey,
+      enabled: true,
+      item: {
+        isActive: true,
+        category: { isActive: true },
+      },
+    },
+    include: {
+      item: {
+        include: {
+          category: true,
+          inventoryItem: { select: INVENTORY_ITEM_SELECT },
+        },
+      },
+    },
+  })
+  links.sort((a, b) => {
+    const catDiff = (a.item.category.sortOrder || 0) - (b.item.category.sortOrder || 0)
+    if (catDiff !== 0) return catDiff
+    const orderA = a.sortOrderOverride ?? a.item.sortOrder ?? 0
+    const orderB = b.sortOrderOverride ?? b.item.sortOrder ?? 0
+    if (orderA !== orderB) return orderA - orderB
+    return a.item.name.localeCompare(b.item.name, 'zh-CN')
+  })
+  return links.map((l) => ({
+    ...l.item,
+    effectiveSortOrder: l.sortOrderOverride ?? l.item.sortOrder,
+  }))
+}
+
+/** 校验并规整前端提交的明细数组 */
+function validateAndNormalizeRecords(rawRecords, enabledItemsById) {
+  if (!Array.isArray(rawRecords)) throw makeError('盘点明细格式不正确', 400)
+  const out = []
+  const seen = new Set()
+  for (const row of rawRecords) {
+    const itemId = String(row?.itemId || '').trim()
+    if (!itemId || seen.has(itemId)) continue
+    const item = enabledItemsById.get(itemId)
+    if (!item) continue // 忽略该门店未启用的品项
+    seen.add(itemId)
+    const note = String(row?.note ?? '').trim().slice(0, 200)
+    if (item.inputType === 'level') {
+      const rawVal = row?.levelValue
+      if (rawVal === null || rawVal === undefined || rawVal === '') {
+        out.push({ itemId, intValue: null, levelValue: null, note })
+        continue
+      }
+      const lv = Number(rawVal)
+      if (!Number.isInteger(lv) || ![0, 1, 2].includes(lv)) {
+        throw makeError(`「${item.name}」档位仅支持 0（缺货）/ 1（偏低）/ 2（充足）`, 400)
+      }
+      out.push({ itemId, intValue: null, levelValue: lv, note })
+    } else {
+      const rawVal = row?.intValue
+      if (rawVal === null || rawVal === undefined || rawVal === '') {
+        out.push({ itemId, intValue: null, levelValue: null, note })
+        continue
+      }
+      const n = Number(rawVal)
+      if (!Number.isInteger(n) || n < 0 || n > 999999) {
+        throw makeError(`「${item.name}」数量必须为 0–999999 的非负整数`, 400)
+      }
+      out.push({ itemId, intValue: n, levelValue: null, note })
+    }
+  }
+  return out
+}
+
+function snapshotRecords(records, itemsById) {
+  const snap = {}
+  for (const r of records || []) {
+    const it = itemsById.get(r.itemId)
+    const val = it?.inputType === 'level' ? r.levelValue : r.intValue
+    if (val === null || val === undefined) continue
+    snap[r.itemId] = {
+      name: it?.name || r.itemId,
+      value: val,
+      inputType: it?.inputType || 'integer',
+    }
+  }
+  return snap
+}
+
+// ---------------- 1. 轻量今日状态（首页快捷卡片用，所有有权限员工可调） ----------------
+dailyInventoryRouter.get('/daily-inventory/status', wrap(async (req, res) => {
+  if (!dbReady()) throw makeError('数据库未配置', 503)
+  await ensureDailyInventoryTemplates()
+  const now = getShanghaiNow()
+  const { dateStr, dateObj } = parseDateStr(req.query.date, now.dateStr)
+  const stores = await accessibleStoresFor(req.user)
+  const storeKeys = stores.map((s) => s.key)
+  const [sheets, configs] = await Promise.all([
+    storeKeys.length
+      ? prisma.dailyInventorySheet.findMany({
+          where: { storeKey: { in: storeKeys }, date: dateObj },
+          select: { storeKey: true, status: true, counterName: true, submittedAt: true },
+        })
+      : [],
+    storeKeys.length
+      ? prisma.dailyInventoryStoreConfig.findMany({
+          where: { storeKey: { in: storeKeys } },
+        })
+      : [],
+  ])
+  const sheetMap = new Map(sheets.map((s) => [s.storeKey, s]))
+  const cfgMap = new Map(configs.map((c) => [c.storeKey, c.earliestTime]))
+  const rows = stores.map((s) => {
+    const sh = sheetMap.get(s.key)
+    return {
+      storeKey: s.key,
+      storeName: s.name,
+      earliestTime: cfgMap.get(s.key) || STORE_EARLIEST_TIMES[s.key] || '21:45',
+      status: sh?.status || 'none',
+      counterName: sh?.counterName || '',
+      submittedAt: sh?.submittedAt ? sh.submittedAt.toISOString() : null,
+    }
+  })
+  res.json({ ok: true, date: dateStr, serverTime: now, rows })
+}))
+
+// ---------------- 2. 获取门店盘点单与品项清单 ----------------
+dailyInventoryRouter.get('/daily-inventory/sheet', wrap(async (req, res) => {
+  if (!dbReady()) throw makeError('数据库未配置', 503)
+  await ensureDailyInventoryTemplates()
+  const now = getShanghaiNow()
+  const stores = await accessibleStoresFor(req.user)
+  const defaultStore = stores[0]?.key || ''
+  const storeKey = assertStoreAccess(req.user, req.query.storeKey || defaultStore)
+  const { dateStr, dateObj } = parseDateStr(req.query.date, now.dateStr)
+
+  const [enabledItems, storeConfig, sheet, prevSheet] = await Promise.all([
+    loadEnabledStoreItems(storeKey),
+    prisma.dailyInventoryStoreConfig.findUnique({ where: { storeKey } }),
+    prisma.dailyInventorySheet.findUnique({
+      where: { storeKey_date: { storeKey, date: dateObj } },
+      include: {
+        records: true,
+        audits: { orderBy: { createdAt: 'desc' }, take: 20 },
+      },
+    }),
+    prisma.dailyInventorySheet.findFirst({
+      where: { storeKey, status: 'submitted', date: { lt: dateObj } },
+      orderBy: { date: 'desc' },
+      include: { records: true },
+    }),
+  ])
+
+  const recordMap = new Map((sheet?.records || []).map((r) => [r.itemId, r]))
+  const prevMap = new Map((prevSheet?.records || []).map((r) => [r.itemId, r]))
+
+  const catGroups = new Map()
+  for (const it of enabledItems) {
+    const cat = it.category
+    if (!catGroups.has(cat.id)) {
+      catGroups.set(cat.id, {
+        id: cat.id,
+        code: cat.code,
+        name: cat.name,
+        sortOrder: cat.sortOrder,
+        showSum: cat.showSum,
+        hintText: cat.hintText,
+        items: [],
+      })
+    }
+    const rec = recordMap.get(it.id) || null
+    const prev = prevMap.get(it.id) || null
+    const transferMeta = evaluateTransferability(it)
+    const replenishment = computeReplenishment(it, rec)
+    catGroups.get(cat.id).items.push({
+      id: it.id,
+      categoryId: it.categoryId,
+      categoryCode: cat.code,
+      name: it.name,
+      unit: it.unit,
+      inputType: it.inputType,
+      lowThreshold: it.lowThreshold,
+      targetStock: it.targetStock ?? null,
+      inventoryItemId: it.inventoryItemId || null,
+      inventoryItem: serializeInventoryItemSummary(it.inventoryItem),
+      transferable: transferMeta.transferable,
+      nonTransferReason: transferMeta.nonTransferReason,
+      replenishment,
+      sortOrder: it.effectiveSortOrder,
+      intValue: rec ? rec.intValue : null,
+      levelValue: rec ? rec.levelValue : null,
+      note: rec ? rec.note : '',
+      prevIntValue: prev ? prev.intValue : null,
+      prevLevelValue: prev ? prev.levelValue : null,
+    })
+  }
+
+  const permissions = evaluateSheetPermissions(req.user, dateStr, sheet, now.dateStr)
+  res.json({
+    ok: true,
+    storeKey,
+    storeName: stores.find((s) => s.key === storeKey)?.name || fixedStoreName(storeKey, storeKey),
+    date: dateStr,
+    serverTime: now,
+    earliestTime: storeConfig?.earliestTime || STORE_EARLIEST_TIMES[storeKey] || '21:45',
+    previousDate: prevSheet ? formatDateOnly(prevSheet.date) : null,
+    stores,
+    permissions,
+    sheet: sheet
+      ? {
+          id: sheet.id,
+          storeKey: sheet.storeKey,
+          date: formatDateOnly(sheet.date),
+          status: sheet.status,
+          counterUserId: sheet.counterUserId,
+          counterName: sheet.counterName,
+          submittedAt: sheet.submittedAt ? sheet.submittedAt.toISOString() : null,
+          version: sheet.version,
+          updatedAt: sheet.updatedAt.toISOString(),
+        }
+      : null,
+    categories: [...catGroups.values()],
+    audits: (sheet?.audits || []).map((a) => ({
+      id: a.id,
+      action: a.action,
+      operatorName: a.operatorName,
+      reason: a.reason,
+      beforeJson: a.beforeJson,
+      afterJson: a.afterJson,
+      createdAt: a.createdAt.toISOString(),
+    })),
+  })
+}))
+
+// ---------------- 3. 一键沿用最近一次已提交数据（仅预填/存草稿，不自动提交） ----------------
+dailyInventoryRouter.post('/daily-inventory/copy-previous', wrap(async (req, res) => {
+  if (!dbReady()) throw makeError('数据库未配置', 503)
+  await ensureDailyInventoryTemplates()
+  const now = getShanghaiNow()
+  const storeKey = assertStoreAccess(req.user, req.body?.storeKey)
+  const { dateStr, dateObj } = parseDateStr(req.body?.date, now.dateStr)
+  assertNotFutureDate(dateStr, now.dateStr)
+
+  const existing = await prisma.dailyInventorySheet.findUnique({
+    where: { storeKey_date: { storeKey, date: dateObj } },
+  })
+  const perms = evaluateSheetPermissions(req.user, dateStr, existing, now.dateStr)
+  if (!perms.canEdit) throw makeError(perms.lockReason || '当前盘点单不可编辑', 403, 'EDIT_FORBIDDEN')
+
+  const prevSheet = await prisma.dailyInventorySheet.findFirst({
+    where: { storeKey, status: 'submitted', date: { lt: dateObj } },
+    orderBy: { date: 'desc' },
+    include: { records: true },
+  })
+  if (!prevSheet) {
+    throw makeError('暂无可沿用的历史已提交盘点记录', 404, 'NO_PREVIOUS_SHEET')
+  }
+
+  const enabledItems = await loadEnabledStoreItems(storeKey)
+  const enabledMap = new Map(enabledItems.map((it) => [it.id, it]))
+  const copied = []
+  for (const r of prevSheet.records) {
+    const it = enabledMap.get(r.itemId)
+    if (!it) continue
+    if (it.inputType === 'level' && r.levelValue !== null && r.levelValue !== undefined) {
+      copied.push({ itemId: it.id, intValue: null, levelValue: r.levelValue, note: '' })
+    } else if (it.inputType !== 'level' && r.intValue !== null && r.intValue !== undefined) {
+      copied.push({ itemId: it.id, intValue: r.intValue, levelValue: null, note: '' })
+    }
+  }
+
+  // 若当日尚未提交，直接落草稿；若当日已提交（同日修改场景），仅返回预填数组由前端核对后再提交
+  let sheetId = existing?.id || ''
+  if (!existing || existing.status !== 'submitted') {
+    const result = await prisma.$transaction(async (tx) => {
+      const sheet = existing
+        ? await tx.dailyInventorySheet.update({
+            where: { id: existing.id },
+            data: { updatedAt: new Date() },
+          })
+        : await tx.dailyInventorySheet.create({
+            data: {
+              id: `dis-${crypto.randomUUID()}`,
+              storeKey,
+              date: dateObj,
+              status: 'draft',
+              counterUserId: req.user.id || '',
+              counterName: userDisplayName(req.user),
+            },
+          })
+      for (const row of copied) {
+        await tx.dailyInventoryRecord.upsert({
+          where: { sheetId_itemId: { sheetId: sheet.id, itemId: row.itemId } },
+          update: { intValue: row.intValue, levelValue: row.levelValue },
+          create: {
+            id: `dir-${crypto.randomUUID()}`,
+            sheetId: sheet.id,
+            itemId: row.itemId,
+            intValue: row.intValue,
+            levelValue: row.levelValue,
+            note: '',
+          },
+        })
+      }
+      return sheet
+    })
+    sheetId = result.id
+  }
+
+  res.json({
+    ok: true,
+    sheetId,
+    sourceDate: formatDateOnly(prevSheet.date),
+    copiedCount: copied.length,
+    records: copied,
+  })
+}))
+
+// ---------------- 4. 保存草稿 ----------------
+dailyInventoryRouter.post('/daily-inventory/draft', wrap(async (req, res) => {
+  if (!dbReady()) throw makeError('数据库未配置', 503)
+  await ensureDailyInventoryTemplates()
+  const now = getShanghaiNow()
+  const storeKey = assertStoreAccess(req.user, req.body?.storeKey)
+  const { dateStr, dateObj } = parseDateStr(req.body?.date, now.dateStr)
+  assertNotFutureDate(dateStr, now.dateStr)
+
+  const existing = await prisma.dailyInventorySheet.findUnique({
+    where: { storeKey_date: { storeKey, date: dateObj } },
+  })
+  if (dateStr < now.dateStr) {
+    throw makeError('隔天盘点已自动锁定，不可保存草稿', 403, 'LOCKED_PAST_DATE')
+  }
+  if (existing?.status === 'submitted') {
+    throw makeError('当日盘点已提交，请直接核对后重新提交以保留修改留痕', 409, 'ALREADY_SUBMITTED')
+  }
+
+  const enabledItems = await loadEnabledStoreItems(storeKey)
+  const enabledMap = new Map(enabledItems.map((it) => [it.id, it]))
+  const normalized = validateAndNormalizeRecords(req.body?.records || [], enabledMap)
+
+  const sheet = await prisma.$transaction(async (tx) => {
+    const sh = existing
+      ? await tx.dailyInventorySheet.update({
+          where: { id: existing.id },
+          data: {
+            counterUserId: req.user.id || existing.counterUserId,
+            counterName: userDisplayName(req.user) || existing.counterName,
+            updatedAt: new Date(),
+          },
+        })
+      : await tx.dailyInventorySheet.create({
+          data: {
+            id: `dis-${crypto.randomUUID()}`,
+            storeKey,
+            date: dateObj,
+            status: 'draft',
+            counterUserId: req.user.id || '',
+            counterName: userDisplayName(req.user),
+          },
+        })
+    for (const row of normalized) {
+      await tx.dailyInventoryRecord.upsert({
+        where: { sheetId_itemId: { sheetId: sh.id, itemId: row.itemId } },
+        update: { intValue: row.intValue, levelValue: row.levelValue, note: row.note },
+        create: {
+          id: `dir-${crypto.randomUUID()}`,
+          sheetId: sh.id,
+          itemId: row.itemId,
+          intValue: row.intValue,
+          levelValue: row.levelValue,
+          note: row.note,
+        },
+      })
+    }
+    return sh
+  })
+
+  res.json({
+    ok: true,
+    savedCount: normalized.length,
+    sheet: {
+      id: sheet.id,
+      storeKey: sheet.storeKey,
+      date: formatDateOnly(sheet.date),
+      status: sheet.status,
+      counterName: sheet.counterName,
+      updatedAt: sheet.updatedAt.toISOString(),
+    },
+  })
+}))
+
+// ---------------- 5. 提交盘点（含当天修改留痕 + 最早时间软提醒） ----------------
+dailyInventoryRouter.post('/daily-inventory/submit', wrap(async (req, res) => {
+  if (!dbReady()) throw makeError('数据库未配置', 503)
+  await ensureDailyInventoryTemplates()
+  const now = getShanghaiNow()
+  const storeKey = assertStoreAccess(req.user, req.body?.storeKey)
+  const { dateStr, dateObj } = parseDateStr(req.body?.date, now.dateStr)
+  assertNotFutureDate(dateStr, now.dateStr)
+
+  if (dateStr < now.dateStr) {
+    throw makeError('隔天起已自动锁定，仅管理员或开发者可通过受控修正修改', 403, 'LOCKED_PAST_DATE')
+  }
+
+  const existing = await prisma.dailyInventorySheet.findUnique({
+    where: { storeKey_date: { storeKey, date: dateObj } },
+    include: { records: true },
+  })
+  const perms = evaluateSheetPermissions(req.user, dateStr, existing, now.dateStr)
+  if (!perms.canSubmit) {
+    throw makeError(perms.lockReason || '无权提交或修改该盘点单', 403, 'SUBMIT_FORBIDDEN')
+  }
+
+  const storeConfig = await prisma.dailyInventoryStoreConfig.findUnique({ where: { storeKey } })
+  const earliestTime = storeConfig?.earliestTime || STORE_EARLIEST_TIMES[storeKey] || '21:45'
+  const earlyConfirmed = req.body?.earlyConfirmed === true
+  if (dateStr === now.dateStr && now.timeStr < earliestTime && !earlyConfirmed) {
+    throw makeError(
+      `当前早于本店规定盘点时间（${earliestTime}），确认提前提交？`,
+      409,
+      'EARLY_CONFIRM_REQUIRED',
+      { earliestTime, currentTime: now.timeStr },
+    )
+  }
+
+  const enabledItems = await loadEnabledStoreItems(storeKey)
+  const enabledMap = new Map(enabledItems.map((it) => [it.id, it]))
+  const normalized = validateAndNormalizeRecords(req.body?.records || [], enabledMap)
+  const filledCount = normalized.filter((r) => r.intValue !== null || r.levelValue !== null).length
+  if (filledCount === 0) {
+    throw makeError('请至少填写 1 项盘点数据后再提交', 400, 'EMPTY_RECORDS')
+  }
+
+  const wasSubmitted = existing?.status === 'submitted'
+  const beforeSnap = wasSubmitted ? snapshotRecords(existing.records, enabledMap) : null
+  const operatorId = req.user.id || ''
+  const operatorName = userDisplayName(req.user)
+  const action = wasSubmitted ? 'same_day_edit' : 'submit'
+  const reason = String(req.body?.reason || '').trim().slice(0, 200) || (earlyConfirmed && now.timeStr < earliestTime ? `提前提交（当前 ${now.timeStr} < ${earliestTime}）` : '')
+
+  const { sheet, audit } = await prisma.$transaction(async (tx) => {
+    const submittedAt = new Date()
+    const sh = existing
+      ? await tx.dailyInventorySheet.update({
+          where: { id: existing.id },
+          data: {
+            status: 'submitted',
+            // 首次提交绑定原盘点人；当天修改保留原盘点人，修改人记入审计日志
+            counterUserId: wasSubmitted && existing.counterUserId ? existing.counterUserId : operatorId,
+            counterName: wasSubmitted && existing.counterName ? existing.counterName : operatorName,
+            submittedAt: wasSubmitted && existing.submittedAt ? existing.submittedAt : submittedAt,
+            version: { increment: 1 },
+          },
+        })
+      : await tx.dailyInventorySheet.create({
+          data: {
+            id: `dis-${crypto.randomUUID()}`,
+            storeKey,
+            date: dateObj,
+            status: 'submitted',
+            counterUserId: operatorId,
+            counterName: operatorName,
+            submittedAt,
+            version: 1,
+          },
+        })
+
+    for (const row of normalized) {
+      await tx.dailyInventoryRecord.upsert({
+        where: { sheetId_itemId: { sheetId: sh.id, itemId: row.itemId } },
+        update: { intValue: row.intValue, levelValue: row.levelValue, note: row.note },
+        create: {
+          id: `dir-${crypto.randomUUID()}`,
+          sheetId: sh.id,
+          itemId: row.itemId,
+          intValue: row.intValue,
+          levelValue: row.levelValue,
+          note: row.note,
+        },
+      })
+    }
+
+    const latestRecords = await tx.dailyInventoryRecord.findMany({ where: { sheetId: sh.id } })
+    const afterSnap = snapshotRecords(latestRecords, enabledMap)
+    const au = await tx.dailyInventoryAudit.create({
+      data: {
+        id: `dia-${crypto.randomUUID()}`,
+        sheetId: sh.id,
+        action,
+        operatorUserId: operatorId,
+        operatorName,
+        reason,
+        beforeJson: beforeSnap,
+        afterJson: afterSnap,
+      },
+    })
+    return { sheet: sh, audit: au }
+  })
+
+  res.json({
+    ok: true,
+    action,
+    sheet: {
+      id: sheet.id,
+      storeKey: sheet.storeKey,
+      date: formatDateOnly(sheet.date),
+      status: sheet.status,
+      counterUserId: sheet.counterUserId,
+      counterName: sheet.counterName,
+      submittedAt: sheet.submittedAt ? sheet.submittedAt.toISOString() : null,
+      version: sheet.version,
+    },
+    audit: {
+      id: audit.id,
+      action: audit.action,
+      operatorName: audit.operatorName,
+      reason: audit.reason,
+      createdAt: audit.createdAt.toISOString(),
+    },
+  })
+}))
+
+// ---------------- 6. 隔天受控修正（仅 developer / admin，必填修正原因 >= 2 字） ----------------
+dailyInventoryRouter.post('/daily-inventory/revise', wrap(async (req, res) => {
+  if (!dbReady()) throw makeError('数据库未配置', 503)
+  if (!isAdminOrDev(req.user)) {
+    throw makeError('仅管理员或开发者可执行受控修正', 403, 'ADMIN_REQUIRED')
+  }
+  await ensureDailyInventoryTemplates()
+  const now = getShanghaiNow()
+  const storeKey = assertStoreAccess(req.user, req.body?.storeKey)
+  const { dateStr, dateObj } = parseDateStr(req.body?.date, now.dateStr)
+  assertNotFutureDate(dateStr, now.dateStr)
+  const reason = String(req.body?.reason || '').trim()
+  if (reason.length < 2) {
+    throw makeError('受控修正必须填写不少于 2 个字的修正原因', 400, 'REASON_REQUIRED')
+  }
+
+  const enabledItems = await loadEnabledStoreItems(storeKey)
+  const enabledMap = new Map(enabledItems.map((it) => [it.id, it]))
+  const normalized = validateAndNormalizeRecords(req.body?.records || [], enabledMap)
+
+  const existing = await prisma.dailyInventorySheet.findUnique({
+    where: { storeKey_date: { storeKey, date: dateObj } },
+    include: { records: true },
+  })
+  const beforeSnap = existing ? snapshotRecords(existing.records, enabledMap) : null
+  const operatorId = req.user.id || ''
+  const operatorName = userDisplayName(req.user)
+
+  const { sheet, audit } = await prisma.$transaction(async (tx) => {
+    const sh = existing
+      ? await tx.dailyInventorySheet.update({
+          where: { id: existing.id },
+          data: {
+            status: 'submitted',
+            submittedAt: existing.submittedAt || new Date(),
+            counterUserId: existing.counterUserId || operatorId,
+            counterName: existing.counterName || operatorName,
+            version: { increment: 1 },
+          },
+        })
+      : await tx.dailyInventorySheet.create({
+          data: {
+            id: `dis-${crypto.randomUUID()}`,
+            storeKey,
+            date: dateObj,
+            status: 'submitted',
+            counterUserId: operatorId,
+            counterName: operatorName,
+            submittedAt: new Date(),
+            version: 1,
+          },
+        })
+
+    for (const row of normalized) {
+      await tx.dailyInventoryRecord.upsert({
+        where: { sheetId_itemId: { sheetId: sh.id, itemId: row.itemId } },
+        update: { intValue: row.intValue, levelValue: row.levelValue, note: row.note },
+        create: {
+          id: `dir-${crypto.randomUUID()}`,
+          sheetId: sh.id,
+          itemId: row.itemId,
+          intValue: row.intValue,
+          levelValue: row.levelValue,
+          note: row.note,
+        },
+      })
+    }
+
+    const latestRecords = await tx.dailyInventoryRecord.findMany({ where: { sheetId: sh.id } })
+    const afterSnap = snapshotRecords(latestRecords, enabledMap)
+    const au = await tx.dailyInventoryAudit.create({
+      data: {
+        id: `dia-${crypto.randomUUID()}`,
+        sheetId: sh.id,
+        action: 'admin_revise',
+        operatorUserId: operatorId,
+        operatorName,
+        reason: reason.slice(0, 300),
+        beforeJson: beforeSnap,
+        afterJson: afterSnap,
+      },
+    })
+    return { sheet: sh, audit: au }
+  })
+
+  res.json({
+    ok: true,
+    sheet: {
+      id: sheet.id,
+      storeKey: sheet.storeKey,
+      date: formatDateOnly(sheet.date),
+      status: sheet.status,
+      counterName: sheet.counterName,
+      submittedAt: sheet.submittedAt ? sheet.submittedAt.toISOString() : null,
+      version: sheet.version,
+    },
+    audit: {
+      id: audit.id,
+      action: audit.action,
+      operatorName: audit.operatorName,
+      reason: audit.reason,
+      createdAt: audit.createdAt.toISOString(),
+    },
+  })
+}))
+
+// ---------------- 7. 盘点总览（多店状态 + 缺货/偏低红榜） ----------------
+dailyInventoryRouter.get('/daily-inventory/overview', wrap(async (req, res) => {
+  if (!dbReady()) throw makeError('数据库未配置', 503)
+  if (!isOverviewRole(req.user)) {
+    throw makeError('无权查看盘点总览', 403, 'OVERVIEW_FORBIDDEN')
+  }
+  await ensureDailyInventoryTemplates()
+  const now = getShanghaiNow()
+  const { dateStr, dateObj } = parseDateStr(req.query.date, now.dateStr)
+  const stores = await accessibleStoresFor(req.user)
+
+  const storeSummaries = []
+  const alerts = []
+
+  for (const s of stores) {
+    const [enabledItems, cfg, sheet] = await Promise.all([
+      loadEnabledStoreItems(s.key),
+      prisma.dailyInventoryStoreConfig.findUnique({ where: { storeKey: s.key } }),
+      prisma.dailyInventorySheet.findUnique({
+        where: { storeKey_date: { storeKey: s.key, date: dateObj } },
+        include: { records: true },
+      }),
+    ])
+    const recMap = new Map((sheet?.records || []).map((r) => [r.itemId, r]))
+    let filledCount = 0
+    let outCount = 0
+    let lowCount = 0
+    let transferableAlertCount = 0
+    let nonTransferableAlertCount = 0
+    const catSums = {}
+
+    for (const it of enabledItems) {
+      const rec = recMap.get(it.id)
+      const hasValue = rec && (it.inputType === 'level' ? rec.levelValue !== null : rec.intValue !== null)
+      if (hasValue) filledCount += 1
+      if (it.category.showSum && it.inputType === 'integer') {
+        catSums[it.category.name] = (catSums[it.category.name] || 0) + (rec?.intValue || 0)
+      }
+      if (hasValue) {
+        const flag = isLowOrOut(it, rec)
+        if (flag.isOut) outCount += 1
+        if (flag.isLow) lowCount += 1
+        if (flag.isOut || flag.isLow) {
+          const replenishment = computeReplenishment(it, rec)
+          if (replenishment?.transferable) transferableAlertCount += 1
+          else nonTransferableAlertCount += 1
+          alerts.push({
+            storeKey: s.key,
+            storeName: s.name,
+            categoryCode: it.category.code,
+            categoryName: it.category.name,
+            itemId: it.id,
+            itemName: it.name,
+            unit: it.unit,
+            inputType: it.inputType,
+            targetStock: it.targetStock ?? null,
+            inventoryItemId: it.inventoryItemId || null,
+            inventoryItem: serializeInventoryItemSummary(it.inventoryItem),
+            value: it.inputType === 'level' ? rec.levelValue : rec.intValue,
+            valueText: it.inputType === 'level' ? levelLabel(rec.levelValue) : `${rec.intValue}${it.unit}`,
+            severity: flag.isOut ? 'out' : 'low',
+            replenishment,
+          })
+        }
+      }
+    }
+
+    storeSummaries.push({
+      storeKey: s.key,
+      storeName: s.name,
+      earliestTime: cfg?.earliestTime || STORE_EARLIEST_TIMES[s.key] || '21:45',
+      status: sheet?.status || 'none',
+      counterName: sheet?.counterName || '',
+      submittedAt: sheet?.submittedAt ? sheet.submittedAt.toISOString() : null,
+      totalItems: enabledItems.length,
+      filledCount,
+      outCount,
+      lowCount,
+      transferableAlertCount,
+      nonTransferableAlertCount,
+      catSums,
+    })
+  }
+
+  alerts.sort((a, b) => {
+    if (a.severity !== b.severity) return a.severity === 'out' ? -1 : 1
+    return a.storeName.localeCompare(b.storeName, 'zh-CN') || a.categoryName.localeCompare(b.categoryName, 'zh-CN')
+  })
+
+  res.json({
+    ok: true,
+    date: dateStr,
+    serverTime: now,
+    stores: storeSummaries,
+    alerts,
+  })
+}))
+
+// ---------------- 8. 导出 Excel / CSV（宽表：行=分类+品项+小计，列=日期） ----------------
+dailyInventoryRouter.get('/daily-inventory/export', wrap(async (req, res) => {
+  if (!dbReady()) throw makeError('数据库未配置', 503)
+  if (!isOverviewRole(req.user)) throw makeError('无权导出盘点数据', 403)
+  await ensureDailyInventoryTemplates()
+  const now = getShanghaiNow()
+  const storeKey = assertStoreAccess(req.user, req.query.storeKey)
+  const { dateStr: fromStr, dateObj: fromObj } = parseDateStr(req.query.from, now.dateStr)
+  const { dateStr: toStr, dateObj: toObj } = parseDateStr(req.query.to, now.dateStr)
+  if (fromStr > toStr) throw makeError('开始日期不能晚于结束日期', 400)
+  const format = String(req.query.format || 'xlsx').toLowerCase() === 'csv' ? 'csv' : 'xlsx'
+
+  const [enabledItems, sheets, storeRow] = await Promise.all([
+    loadEnabledStoreItems(storeKey),
+    prisma.dailyInventorySheet.findMany({
+      where: { storeKey, date: { gte: fromObj, lte: toObj } },
+      orderBy: { date: 'asc' },
+      include: { records: true },
+    }),
+    prisma.store.findUnique({ where: { key: storeKey }, select: { name: true } }),
+  ])
+  const sName = storeRow?.name || fixedStoreName(storeKey, storeKey)
+
+  const dates = []
+  const cur = new Date(fromObj)
+  while (cur <= toObj && dates.length < 93) {
+    dates.push(cur.toISOString().slice(0, 10))
+    cur.setUTCDate(cur.getUTCDate() + 1)
+  }
+
+  const sheetByDate = new Map(sheets.map((sh) => [formatDateOnly(sh.date), sh]))
+  const header = ['分类', '品项', '单位', ...dates]
+  const matrix = [header]
+  matrix.push([
+    '盘点人',
+    '',
+    '',
+    ...dates.map((d) => {
+      const sh = sheetByDate.get(d)
+      if (!sh) return ''
+      return sh.status === 'submitted' ? (sh.counterName || '已提交') : `${sh.counterName || ''}(草稿)`
+    }),
+  ])
+
+  const catGroups = new Map()
+  for (const it of enabledItems) {
+    if (!catGroups.has(it.categoryId)) catGroups.set(it.categoryId, { cat: it.category, items: [] })
+    catGroups.get(it.categoryId).items.push(it)
+  }
+
+  for (const { cat, items } of catGroups.values()) {
+    for (const it of items) {
+      matrix.push([
+        cat.name,
+        it.name,
+        it.inputType === 'level' ? '三档' : it.unit,
+        ...dates.map((d) => {
+          const sh = sheetByDate.get(d)
+          const rec = sh?.records?.find((r) => r.itemId === it.id)
+          if (!rec) return ''
+          if (it.inputType === 'level') return rec.levelValue !== null ? `${levelLabel(rec.levelValue)}(${rec.levelValue})` : ''
+          return rec.intValue !== null ? rec.intValue : ''
+        }),
+      ])
+    }
+    if (cat.showSum) {
+      matrix.push([
+        cat.name,
+        '合计',
+        '',
+        ...dates.map((d) => {
+          const sh = sheetByDate.get(d)
+          if (!sh) return ''
+          let sum = 0
+          let any = false
+          for (const it of items) {
+            if (it.inputType !== 'integer') continue
+            const rec = sh.records.find((r) => r.itemId === it.id)
+            if (rec && rec.intValue !== null) {
+              sum += rec.intValue
+              any = true
+            }
+          }
+          return any ? sum : ''
+        }),
+      ])
+    }
+  }
+
+  const filenameBase = `每日盘点-${sName}-${fromStr}_${toStr}`
+  if (format === 'csv') {
+    const csvBody = matrix
+      .map((row) => row.map((cell) => `"${String(cell ?? '').replace(/"/g, '""')}"`).join(','))
+      .join('\n')
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8')
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filenameBase + '.csv')}`)
+    return res.send('\uFEFF' + csvBody)
+  }
+
+  const wb = XLSX.utils.book_new()
+  const ws = XLSX.utils.aoa_to_sheet(matrix)
+  XLSX.utils.book_append_sheet(wb, ws, sName.slice(0, 31))
+  const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' })
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+  res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filenameBase + '.xlsx')}`)
+  return res.send(buf)
+}))
+
+async function listSelectableMasterItems(db = prisma) {
+  const rows = await db.inventoryItem.findMany({
+    where: {
+      category: { in: ['product', 'material'] },
+      // 默认过滤掉未分类且停用的僵尸 SKU（保留已开启调拨或仍在用的商品/物料）
+      NOT: {
+        productCategoryId: null,
+        isActive: false,
+        transferEnabled: false,
+      },
+    },
+    select: INVENTORY_ITEM_SELECT,
+    orderBy: [
+      { transferEnabled: 'desc' },
+      { category: 'asc' },
+      { name: 'asc' },
+    ],
+    take: 1000,
+  })
+  return rows.map(serializeInventoryItemSummary)
+}
+
+// ---------------- 9. 模板配置（仅 developer / admin） ----------------
+dailyInventoryRouter.get('/daily-inventory/master-items', wrap(async (req, res) => {
+  if (!dbReady()) throw makeError('数据库未配置', 503)
+  if (!isAdminOrDev(req.user)) throw makeError('仅管理员或开发者可查看可选商品主档', 403, 'ADMIN_REQUIRED')
+  const rows = await listSelectableMasterItems()
+  res.json({ ok: true, rows })
+}))
+
+dailyInventoryRouter.get('/daily-inventory/config', wrap(async (req, res) => {
+  if (!dbReady()) throw makeError('数据库未配置', 503)
+  if (!isAdminOrDev(req.user)) throw makeError('仅管理员或开发者可查看模板配置', 403, 'ADMIN_REQUIRED')
+  await ensureDailyInventoryTemplates()
+
+  const [stores, categories, items, storeConfigs, masterItems] = await Promise.all([
+    listOperatingStores(),
+    prisma.dailyInventoryCategory.findMany({ orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] }),
+    prisma.dailyInventoryItem.findMany({
+      include: {
+        category: { select: { code: true } },
+        inventoryItem: { select: INVENTORY_ITEM_SELECT },
+      },
+      orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+    }),
+    prisma.dailyInventoryStoreConfig.findMany(),
+    listSelectableMasterItems(),
+  ])
+
+  for (const s of stores) {
+    if (!storeConfigs.some((c) => c.storeKey === s.key)) {
+      await ensureStoreDailyInventoryInitialized(s.key)
+    }
+  }
+  const freshStoreConfigs = await prisma.dailyInventoryStoreConfig.findMany()
+  const freshStoreItems = await prisma.dailyInventoryStoreItem.findMany()
+
+  const serializedItems = items.map((it) => {
+    const transferMeta = evaluateTransferability(it)
+    return {
+      id: it.id,
+      categoryId: it.categoryId,
+      name: it.name,
+      unit: it.unit,
+      inputType: it.inputType,
+      lowThreshold: it.lowThreshold,
+      targetStock: it.targetStock ?? null,
+      inventoryItemId: it.inventoryItemId || null,
+      inventoryItem: serializeInventoryItemSummary(it.inventoryItem),
+      transferable: transferMeta.transferable,
+      nonTransferReason: transferMeta.nonTransferReason,
+      sortOrder: it.sortOrder,
+      isActive: it.isActive,
+      createdAt: it.createdAt,
+      updatedAt: it.updatedAt,
+    }
+  })
+
+  res.json({
+    ok: true,
+    stores,
+    categories,
+    items: serializedItems,
+    masterItems,
+    storeConfigs: freshStoreConfigs,
+    storeItems: freshStoreItems,
+  })
+}))
+
+dailyInventoryRouter.put('/daily-inventory/config', wrap(async (req, res) => {
+  if (!dbReady()) throw makeError('数据库未配置', 503)
+  if (!isAdminOrDev(req.user)) throw makeError('仅管理员或开发者可修改模板配置', 403, 'ADMIN_REQUIRED')
+  await ensureDailyInventoryTemplates()
+
+  const body = req.body || {}
+  const action = String(body.action || '').trim()
+
+  if (action === 'upsert_category') {
+    const id = String(body.id || '').trim()
+    const name = String(body.name || '').trim().slice(0, 40)
+    if (!name) throw makeError('分类名称不能为空', 400)
+    const sortOrder = Number.isFinite(Number(body.sortOrder)) ? Math.round(Number(body.sortOrder)) : 100
+    const showSum = Boolean(body.showSum)
+    const hintText = String(body.hintText || '').trim().slice(0, 200)
+    const isActive = body.isActive !== false
+    if (id) {
+      const updated = await prisma.dailyInventoryCategory.update({
+        where: { id },
+        data: { name, sortOrder, showSum, hintText, isActive },
+      })
+      return res.json({ ok: true, category: updated })
+    }
+    const code = String(body.code || `cat_${Date.now().toString(36)}`).trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40)
+    const created = await prisma.dailyInventoryCategory.create({
+      data: { id: `dic-${crypto.randomUUID().slice(0, 12)}`, code, name, sortOrder, showSum, hintText, isActive },
+    })
+    return res.json({ ok: true, category: created })
+  }
+
+  if (action === 'upsert_item') {
+    const id = String(body.id || '').trim()
+    const categoryId = String(body.categoryId || '').trim()
+    const name = String(body.name || '').trim().slice(0, 60)
+    if (!categoryId || !name) throw makeError('分类与品项名称不能为空', 400)
+    const unit = String(body.unit || '').trim().slice(0, 20)
+    const inputType = body.inputType === 'level' ? 'level' : 'integer'
+    const lowThreshold = body.lowThreshold === '' || body.lowThreshold === null || body.lowThreshold === undefined
+      ? null
+      : Math.max(0, Math.round(Number(body.lowThreshold) || 0))
+    let targetStock = null
+    if (inputType === 'integer' && body.targetStock !== '' && body.targetStock !== null && body.targetStock !== undefined) {
+      const parsedTarget = Number(body.targetStock)
+      if (!Number.isInteger(parsedTarget) || parsedTarget < 1 || parsedTarget > 999999) {
+        throw makeError('建议安全库存必须为 1–999999 的正整数', 400)
+      }
+      targetStock = parsedTarget
+    }
+    const rawInventoryItemId = body.inventoryItemId === null || body.inventoryItemId === undefined
+      ? ''
+      : String(body.inventoryItemId).trim()
+    let inventoryItemId = null
+    if (rawInventoryItemId) {
+      const master = await prisma.inventoryItem.findUnique({
+        where: { id: rawInventoryItemId },
+        select: { id: true, category: true },
+      })
+      if (!master) throw makeError('关联的商品中心 SKU 不存在', 404)
+      inventoryItemId = master.id
+    }
+    const sortOrder = Number.isFinite(Number(body.sortOrder)) ? Math.round(Number(body.sortOrder)) : 100
+    const isActive = body.isActive !== false
+    if (id) {
+      const updated = await prisma.dailyInventoryItem.update({
+        where: { id },
+        data: { categoryId, name, unit, inputType, lowThreshold, targetStock, inventoryItemId, sortOrder, isActive },
+        include: { category: { select: { code: true } }, inventoryItem: { select: INVENTORY_ITEM_SELECT } },
+      })
+      const transferMeta = evaluateTransferability(updated)
+      return res.json({
+        ok: true,
+        item: {
+          ...updated,
+          inventoryItem: serializeInventoryItemSummary(updated.inventoryItem),
+          transferable: transferMeta.transferable,
+          nonTransferReason: transferMeta.nonTransferReason,
+        },
+      })
+    }
+    const created = await prisma.dailyInventoryItem.create({
+      data: {
+        id: `dii-${crypto.randomUUID().slice(0, 12)}`,
+        categoryId,
+        name,
+        unit,
+        inputType,
+        lowThreshold,
+        targetStock,
+        inventoryItemId,
+        sortOrder,
+        isActive,
+      },
+      include: { category: { select: { code: true } }, inventoryItem: { select: INVENTORY_ITEM_SELECT } },
+    })
+    const transferMeta = evaluateTransferability(created)
+    return res.json({
+      ok: true,
+      item: {
+        ...created,
+        inventoryItem: serializeInventoryItemSummary(created.inventoryItem),
+        transferable: transferMeta.transferable,
+        nonTransferReason: transferMeta.nonTransferReason,
+      },
+    })
+  }
+
+  if (action === 'update_store_config') {
+    const storeKey = String(body.storeKey || '').trim()
+    const earliestTime = String(body.earliestTime || '').trim()
+    if (!storeKey) throw makeError('门店不能为空', 400)
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(earliestTime)) {
+      throw makeError('最早盘点时间格式应为 HH:mm（如 20:45）', 400)
+    }
+    const cfg = await prisma.dailyInventoryStoreConfig.upsert({
+      where: { storeKey },
+      update: { earliestTime },
+      create: { id: `disc-${storeKey}`, storeKey, earliestTime },
+    })
+    return res.json({ ok: true, storeConfig: cfg })
+  }
+
+  if (action === 'update_store_items') {
+    const storeKey = String(body.storeKey || '').trim()
+    const items = Array.isArray(body.items) ? body.items : []
+    if (!storeKey) throw makeError('门店不能为空', 400)
+    await prisma.$transaction(async (tx) => {
+      for (const row of items) {
+        const itemId = String(row?.itemId || '').trim()
+        if (!itemId) continue
+        const enabled = Boolean(row.enabled)
+        const sortOrderOverride = row.sortOrderOverride === '' || row.sortOrderOverride === null || row.sortOrderOverride === undefined
+          ? null
+          : Math.round(Number(row.sortOrderOverride))
+        await tx.dailyInventoryStoreItem.upsert({
+          where: { storeKey_itemId: { storeKey, itemId } },
+          update: { enabled, sortOrderOverride },
+          create: {
+            id: `disi-${storeKey}-${itemId}`,
+            storeKey,
+            itemId,
+            enabled,
+            sortOrderOverride,
+          },
+        })
+      }
+    })
+    return res.json({ ok: true, updatedCount: items.length })
+  }
+
+  throw makeError('不支持的配置操作类型', 400)
+}))

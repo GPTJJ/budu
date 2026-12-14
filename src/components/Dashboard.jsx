@@ -32,6 +32,7 @@ const ProductCenterPage = lazy(() => import('./ProductCenterPage'))
 const PosPage = lazyRetry(() => import('./PosPage'))
 const InventoryRequestPage = lazy(() => import('./InventoryRequestPage'))
 const PurchaseReceiptPage = lazy(() => import('./PurchaseReceiptPage'))
+const DailyInventoryPage = lazy(() => import('./daily-inventory/DailyInventoryPage'))
 const PartnerManagementPage = lazy(() => import('./PartnerManagementPage'))
 const PartnerReplenishmentReviewPage = lazy(() => import('./PartnerReplenishmentReviewPage'))
 const PartnerAfterSalesPage = lazy(() => import('./PartnerAfterSalesPage'))
@@ -52,6 +53,7 @@ const pageTitles = {
   'store-orders': '订单记录',
   'store-pos': 'POS 点单',
   'product-center': '商品中心',
+  'inventory-daily-count': '每日盘点',
   'inventory-transfer': '门店调拨',
   'inventory-purchase': '采购入库',
   'partner-management': '合作商档案',
@@ -100,6 +102,8 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
   // Gate 7：有稳定 Employee.id 时直接以 id 打开档案（重名员工不再按姓名命中错误档案）
   const [profileTargetId, setProfileTargetId] = useState('')
   const [pendingPosOrder, setPendingPosOrder] = useState(null)
+  // 从每日盘点一键带入门店调拨新建页的预填载荷（数量严格留空）
+  const [pendingTransferPrefill, setPendingTransferPrefill] = useState(null)
   // 移动端右滑返回的轻量页面栈：记录进入顺序，返回时回到真正的“上一页”
   const viewStackRef = useRef([])
   // 页面本地 draft 未保存时，统一拦截侧栏、底栏、返回与刷新。
@@ -152,6 +156,7 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
   const isProductCenterView = view === 'product-center' || view === 'product-material-management'
   const isInventoryTransferView = view === 'inventory-transfer'
   const isInventoryPurchaseView = view === 'inventory-purchase'
+  const isDailyInventoryView = view === 'inventory-daily-count'
   const isPartnerManagementView = view === 'partner-management'
   const isPartnerReplenishmentReviewView = view === 'partner-replenishment-review'
   const isPartnerAfterSalesView = view === 'partner-after-sales'
@@ -243,6 +248,21 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
       setView(nextView)
       if (nextView === 'store-pos') window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#pos`)
       else if (window.location.hash === '#pos') window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`)
+      window.scrollTo({ top: 0, behavior: 'smooth' })
+    })
+  }
+
+  const openTransferFromDailyCount = (payload) => {
+    if (!hasModuleAccess(user, 'inventory-transfer')) return
+    if (!payload?.toStoreKey || !Array.isArray(payload.items) || payload.items.length === 0) return
+    runNavigationGuard(() => {
+      setPendingTransferPrefill({ ...payload, token: Date.now() })
+      if (view !== 'inventory-transfer') {
+        viewStackRef.current.push(view)
+        swipeBack.capture()
+      }
+      setView('inventory-transfer')
+      if (window.location.hash === '#pos') window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`)
       window.scrollTo({ top: 0, behavior: 'smooth' })
     })
   }
@@ -364,7 +384,7 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
               ) : isPayrollView && hasModuleAccess(user, 'staff-payroll') ? (
                 <PayrollPage user={user} onBack={returnToOverview} onOpenProfile={openEmployeeProfile} />
               ) : isStoreEntryView && hasModuleAccess(user, 'store-entry') ? (
-                <StoreEntryPage user={user} onBack={returnToOverview} registerNavigationGuard={registerPageNavigationGuard} />
+                <StoreEntryPage user={user} onBack={returnToOverview} onNavigate={handleNavigate} registerNavigationGuard={registerPageNavigationGuard} />
               ) : isScheduleView && hasModuleAccess(user, 'store-schedule') ? (
                 <SchedulePage
                   user={user}
@@ -389,11 +409,21 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
                 <SettingsPage user={user} onBack={returnToOverview} />
               ) : isAccountAdminView && user?.role === 'developer' ? (
                 <AccountAdminPage currentUser={user} onBack={returnToOverview} />
+              ) : isDailyInventoryView && hasModuleAccess(user, 'inventory-daily-count') ? (
+                <DailyInventoryPage
+                  user={user}
+                  onBack={returnToOverview}
+                  registerNavigationGuard={registerPageNavigationGuard}
+                  canCreateTransfer={hasModuleAccess(user, 'inventory-transfer')}
+                  onCreateTransfer={openTransferFromDailyCount}
+                />
               ) : isInventoryTransferView && hasModuleAccess(user, 'inventory-transfer') ? (
                 <InventoryRequestPage
                   type="transfer"
                   currentUser={user}
                   onBack={returnToOverview}
+                  initialTransferPrefill={pendingTransferPrefill}
+                  onConsumeTransferPrefill={() => setPendingTransferPrefill(null)}
                 />
               ) : isInventoryPurchaseView && hasModuleAccess(user, 'inventory-purchase') ? (
                 <PurchaseReceiptPage

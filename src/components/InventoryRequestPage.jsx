@@ -1341,6 +1341,15 @@ function LegacyInventoryRequestPage({ type, currentUser, onBack }) {
 }
 
 export default function InventoryRequestPage(props) {
-  if (props.type === 'transfer') return <StoreTransferPage currentUser={props.currentUser} onBack={props.onBack} />
+  if (props.type === 'transfer') {
+    return (
+      <StoreTransferPage
+        currentUser={props.currentUser}
+        onBack={props.onBack}
+        initialPrefill={props.initialTransferPrefill}
+        onConsumePrefill={props.onConsumeTransferPrefill}
+      />
+    )
+  }
   return <LegacyInventoryRequestPage {...props} />
 }

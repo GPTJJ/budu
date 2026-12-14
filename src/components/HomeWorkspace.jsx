@@ -110,8 +110,9 @@ const WORKBENCH_GROUPS = [
         label: '库存调拨',
         icon: Warehouse,
         tone: 'bg-amber-50 text-amber-600',
-        groupKeys: [MODULE_KEYS.INVENTORY_TRANSFER, MODULE_KEYS.INVENTORY_PURCHASE],
+        groupKeys: [MODULE_KEYS.INVENTORY_DAILY_COUNT, MODULE_KEYS.INVENTORY_TRANSFER, MODULE_KEYS.INVENTORY_PURCHASE],
         subs: [
+          { key: 'inventory-daily-count', label: '每日盘点' },
           { key: 'inventory-transfer', label: '门店调拨' },
           { key: 'inventory-purchase', label: '采购入库' },
         ],
@@ -910,6 +911,26 @@ export default function HomeWorkspace({ month, store, day, weekStart, user, onNa
   const [notifications, setNotifications] = useState(null)
   const [approvalError, setApprovalError] = useState(false)
   const [activityError, setActivityError] = useState(false)
+  const [dailyInvStatus, setDailyInvStatus] = useState(null)
+  const canUseDailyCount = hasModuleAccess(user, MODULE_KEYS.INVENTORY_DAILY_COUNT)
+
+  useEffect(() => {
+    if (!canUseDailyCount) {
+      setDailyInvStatus(null)
+      return undefined
+    }
+    let alive = true
+    api('/v2/daily-inventory/status')
+      .then((res) => {
+        if (alive) setDailyInvStatus(Array.isArray(res?.rows) ? res.rows : [])
+      })
+      .catch(() => {
+        if (alive) setDailyInvStatus([])
+      })
+    return () => {
+      alive = false
+    }
+  }, [canUseDailyCount, user?.username])
   const [alerts, setAlerts] = useState(getAlerts())
   const [sheet, setSheet] = useState(null)
   const [submenuGroup, setSubmenuGroup] = useState(null)
@@ -1076,6 +1097,53 @@ export default function HomeWorkspace({ month, store, day, weekStart, user, onNa
         weekStart={weekStart}
         periodStores={periodStores}
       />
+
+      {canUseDailyCount && (
+        <button
+          type="button"
+          data-testid="home-daily-inventory-card"
+          onClick={() => onNavigate('inventory-daily-count')}
+          className="flex w-full items-center gap-3.5 rounded-[1.35rem] border border-budu-100 bg-gradient-to-r from-white via-white to-budu-50/70 p-4 text-left shadow-sm transition hover:border-budu-200 active:scale-[0.99]"
+        >
+          <span className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-budu-500 text-white shadow-sm">
+            <ClipboardCheck className="h-6 w-6" />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="flex flex-wrap items-center gap-2">
+              <span className="text-[15px] font-bold text-slate-800">{t('每日盘点')}</span>
+              {(() => {
+                const rows = Array.isArray(dailyInvStatus) ? dailyInvStatus : []
+                if (dailyInvStatus === null) {
+                  return <span className="rounded-lg bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-400">状态加载中…</span>
+                }
+                if (rows.length === 0) {
+                  return <span className="rounded-lg bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-500">进入盘点</span>
+                }
+                if (rows.length === 1) {
+                  const row = rows[0]
+                  if (row.status === 'submitted') {
+                    return <span className="rounded-lg bg-emerald-50 px-2 py-0.5 text-[11px] font-bold text-emerald-700">今日已盘点{row.counterName ? ` · ${row.counterName}` : ''}</span>
+                  }
+                  if (row.status === 'draft') {
+                    return <span className="rounded-lg bg-amber-50 px-2 py-0.5 text-[11px] font-bold text-amber-700">草稿中 · 待提交</span>
+                  }
+                  return <span className="rounded-lg bg-rose-50 px-2 py-0.5 text-[11px] font-bold text-rose-600">今日未盘点 · {row.earliestTime} 后</span>
+                }
+                const doneCount = rows.filter((r) => r.status === 'submitted').length
+                return doneCount === rows.length ? (
+                  <span className="rounded-lg bg-emerald-50 px-2 py-0.5 text-[11px] font-bold text-emerald-700">全部门店已盘点 ({doneCount}/{rows.length})</span>
+                ) : (
+                  <span className="rounded-lg bg-amber-50 px-2 py-0.5 text-[11px] font-bold text-amber-700">今日已盘 {doneCount}/{rows.length} 家门店</span>
+                )
+              })()}
+            </span>
+            <span className="mt-1 block truncate text-xs text-slate-400">
+              {t('手机端一键沿用昨日 · 单手快速核对库存与物料档位')}
+            </span>
+          </span>
+          <ChevronRight className="h-5 w-5 shrink-0 text-budu-400" />
+        </button>
+      )}
 
       <section>
         <SectionHeader title={t('待办事项')} action={t('查看全部')} onAction={() => setSheet('todos')} />

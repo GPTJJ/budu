@@ -21,6 +21,8 @@ import { posRouter } from './pos.js'
 import { scheduleRouter } from './schedule.js'
 import { payrollNoticeRouter } from './payroll-notice.js'
 import { approvalRouter, ensureApprovalTemplates } from './approvals.js'
+import { dailyInventoryRouter } from './daily-inventory.js'
+import { ensureDailyInventoryTemplates } from './daily-inventory-seed.js'
 import { notificationRouter } from './notifications.js'
 import { customerRequestRouter, publicCustomerRequestRouter } from './customer-requests.js'
 import { createStoreServiceStaffRouter } from './store-service-api.js'
@@ -752,6 +754,7 @@ export function createApp({ onlineCheckoutRuntime = null, storeServiceRuntime = 
       (/^\/partner-management\/(?:replenishment-orders|fulfillment-stores)(?:\/|$)/.test(pathname) && [MODULE_KEYS.PARTNER_REPLENISHMENT_REVIEW]) ||
       (/^\/partner-management(?:\/|$)/.test(pathname) && [MODULE_KEYS.PARTNER_MANAGEMENT]) ||
       (/^\/(?:purchase-requests|suppliers)(?:\/|$)/.test(pathname) && [MODULE_KEYS.INVENTORY_PURCHASE]) ||
+      (/^\/daily-inventory(?:\/|$)/.test(pathname) && [MODULE_KEYS.INVENTORY_DAILY_COUNT]) ||
       (/^\/(?:stock|items|waste-records)(?:\/|$)/.test(pathname) && [MODULE_KEYS.INVENTORY_TRANSFER, MODULE_KEYS.INVENTORY_PURCHASE]) ||
       (/^\/(?:expenses|profit|export\/profit)(?:\/|$)/.test(pathname) && [MODULE_KEYS.FINANCE]) ||
       (/^\/invoices(?:\/|$)/.test(pathname) && [MODULE_KEYS.FINANCE_INVOICE]) ||
@@ -770,7 +773,7 @@ export function createApp({ onlineCheckoutRuntime = null, storeServiceRuntime = 
   app.use('/api/v2', requireBusiness, payrollAuditAdminRouter)
   app.use('/api/v2', sweetCardAvailabilityRouter)
   app.use('/api/v2', sweetCardRouter)
-  app.use('/api/v2', requireBusiness, storeClosureRouter, storeManagementRouter, createPartnerDomainRouter({ ...(partnerDomainMirrorUsers ? { mirrorUsers: partnerDomainMirrorUsers } : {}) }), reportCenterRouter, developerSafeDeleteRouter, payrollNoticeRouter, productsRouter, onlineCatalogRouter, scheduleRouter, dailyCorrectionRouter, dailyEntryUpgradeRouter, employeeProfileRouter, assetCenterRouter, approvalRouter, notificationRouter, createStoreServiceStaffRouter({ db: prisma }), customerRequestRouter, wechatBindRouter, purchaseReceiptRouter, v2Router)
+  app.use('/api/v2', requireBusiness, storeClosureRouter, storeManagementRouter, createPartnerDomainRouter({ ...(partnerDomainMirrorUsers ? { mirrorUsers: partnerDomainMirrorUsers } : {}) }), reportCenterRouter, developerSafeDeleteRouter, payrollNoticeRouter, productsRouter, onlineCatalogRouter, scheduleRouter, dailyCorrectionRouter, dailyEntryUpgradeRouter, employeeProfileRouter, assetCenterRouter, approvalRouter, dailyInventoryRouter, notificationRouter, createStoreServiceStaffRouter({ db: prisma }), customerRequestRouter, wechatBindRouter, purchaseReceiptRouter, v2Router)
 
   // ---------- 注册（第一个用户自动成为管理员） ----------
   app.post('/api/auth/register', async (req, res) => {
@@ -1470,10 +1473,12 @@ export function createApp({ onlineCheckoutRuntime = null, storeServiceRuntime = 
       // and propagates their failures to the process lifecycle.
       const approval = ensureApprovalTemplates()
       const notification = ensureNotificationTemplates()
-      startupPromise = Promise.all(promotion ? [storeSync, approval, notification] : [
+      const dailyInventory = ensureDailyInventoryTemplates()
+      startupPromise = Promise.all(promotion ? [storeSync, approval, notification, dailyInventory] : [
         storeSync,
         approval.catch((error) => console.error('[approval-templates]', error.message)),
         notification.catch((error) => console.error('[notification-templates]', error.message)),
+        dailyInventory.catch((error) => console.error('[daily-inventory-templates]', error.message)),
       ])
     } catch (error) {
       startupPromise = Promise.reject(error)

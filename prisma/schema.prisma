@@ -372,6 +372,7 @@ model InventoryItem {
   partnerMinOrderBaseQty      Int?
   partnerOrderStepBaseQty     Int?
   replenishmentItems          ReplenishmentOrderItem[]
+  dailyInventoryItems         DailyInventoryItem[]
 
   @@index([productCategoryId])
   @@index([productGroupId])
@@ -3065,4 +3066,121 @@ model OnlineOrderArchive {
   @@index([status, createdAt])
   @@index([createdAt])
   @@map("online_order_archive")
+}
+
+// ================= 每日库存盘点（Daily Inventory Count · Phase 1 独立快照） =================
+
+model DailyInventoryCategory {
+  id        String               @id
+  code      String               @unique
+  name      String
+  sortOrder Int                  @default(0) @map("sort_order")
+  showSum   Boolean              @default(false) @map("show_sum")
+  hintText  String               @default("") @map("hint_text")
+  isActive  Boolean              @default(true) @map("is_active")
+  createdAt DateTime             @default(now()) @map("created_at")
+  updatedAt DateTime             @default(now()) @updatedAt @map("updated_at")
+  items     DailyInventoryItem[]
+
+  @@index([isActive, sortOrder])
+  @@map("daily_inventory_categories")
+}
+
+model DailyInventoryItem {
+  id              String                    @id
+  categoryId      String                    @map("category_id")
+  name            String
+  unit            String                    @default("")
+  inputType       String                    @default("integer") @map("input_type") // integer | level
+  lowThreshold    Int?                      @map("low_threshold")
+  targetStock     Int?                      @map("target_stock")
+  inventoryItemId String?                   @map("inventory_item_id")
+  sortOrder       Int                       @default(0) @map("sort_order")
+  isActive        Boolean                   @default(true) @map("is_active")
+  createdAt       DateTime                  @default(now()) @map("created_at")
+  updatedAt       DateTime                  @default(now()) @updatedAt @map("updated_at")
+  category        DailyInventoryCategory    @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  inventoryItem   InventoryItem?            @relation(fields: [inventoryItemId], references: [id], onDelete: SetNull)
+  storeItems      DailyInventoryStoreItem[]
+  records         DailyInventoryRecord[]
+
+  @@unique([categoryId, name])
+  @@index([categoryId, sortOrder])
+  @@index([inventoryItemId])
+  @@map("daily_inventory_items")
+}
+
+model DailyInventoryStoreConfig {
+  id           String   @id
+  storeKey     String   @unique @map("store_key")
+  earliestTime String   @default("21:45") @map("earliest_time")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@map("daily_inventory_store_configs")
+}
+
+model DailyInventoryStoreItem {
+  id                String             @id
+  storeKey          String             @map("store_key")
+  itemId            String             @map("item_id")
+  enabled           Boolean            @default(true)
+  sortOrderOverride Int?               @map("sort_order_override")
+  createdAt         DateTime           @default(now()) @map("created_at")
+  updatedAt         DateTime           @default(now()) @updatedAt @map("updated_at")
+  item              DailyInventoryItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@unique([storeKey, itemId])
+  @@index([storeKey, enabled])
+  @@map("daily_inventory_store_items")
+}
+
+model DailyInventorySheet {
+  id            String                 @id
+  storeKey      String                 @map("store_key")
+  date          DateTime               @db.Date
+  status        String                 @default("draft") // draft | submitted
+  counterUserId String                 @default("") @map("counter_user_id")
+  counterName   String                 @default("") @map("counter_name")
+  submittedAt   DateTime?              @map("submitted_at")
+  version       Int                    @default(1)
+  createdAt     DateTime               @default(now()) @map("created_at")
+  updatedAt     DateTime               @default(now()) @updatedAt @map("updated_at")
+  records       DailyInventoryRecord[]
+  audits        DailyInventoryAudit[]
+
+  @@unique([storeKey, date])
+  @@index([date, status])
+  @@map("daily_inventory_sheets")
+}
+
+model DailyInventoryRecord {
+  id         String              @id
+  sheetId    String              @map("sheet_id")
+  itemId     String              @map("item_id")
+  intValue   Int?                @map("int_value")
+  levelValue Int?                @map("level_value") // 0=缺货, 1=偏低需补, 2=充足
+  note       String              @default("")
+  updatedAt  DateTime            @default(now()) @updatedAt @map("updated_at")
+  sheet      DailyInventorySheet @relation(fields: [sheetId], references: [id], onDelete: Cascade)
+  item       DailyInventoryItem  @relation(fields: [itemId], references: [id], onDelete: Restrict)
+
+  @@unique([sheetId, itemId])
+  @@map("daily_inventory_records")
+}
+
+model DailyInventoryAudit {
+  id             String              @id
+  sheetId        String              @map("sheet_id")
+  action         String              // submit | same_day_edit | admin_revise
+  operatorUserId String              @default("") @map("operator_user_id")
+  operatorName   String              @default("") @map("operator_name")
+  reason         String              @default("")
+  beforeJson     Json?               @map("before_json")
+  afterJson      Json?               @map("after_json")
+  createdAt      DateTime            @default(now()) @map("created_at")
+  sheet          DailyInventorySheet @relation(fields: [sheetId], references: [id], onDelete: Cascade)
+
+  @@index([sheetId, createdAt])
+  @@map("daily_inventory_audits")
 }

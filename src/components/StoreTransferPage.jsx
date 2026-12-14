@@ -46,13 +46,13 @@ function Sheet({ title, children, onClose, labelledBy = 'transfer-sheet-title' }
   )
 }
 
-function QuantityControl({ value, onChange, ariaLabel, max = 999999 }) {
+function QuantityControl({ value, onChange, ariaLabel, max = 999999, placeholder = '0' }) {
   const number = Number(value) || 0
   return (
     <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-1">
-      <button type="button" onClick={() => onChange(number > 1 ? String(number - 1) : '')} className="grid h-9 w-9 place-items-center rounded-lg bg-white text-slate-500" aria-label={`${ariaLabel}减一`}><Minus className="h-4 w-4" /></button>
-      <input aria-label={ariaLabel} inputMode="numeric" pattern="[0-9]*" value={value} onChange={(event) => onChange(event.target.value.replace(/\D/g, '').slice(0, 6))} className="h-9 w-16 bg-transparent text-center text-sm font-bold tabular-nums text-slate-800 outline-none" placeholder="0" />
-      <button type="button" onClick={() => onChange(String(Math.min(max, number + 1)))} className="grid h-9 w-9 place-items-center rounded-lg bg-white text-budu-600" aria-label={`${ariaLabel}加一`}><Plus className="h-4 w-4" /></button>
+      <button type="button" onClick={() => onChange(number > 1 ? String(number - 1) : '')} className="grid h-10 w-10 place-items-center rounded-lg bg-white text-slate-500" aria-label={`${ariaLabel}减一`}><Minus className="h-4 w-4" /></button>
+      <input aria-label={ariaLabel} inputMode="numeric" pattern="[0-9]*" value={value} onChange={(event) => onChange(event.target.value.replace(/\D/g, '').slice(0, 6))} className="h-10 w-16 bg-transparent text-center text-sm font-bold tabular-nums text-slate-800 outline-none" placeholder={placeholder} />
+      <button type="button" onClick={() => onChange(String(Math.min(max, number + 1)))} className="grid h-10 w-10 place-items-center rounded-lg bg-white text-budu-600" aria-label={`${ariaLabel}加一`}><Plus className="h-4 w-4" /></button>
     </div>
   )
 }
@@ -100,7 +100,7 @@ function TransferDeliveryDetail({ value }) {
   )
 }
 
-export default function StoreTransferPage({ currentUser, onBack }) {
+export default function StoreTransferPage({ currentUser, onBack, initialPrefill = null, onConsumePrefill }) {
   const stores = allStores()
   const newStores = useOperatingStores()
   const transferAll = hasInventoryTransferAll(currentUser)
@@ -136,6 +136,9 @@ export default function StoreTransferPage({ currentUser, onBack }) {
   const [masterLoading, setMasterLoading] = useState(true)
   const [version, setVersion] = useState(0)
   const [notificationFocusId, setNotificationFocusId] = useState(() => takeNotificationRecordFocus('inventory-transfer'))
+  const [prefillBanner, setPrefillBanner] = useState(null)
+  const [pickerExpanded, setPickerExpanded] = useState(true)
+  const consumedPrefillTokenRef = useRef(null)
 
   const storeLabel = (key, legacyName = '') => legacyName || stores.find((store) => store.key === key)?.name || key || '—'
   const allRequests = useMemo(() => getInventoryRequests().filter((request) => request.type === 'transfer').sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))), [version])
@@ -199,6 +202,67 @@ export default function StoreTransferPage({ currentUser, onBack }) {
     return () => window.removeEventListener('budu:notification-record-focus', receiveFocus)
   }, [])
 
+  useEffect(() => {
+    if (!initialPrefill || initialPrefill.source !== 'daily-inventory') return
+    const token = initialPrefill.token || `${initialPrefill.toStoreKey}-${initialPrefill.date}`
+    if (consumedPrefillTokenRef.current === token) return
+    consumedPrefillTokenRef.current = token
+
+    const targetTo = initialPrefill.toStoreKey || defaultTo
+    const otherStore = newStores.find((store) => store.key !== targetTo)?.key
+      || stores.find((store) => store.key !== targetTo)?.key
+      || ''
+    const nextPicked = (initialPrefill.items || []).map((item) => {
+      const packaged = Boolean(item.transferBoxEnabled || item.transferPieceEnabled)
+      if (packaged) {
+        return {
+          itemId: item.itemId,
+          category: item.category === 'material' ? 'material' : 'product',
+          productName: item.productName,
+          quantity: null,
+          boxQuantity: '',
+          pieceQuantity: '',
+          transferBoxEnabled: Boolean(item.transferBoxEnabled),
+          transferPieceEnabled: Boolean(item.transferPieceEnabled),
+          boxWeightGrams: item.boxWeightGrams || null,
+          pieceWeightGrams: item.pieceWeightGrams || null,
+          note: '',
+          dailyCountHint: item.countHint || '',
+          dailyCountUrgency: item.urgency || 'low',
+        }
+      }
+      return {
+        itemId: item.itemId,
+        category: item.category === 'material' ? 'material' : 'product',
+        productName: item.productName,
+        quantity: '',
+        note: '',
+        dailyCountHint: item.countHint || '',
+        dailyCountUrgency: item.urgency || 'low',
+      }
+    })
+
+    setScreen('create')
+    setToStoreKey(targetTo)
+    setFromStoreKey(otherStore)
+    setPickerTab('product')
+    setProductSearch('')
+    setProductCategoryFilter('all')
+    setDraft(initialTransferDraft())
+    setPicked(nextPicked)
+    setNote(String(initialPrefill.note || `每日盘点补货（${initialPrefill.date || ''}）`).slice(0, 200))
+    setError('')
+    setReviewOpen(false)
+    setPickerExpanded(false)
+    setPrefillBanner({
+      count: nextPicked.length,
+      skippedCount: Number(initialPrefill.skippedCount || 0),
+      storeName: initialPrefill.storeName || storeLabel(targetTo),
+      date: initialPrefill.date || '',
+    })
+    onConsumePrefill?.()
+  }, [initialPrefill, newStores, stores, defaultTo, onConsumePrefill])
+
   const resetCreate = () => {
     setFromStoreKey(defaultFrom)
     setToStoreKey(defaultTo)
@@ -209,6 +273,8 @@ export default function StoreTransferPage({ currentUser, onBack }) {
     setPicked([])
     setNote('')
     setError('')
+    setPrefillBanner(null)
+    setPickerExpanded(true)
   }
 
   const addSelectedProducts = () => {
@@ -228,16 +294,26 @@ export default function StoreTransferPage({ currentUser, onBack }) {
   }
 
   const updatePickedQuantity = (target, value) => {
-    setPicked((current) => current.map((item) => item.category === target.category && item.productName === target.productName ? { ...item, quantity: value } : item))
+    setPicked((current) => current.map((item) => (
+      item.category === target.category && (target.itemId ? item.itemId === target.itemId : item.productName === target.productName)
+        ? { ...item, quantity: value }
+        : item
+    )))
     if (target.category === 'material') setDraft((current) => setDraftMaterialQuantity(current, target.itemId, value))
   }
 
   const updatePickedUnitQuantity = (target, unit, value) => {
-    setPicked((current) => current.map((item) => item.category === target.category && item.itemId === target.itemId ? { ...item, [unit === 'box' ? 'boxQuantity' : 'pieceQuantity']: Number(value || 0) } : item))
+    setPicked((current) => current.map((item) => (
+      item.category === target.category && item.itemId === target.itemId
+        ? { ...item, [unit === 'box' ? 'boxQuantity' : 'pieceQuantity']: value === '' ? '' : Number(value) }
+        : item
+    )))
   }
 
   const removePicked = (target) => {
-    setPicked((current) => current.filter((item) => !(item.category === target.category && item.productName === target.productName)))
+    setPicked((current) => current.filter((item) => !(
+      item.category === target.category && (target.itemId ? item.itemId === target.itemId : item.productName === target.productName)
+    )))
     if (target.category === 'material') setDraft((current) => setDraftMaterialQuantity(current, target.itemId, ''))
   }
 
@@ -359,9 +435,20 @@ export default function StoreTransferPage({ currentUser, onBack }) {
   if (screen === 'create') return (
     <div className="mx-auto max-w-3xl space-y-4 pb-[calc(10rem+env(safe-area-inset-bottom))] sm:pb-28" data-testid="transfer-create-page">
       <header className="flex items-center gap-3">
-        <button onClick={() => { resetCreate(); setScreen('records') }} className="grid h-10 w-10 place-items-center rounded-2xl bg-white text-slate-500 shadow-card" aria-label="返回调拨记录"><ArrowLeft className="h-5 w-5" /></button>
+        <button onClick={() => { resetCreate(); setScreen('records') }} className="grid h-11 w-11 place-items-center rounded-2xl bg-white text-slate-500 shadow-card" aria-label="返回调拨记录"><ArrowLeft className="h-5 w-5" /></button>
         <div><h2 className="text-xl font-bold text-slate-900">创建调拨</h2><p className="text-xs text-slate-400">填写后先核对，再正式提交</p></div>
       </header>
+
+      {prefillBanner && (
+        <div
+          data-testid="transfer-daily-prefill-banner"
+          className="rounded-2xl border border-budu-200 bg-budu-50/90 px-4 py-3 text-xs font-semibold leading-5 text-budu-800 shadow-sm"
+        >
+          已从每日盘点带入 {prefillBanner.count} 项预警货品
+          {prefillBanner.skippedCount > 0 ? `（另有 ${prefillBanner.skippedCount} 项非调拨/未关联品已跳过）` : ''}
+          ，请逐项填写补货数量后提交
+        </div>
+      )}
 
       <section className="rounded-[24px] bg-white p-4 shadow-card">
         <p className="mb-3 text-xs font-bold uppercase tracking-[.18em] text-budu-500">1 · 门店</p>
@@ -378,8 +465,20 @@ export default function StoreTransferPage({ currentUser, onBack }) {
       </section>
 
       <section className="rounded-[24px] bg-white p-4 shadow-card">
-        <p className="mb-3 text-xs font-bold uppercase tracking-[.18em] text-budu-500">2 · 选择货品</p>
-        <div className="grid grid-cols-2 rounded-2xl bg-slate-100 p-1" role="tablist" aria-label="货品类型">
+        <div className="flex items-center justify-between gap-2">
+          <p className="text-xs font-bold uppercase tracking-[.18em] text-budu-500">2 · 选择货品</p>
+          {prefillBanner && (
+            <button
+              type="button"
+              onClick={() => setPickerExpanded((v) => !v)}
+              className="min-h-9 rounded-xl bg-slate-100 px-3 text-xs font-bold text-slate-600 active:bg-slate-200"
+            >
+              {pickerExpanded ? '收起选品区' : '+ 增补其他货品'}
+            </button>
+          )}
+        </div>
+        {pickerExpanded && <>
+        <div className="mt-3 grid grid-cols-2 rounded-2xl bg-slate-100 p-1" role="tablist" aria-label="货品类型">
           {['product', 'material'].map((key) => <button key={key} role="tab" aria-selected={pickerTab === key} onClick={() => setPickerTab(key)} className={`rounded-xl py-2.5 text-sm font-bold ${pickerTab === key ? 'bg-white text-budu-600 shadow-sm' : 'text-slate-400'}`}>{key === 'product' ? '产品' : '物料'}</button>)}
         </div>
         {pickerTab === 'product' ? (
@@ -409,20 +508,107 @@ export default function StoreTransferPage({ currentUser, onBack }) {
             {!masterLoading && !activeMaterials.length && <p className="rounded-2xl border border-dashed border-slate-200 py-8 text-center text-sm text-slate-300">暂无已启用物料，请联系管理员在商品中心的物料分类中启用</p>}
           </div>
         )}
+        </>}
       </section>
 
-      <section className="rounded-[24px] bg-white p-4 shadow-card">
+      <section className="rounded-[24px] bg-white p-4 shadow-card" data-testid="transfer-picked-section">
         <div className="flex items-center justify-between"><p className="text-xs font-bold uppercase tracking-[.18em] text-budu-500">3 · 已选清单</p><span className="text-xs font-bold text-slate-400">{itemCountLabel(picked)}</span></div>
         {!picked.length ? <p className="py-8 text-center text-sm text-slate-300">尚未选择产品或物料</p> : ['product', 'material'].map((category) => {
           const rows = picked.filter((item) => item.category === category)
           if (!rows.length) return null
-          return <div key={category} className="mt-4"><h4 className="mb-2 text-xs font-bold text-slate-500">{category === 'product' ? '产品' : '物料'} · {rows.length} 种</h4><div className="space-y-2">{rows.map((item) => <div key={item.itemId || `${item.category}-${item.productName}`} className="rounded-2xl border border-slate-100 p-3"><div className="flex items-start gap-2"><div className="min-w-0 flex-1"><p className="text-sm font-semibold text-slate-700">{item.productName}</p>{(isPackagedTransferItem(item) || item.quantity === null) && <p className="mt-1 text-xs font-bold text-budu-600">{transferQuantityLabel(item)}{transferEstimatedWeightLabel(item) ? ` · ${transferEstimatedWeightLabel(item)}` : ''}</p>}</div><button type="button" onClick={() => removePicked(item)} className="grid h-10 w-10 shrink-0 place-items-center rounded-xl text-rose-400" aria-label={`删除${item.productName}`}><Trash2 className="h-4 w-4" /></button></div>{isPackagedTransferItem(item) || item.quantity === null ? <div className="mt-2 flex flex-wrap gap-2">{item.boxWeightGrams && <div><p className="mb-1 text-[11px] font-bold text-slate-400">整箱</p><QuantityControl value={item.boxQuantity ? String(item.boxQuantity) : ''} onChange={(value) => updatePickedUnitQuantity(item, 'box', value)} ariaLabel={`${item.productName}清单整箱数量`} /></div>}{item.pieceWeightGrams && <div><p className="mb-1 text-[11px] font-bold text-slate-400">散颗</p><QuantityControl value={item.pieceQuantity ? String(item.pieceQuantity) : ''} onChange={(value) => updatePickedUnitQuantity(item, 'piece', value)} ariaLabel={`${item.productName}清单散颗数量`} /></div>}</div> : <div className="mt-2 flex justify-end"><QuantityControl value={String(item.quantity)} onChange={(value) => updatePickedQuantity(item, value)} ariaLabel={`${item.productName}清单数量`} /></div>}</div>)}</div></div>
+          return (
+            <div key={category} className="mt-4">
+              <h4 className="mb-2 text-xs font-bold text-slate-500">{category === 'product' ? '产品' : '物料'} · {rows.length} 种</h4>
+              <div className="space-y-2">
+                {rows.map((item) => {
+                  const packaged = isPackagedTransferItem(item) || item.quantity === null
+                  const hasPackagedQty = Number(item.boxQuantity || 0) > 0 || Number(item.pieceQuantity || 0) > 0
+                  const showBoxInput = Boolean(item.transferBoxEnabled || item.boxWeightGrams)
+                  const showPieceInput = Boolean(item.transferPieceEnabled || item.pieceWeightGrams)
+                  const unfilled = !validTransferItemQuantity(item)
+                  return (
+                    <div
+                      key={item.itemId || `${item.category}-${item.productName}`}
+                      data-testid={`transfer-picked-row-${item.itemId || item.productName}`}
+                      className={`rounded-2xl border p-3 ${unfilled && item.dailyCountHint ? 'border-amber-200 bg-amber-50/25' : 'border-slate-100'}`}
+                    >
+                      <div className="flex items-start gap-2">
+                        <div className="min-w-0 flex-1">
+                          <p className="break-words text-sm font-semibold text-slate-700">{item.productName}</p>
+                          {item.dailyCountHint && (
+                            <p
+                              data-testid={`transfer-daily-hint-${item.itemId}`}
+                              className={`mt-1 inline-flex items-center rounded-lg px-2 py-0.5 text-[11px] font-bold ${
+                                item.dailyCountUrgency === 'out'
+                                  ? 'bg-rose-50 text-rose-600'
+                                  : 'bg-sky-50 text-sky-700'
+                              }`}
+                            >
+                              {item.dailyCountHint}
+                            </p>
+                          )}
+                          {packaged && (
+                            hasPackagedQty ? (
+                              <p className="mt-1 text-xs font-bold text-budu-600">
+                                {transferQuantityLabel(item)}{transferEstimatedWeightLabel(item) ? ` · ${transferEstimatedWeightLabel(item)}` : ''}
+                              </p>
+                            ) : (
+                              <p className="mt-1 text-[11px] font-semibold text-amber-600">请填写调拨数量</p>
+                            )
+                          )}
+                        </div>
+                        <button type="button" onClick={() => removePicked(item)} className="grid h-11 w-11 shrink-0 place-items-center rounded-xl text-rose-400 active:bg-rose-50" aria-label={`删除${item.productName}`}><Trash2 className="h-4 w-4" /></button>
+                      </div>
+                      {packaged ? (
+                        <div className="mt-2 flex flex-wrap gap-2">
+                          {showBoxInput && (
+                            <div>
+                              <p className="mb-1 text-[11px] font-bold text-slate-400">整箱</p>
+                              <QuantityControl
+                                value={item.boxQuantity ? String(item.boxQuantity) : ''}
+                                onChange={(value) => updatePickedUnitQuantity(item, 'box', value)}
+                                ariaLabel={`${item.productName}清单整箱数量`}
+                                placeholder={item.dailyCountHint ? '填写' : '0'}
+                              />
+                            </div>
+                          )}
+                          {showPieceInput && (
+                            <div>
+                              <p className="mb-1 text-[11px] font-bold text-slate-400">散颗</p>
+                              <QuantityControl
+                                value={item.pieceQuantity ? String(item.pieceQuantity) : ''}
+                                onChange={(value) => updatePickedUnitQuantity(item, 'piece', value)}
+                                ariaLabel={`${item.productName}清单散颗数量`}
+                                placeholder={item.dailyCountHint ? '填写' : '0'}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="mt-2 flex items-center justify-between gap-2">
+                          {unfilled && <span className="text-[11px] font-semibold text-amber-600">请填写补货数量</span>}
+                          <div className="ml-auto">
+                            <QuantityControl
+                              value={item.quantity === null || item.quantity === undefined ? '' : String(item.quantity)}
+                              onChange={(value) => updatePickedQuantity(item, value)}
+                              ariaLabel={`${item.productName}清单数量`}
+                              placeholder={item.dailyCountHint ? '填写' : '0'}
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )
         })}
       </section>
 
       <section className="rounded-[24px] bg-white p-4 shadow-card"><label className="text-xs font-bold uppercase tracking-[.18em] text-budu-500">4 · 备注<textarea aria-label="调拨备注" value={note} onChange={(event) => setNote(event.target.value.slice(0, 200))} rows="3" placeholder="整笔调拨共用备注（选填）" className="input mt-3 resize-none normal-case tracking-normal" /></label><p className="mt-1 text-right text-[11px] text-slate-300">{note.length}/200</p></section>
       {error && <p role="alert" className="rounded-2xl bg-rose-50 px-4 py-3 text-sm font-semibold text-rose-600">{error}</p>}
-      <div data-testid="transfer-submit-bar" className="fixed inset-x-0 z-40 border-t border-slate-100 bg-white/95 p-3 backdrop-blur sm:static sm:rounded-[24px] sm:border-0 sm:shadow-card" style={{ bottom: 'calc(5rem + env(safe-area-inset-bottom))' }}><div className="mx-auto max-w-3xl"><button onClick={openReview} disabled={!canReview || busy} className="btn-primary min-h-12 w-full disabled:cursor-not-allowed disabled:opacity-40">核对并提交 <ChevronRight className="h-4 w-4" /></button></div></div>
+      <div data-testid="transfer-submit-bar" className="fixed inset-x-0 z-40 border-t border-slate-100 bg-white/95 p-3 backdrop-blur sm:static sm:rounded-[24px] sm:border-0 sm:shadow-card" style={{ bottom: 'calc(5.15rem + env(safe-area-inset-bottom))' }}><div className="mx-auto max-w-3xl"><button onClick={openReview} disabled={!canReview || busy} className="btn-primary min-h-12 w-full disabled:cursor-not-allowed disabled:opacity-40">核对并提交 <ChevronRight className="h-4 w-4" /></button></div></div>
       {reviewOpen && <Sheet title="确认调拨信息" onClose={() => setReviewOpen(false)}><div className="space-y-4 p-5"><div className="rounded-2xl bg-budu-50 p-4"><p className="text-xs text-budu-500">调拨方向</p><p className="mt-1 text-lg font-black text-budu-800">{storeLabel(fromStoreKey)} → {storeLabel(toStoreKey)}</p></div>{[['产品', products], ['物料', materials]].map(([label, rows]) => rows.length ? <div key={label}><h4 className="mb-2 text-xs font-bold text-slate-500">{label} · {rows.length} 种</h4><div className="divide-y divide-slate-100 rounded-2xl border border-slate-100">{rows.map((item) => <div key={item.itemId || item.productName} className="flex justify-between gap-3 px-4 py-3 text-sm"><span className="font-semibold text-slate-700">{item.productName}</span><span className="text-right font-black tabular-nums text-slate-800">{transferQuantityLabel(item)}{transferEstimatedWeightLabel(item) && <small className="block text-[10px] font-bold text-budu-500">{transferEstimatedWeightLabel(item)}</small>}</span></div>)}</div></div> : null)}<div className="rounded-2xl bg-slate-50 p-4 text-sm text-slate-600"><span className="font-bold">备注：</span>{note.trim() || '—'}</div>{error && <p role="alert" className="text-sm font-semibold text-rose-500">{error}</p>}<div className="grid grid-cols-2 gap-3"><button onClick={() => setReviewOpen(false)} className="btn-secondary min-h-12">返回修改</button><button onClick={submit} disabled={busy} className="btn-primary min-h-12"><Check className="h-4 w-4" />{busy ? '提交中…' : '确认提交'}</button></div></div></Sheet>}
     </div>
   )
