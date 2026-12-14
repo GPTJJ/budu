@@ -530,4 +530,62 @@ test('每日库存盘点 Phase 1 全链路回归测试', async (t) => {
     assert.equal(transferRes.json.request.items.length, 3)
     createdTransferIds.push(transferRes.json.request.id)
   })
+
+  // 9. 热修回归：重命名已播种品项（dii-candy_box-12）或解绑 SKU 后再次初始化不报主键冲突、不重建旧名且保留管理员修改
+  await t.test('重命名种子品项 dii-candy_box-12 后重复初始化与接口查询均返回 200 且不覆写管理员改动', async () => {
+    const orig = await prisma.dailyInventoryItem.findUnique({ where: { id: 'dii-candy_box-12' } })
+    assert.ok(orig, 'dii-candy_box-12 should exist')
+    try {
+      // 通过模板配置接口将 No.12巧克力 重命名为 No.0巧克力，同时测试主动解绑 SKU 不被强行回填
+      const renameRes = await reqJson(baseUrl, '/api/v2/daily-inventory/config', {
+        method: 'PUT',
+        cookie: devCookie,
+        body: {
+          action: 'upsert_item',
+          id: orig.id,
+          categoryId: orig.categoryId,
+          name: 'No.0巧克力',
+          unit: orig.unit,
+          inputType: orig.inputType,
+          lowThreshold: orig.lowThreshold,
+          targetStock: orig.targetStock,
+          inventoryItemId: null,
+          sortOrder: orig.sortOrder,
+          isActive: orig.isActive,
+        },
+      })
+      assert.equal(renameRes.status, 200)
+      assert.equal(renameRes.json.item.name, 'No.0巧克力')
+      assert.equal(renameRes.json.item.inventoryItemId, null)
+
+      // 显式再次调用 ensureDailyInventoryTemplates()，确认不抛 Unique constraint (id) 错误
+      await ensureDailyInventoryTemplates()
+
+      const [ovRes, shRes, cfgRes] = await Promise.all([
+        reqJson(baseUrl, `/api/v2/daily-inventory/overview?date=${today}`, { cookie: devCookie }),
+        reqJson(baseUrl, `/api/v2/daily-inventory/sheet?storeKey=guanshe&date=${today}`, { cookie: devCookie }),
+        reqJson(baseUrl, '/api/v2/daily-inventory/config', { cookie: devCookie }),
+      ])
+      assert.equal(ovRes.status, 200)
+      assert.equal(shRes.status, 200)
+      assert.equal(cfgRes.status, 200)
+
+      // 确认总品项数仍为 93，未重新生成 No.12巧克力，且 dii-candy_box-12 保持 No.0巧克力 与管理员解绑状态
+      const candyItems = await prisma.dailyInventoryItem.findMany({ where: { categoryId: orig.categoryId } })
+      assert.equal(candyItems.length, 12)
+      assert.equal(candyItems.some((x) => x.name === 'No.12巧克力'), false)
+      const renamed = candyItems.find((x) => x.id === 'dii-candy_box-12')
+      assert.equal(renamed?.name, 'No.0巧克力')
+      assert.equal(renamed?.inventoryItemId, null)
+    } finally {
+      await prisma.dailyInventoryItem.update({
+        where: { id: orig.id },
+        data: {
+          name: orig.name,
+          inventoryItemId: orig.inventoryItemId,
+          targetStock: orig.targetStock,
+        },
+      })
+    }
+  })
 })

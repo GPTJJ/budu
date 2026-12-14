@@ -282,36 +282,45 @@ function defaultStoreItemState(storeKey, categoryCode, itemName) {
   return null
 }
 
-/** 幂等初始化每日盘点分类、品项主库与门店配置（已存在则不覆盖；仅对 null 字段回填权威映射与默认安全库存） */
+/** 幂等初始化每日盘点分类、品项主库与门店配置（优先按固定主键查找；已存在绝不覆盖管理员改名/解绑等配置） */
 export async function ensureDailyInventoryTemplates(db = prisma) {
   if (db === prisma && !dbReady()) return
 
   // 一次性查询所有已开启调拨的商品中心 SKU（空库环境下安全降级为空数组）
-  const transferableItems = await db.inventoryItem.findMany({
-    where: {
-      transferEnabled: true,
-      category: { in: ['product', 'material'] },
-    },
-    select: {
-      id: true,
-      name: true,
-      category: true,
-      transferEnabled: true,
-      productCategoryId: true,
-      productCategory: { select: { name: true } },
-    },
-  })
+  const [transferableItems, existingBoundCount, existingTargetCount] = await Promise.all([
+    db.inventoryItem.findMany({
+      where: {
+        transferEnabled: true,
+        category: { in: ['product', 'material'] },
+      },
+      select: {
+        id: true,
+        name: true,
+        category: true,
+        transferEnabled: true,
+        productCategoryId: true,
+        productCategory: { select: { name: true } },
+      },
+    }),
+    db.dailyInventoryItem.count({ where: { inventoryItemId: { not: null } } }),
+    db.dailyInventoryItem.count({ where: { targetStock: { not: null } } }),
+  ])
+  // 仅在全库尚未完成首次 SKU/安全库存回填时允许对旧项补齐默认值，避免覆盖管理员在后台的主动解绑或清空
+  const shouldBackfillSku = existingBoundCount === 0
+  const shouldBackfillTarget = existingTargetCount === 0
 
   const catIdByCode = new Map()
   for (const cat of DEFAULT_DAILY_INVENTORY_CATEGORIES) {
-    const existing = await db.dailyInventoryCategory.findUnique({ where: { code: cat.code } })
+    const catSeedId = `dic-${cat.code}`
+    const existing =
+      (await db.dailyInventoryCategory.findUnique({ where: { id: catSeedId } }))
+      || (await db.dailyInventoryCategory.findUnique({ where: { code: cat.code } }))
     if (existing) {
       catIdByCode.set(cat.code, existing.id)
     } else {
-      const id = `dic-${cat.code}`
       await db.dailyInventoryCategory.create({
         data: {
-          id,
+          id: catSeedId,
           code: cat.code,
           name: cat.name,
           sortOrder: cat.sortOrder,
@@ -320,7 +329,7 @@ export async function ensureDailyInventoryTemplates(db = prisma) {
           isActive: true,
         },
       })
-      catIdByCode.set(cat.code, id)
+      catIdByCode.set(cat.code, catSeedId)
     }
   }
 
@@ -329,29 +338,35 @@ export async function ensureDailyInventoryTemplates(db = prisma) {
     const categoryId = catIdByCode.get(cat.code)
     for (let idx = 0; idx < cat.items.length; idx += 1) {
       const it = cat.items[idx]
+      const seedId = `dii-${cat.code}-${String(idx + 1).padStart(2, '0')}`
       const authoritativeInventoryItemId = resolveAuthoritativeInventoryItemId(cat.code, it.name, transferableItems)
       const defaultTargetStock = defaultTargetStockForItem(cat.code, it.name)
-      const existing = await db.dailyInventoryItem.findUnique({
-        where: { categoryId_name: { categoryId, name: it.name } },
-      })
+      const existing =
+        (await db.dailyInventoryItem.findUnique({ where: { id: seedId } }))
+        || (await db.dailyInventoryItem.findUnique({
+          where: { categoryId_name: { categoryId, name: it.name } },
+        }))
       let itemId
       if (existing) {
         itemId = existing.id
-        const patch = {}
-        if (existing.inventoryItemId == null && authoritativeInventoryItemId) {
-          patch.inventoryItemId = authoritativeInventoryItemId
-        }
-        if (existing.targetStock == null && defaultTargetStock != null) {
-          patch.targetStock = defaultTargetStock
-        }
-        if (Object.keys(patch).length > 0) {
-          await db.dailyInventoryItem.update({
-            where: { id: existing.id },
-            data: patch,
-          })
+        // 已被管理员改名或全库已完成首次绑定回填时，严格保留管理员现有配置
+        if (existing.name === it.name && (shouldBackfillSku || shouldBackfillTarget)) {
+          const patch = {}
+          if (shouldBackfillSku && existing.inventoryItemId == null && authoritativeInventoryItemId) {
+            patch.inventoryItemId = authoritativeInventoryItemId
+          }
+          if (shouldBackfillTarget && existing.targetStock == null && defaultTargetStock != null) {
+            patch.targetStock = defaultTargetStock
+          }
+          if (Object.keys(patch).length > 0) {
+            await db.dailyInventoryItem.update({
+              where: { id: existing.id },
+              data: patch,
+            })
+          }
         }
       } else {
-        itemId = `dii-${cat.code}-${String(idx + 1).padStart(2, '0')}`
+        itemId = seedId
         await db.dailyInventoryItem.create({
           data: {
             id: itemId,
@@ -373,11 +388,14 @@ export async function ensureDailyInventoryTemplates(db = prisma) {
 
   const storeKeys = Object.keys(STORE_EARLIEST_TIMES)
   for (const storeKey of storeKeys) {
-    const existingCfg = await db.dailyInventoryStoreConfig.findUnique({ where: { storeKey } })
+    const cfgSeedId = `disc-${storeKey}`
+    const existingCfg =
+      (await db.dailyInventoryStoreConfig.findUnique({ where: { id: cfgSeedId } }))
+      || (await db.dailyInventoryStoreConfig.findUnique({ where: { storeKey } }))
     if (!existingCfg) {
       await db.dailyInventoryStoreConfig.create({
         data: {
-          id: `disc-${storeKey}`,
+          id: cfgSeedId,
           storeKey,
           earliestTime: STORE_EARLIEST_TIMES[storeKey],
         },

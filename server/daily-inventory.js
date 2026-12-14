@@ -14,6 +14,18 @@ import {
 
 export const dailyInventoryRouter = Router()
 
+// 进程内一次性模板初始化守卫（Promise 单例，失败时清空以便后续请求重试）
+let templatesInitPromise = null
+function ensureTemplatesReady() {
+  if (!templatesInitPromise) {
+    templatesInitPromise = ensureDailyInventoryTemplates().catch((err) => {
+      templatesInitPromise = null
+      throw err
+    })
+  }
+  return templatesInitPromise
+}
+
 const wrap = (fn) => async (req, res) => {
   try {
     await fn(req, res)
@@ -376,7 +388,7 @@ function snapshotRecords(records, itemsById) {
 // ---------------- 1. 轻量今日状态（首页快捷卡片用，所有有权限员工可调） ----------------
 dailyInventoryRouter.get('/daily-inventory/status', wrap(async (req, res) => {
   if (!dbReady()) throw makeError('数据库未配置', 503)
-  await ensureDailyInventoryTemplates()
+  await ensureTemplatesReady()
   const now = getShanghaiNow()
   const { dateStr, dateObj } = parseDateStr(req.query.date, now.dateStr)
   const stores = await accessibleStoresFor(req.user)
@@ -413,7 +425,7 @@ dailyInventoryRouter.get('/daily-inventory/status', wrap(async (req, res) => {
 // ---------------- 2. 获取门店盘点单与品项清单 ----------------
 dailyInventoryRouter.get('/daily-inventory/sheet', wrap(async (req, res) => {
   if (!dbReady()) throw makeError('数据库未配置', 503)
-  await ensureDailyInventoryTemplates()
+  await ensureTemplatesReady()
   const now = getShanghaiNow()
   const stores = await accessibleStoresFor(req.user)
   const defaultStore = stores[0]?.key || ''
@@ -521,7 +533,7 @@ dailyInventoryRouter.get('/daily-inventory/sheet', wrap(async (req, res) => {
 // ---------------- 3. 一键沿用最近一次已提交数据（仅预填/存草稿，不自动提交） ----------------
 dailyInventoryRouter.post('/daily-inventory/copy-previous', wrap(async (req, res) => {
   if (!dbReady()) throw makeError('数据库未配置', 503)
-  await ensureDailyInventoryTemplates()
+  await ensureTemplatesReady()
   const now = getShanghaiNow()
   const storeKey = assertStoreAccess(req.user, req.body?.storeKey)
   const { dateStr, dateObj } = parseDateStr(req.body?.date, now.dateStr)
@@ -605,7 +617,7 @@ dailyInventoryRouter.post('/daily-inventory/copy-previous', wrap(async (req, res
 // ---------------- 4. 保存草稿 ----------------
 dailyInventoryRouter.post('/daily-inventory/draft', wrap(async (req, res) => {
   if (!dbReady()) throw makeError('数据库未配置', 503)
-  await ensureDailyInventoryTemplates()
+  await ensureTemplatesReady()
   const now = getShanghaiNow()
   const storeKey = assertStoreAccess(req.user, req.body?.storeKey)
   const { dateStr, dateObj } = parseDateStr(req.body?.date, now.dateStr)
@@ -679,7 +691,7 @@ dailyInventoryRouter.post('/daily-inventory/draft', wrap(async (req, res) => {
 // ---------------- 5. 提交盘点（含当天修改留痕 + 最早时间软提醒） ----------------
 dailyInventoryRouter.post('/daily-inventory/submit', wrap(async (req, res) => {
   if (!dbReady()) throw makeError('数据库未配置', 503)
-  await ensureDailyInventoryTemplates()
+  await ensureTemplatesReady()
   const now = getShanghaiNow()
   const storeKey = assertStoreAccess(req.user, req.body?.storeKey)
   const { dateStr, dateObj } = parseDateStr(req.body?.date, now.dateStr)
@@ -813,7 +825,7 @@ dailyInventoryRouter.post('/daily-inventory/revise', wrap(async (req, res) => {
   if (!isAdminOrDev(req.user)) {
     throw makeError('仅管理员或开发者可执行受控修正', 403, 'ADMIN_REQUIRED')
   }
-  await ensureDailyInventoryTemplates()
+  await ensureTemplatesReady()
   const now = getShanghaiNow()
   const storeKey = assertStoreAccess(req.user, req.body?.storeKey)
   const { dateStr, dateObj } = parseDateStr(req.body?.date, now.dateStr)
@@ -919,7 +931,7 @@ dailyInventoryRouter.get('/daily-inventory/overview', wrap(async (req, res) => {
   if (!isOverviewRole(req.user)) {
     throw makeError('无权查看盘点总览', 403, 'OVERVIEW_FORBIDDEN')
   }
-  await ensureDailyInventoryTemplates()
+  await ensureTemplatesReady()
   const now = getShanghaiNow()
   const { dateStr, dateObj } = parseDateStr(req.query.date, now.dateStr)
   const stores = await accessibleStoresFor(req.user)
@@ -1015,7 +1027,7 @@ dailyInventoryRouter.get('/daily-inventory/overview', wrap(async (req, res) => {
 dailyInventoryRouter.get('/daily-inventory/export', wrap(async (req, res) => {
   if (!dbReady()) throw makeError('数据库未配置', 503)
   if (!isOverviewRole(req.user)) throw makeError('无权导出盘点数据', 403)
-  await ensureDailyInventoryTemplates()
+  await ensureTemplatesReady()
   const now = getShanghaiNow()
   const storeKey = assertStoreAccess(req.user, req.query.storeKey)
   const { dateStr: fromStr, dateObj: fromObj } = parseDateStr(req.query.from, now.dateStr)
@@ -1152,7 +1164,7 @@ dailyInventoryRouter.get('/daily-inventory/master-items', wrap(async (req, res) 
 dailyInventoryRouter.get('/daily-inventory/config', wrap(async (req, res) => {
   if (!dbReady()) throw makeError('数据库未配置', 503)
   if (!isAdminOrDev(req.user)) throw makeError('仅管理员或开发者可查看模板配置', 403, 'ADMIN_REQUIRED')
-  await ensureDailyInventoryTemplates()
+  await ensureTemplatesReady()
 
   const [stores, categories, items, storeConfigs, masterItems] = await Promise.all([
     listOperatingStores(),
@@ -1211,7 +1223,7 @@ dailyInventoryRouter.get('/daily-inventory/config', wrap(async (req, res) => {
 dailyInventoryRouter.put('/daily-inventory/config', wrap(async (req, res) => {
   if (!dbReady()) throw makeError('数据库未配置', 503)
   if (!isAdminOrDev(req.user)) throw makeError('仅管理员或开发者可修改模板配置', 403, 'ADMIN_REQUIRED')
-  await ensureDailyInventoryTemplates()
+  await ensureTemplatesReady()
 
   const body = req.body || {}
   const action = String(body.action || '').trim()
