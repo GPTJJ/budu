@@ -119,6 +119,33 @@ export async function ensureApprovalTemplates() {
         { type: 'role', role: 'finance' },
       ],
     },
+    {
+      key: 'utilities',
+      name: '水电费',
+      description: '门店水费、电费等缴费审批：提交后流转审批并抄送财务',
+      sort: 3,
+      schema: [
+        { key: 'store', label: '门店', type: 'store', required: true },
+        {
+          key: 'utilityType',
+          label: '费用类型',
+          type: 'select',
+          required: true,
+          options: ['电费', '水费', '水电费', '其他'],
+        },
+        { key: 'billingMonth', label: '计费月份', type: 'month', required: true },
+        { key: 'amount', label: '金额（元）', type: 'money', required: true, amount: true },
+        { key: 'accountName', label: '缴费账户名', type: 'text', maxLength: 100, placeholder: '收款户名 / 物业或供电单位' },
+        { key: 'accountNumber', label: '缴费账号/户号', type: 'text', maxLength: 100, placeholder: '银行账号或水电缴费户号' },
+        { key: 'bankName', label: '开户行', type: 'text', maxLength: 100, placeholder: '对公转账开户行（选填）' },
+        { key: 'remark', label: '备注', type: 'textarea', maxLength: 500 },
+      ],
+      approverRule: { type: 'role', role: 'admin' },
+      ccRule: [
+        { type: 'submitter' },
+        { type: 'role', role: 'finance' },
+      ],
+    },
   ]
   // 所有模板统一使用全局审批链（胡东辉 → 杨梦彤），抄送含提交人与金晶
   const GLOBAL_STEPS = APPROVAL_CHAIN.map((username) => ({ username }))
@@ -245,6 +272,72 @@ approvalRouter.get('/approvals/payroll-bank-info', wrap(async (req, res) => {
   res.json({ ok: true, bank: masked, full: false })
 }))
 
+/**
+ * 水电费审批：历史缴费账户记忆（只读，按账户信息去重并保留最近使用）
+ * 非超管账号按绑定 storeKeys 过滤门店范围（未绑定门店时仅看本人提交）
+ */
+approvalRouter.get('/approvals/utilities-payees', wrap(async (req, res) => {
+  if (!dbReady()) throw httpError('数据库未配置', 503)
+  if (!canCreate(req.user)) throw httpError('无权限', 403)
+  const storeKey = String(req.query.storeKey || '').trim().slice(0, 30)
+  const superUser = isSuperUser(req.user)
+  const userStoreKeys = Array.isArray(req.user?.storeKeys)
+    ? req.user.storeKeys.map((k) => String(k || '').trim()).filter(Boolean)
+    : []
+
+  const history = await prisma.approvalRequest.findMany({
+    where: { templateKey: 'utilities' },
+    orderBy: { createdAt: 'desc' },
+    take: 200,
+    select: {
+      id: true,
+      formData: true,
+      submitterUsername: true,
+      createdAt: true,
+    },
+  })
+
+  const seen = new Set()
+  const deduped = []
+  for (const row of history) {
+    const fd = row.formData && typeof row.formData === 'object' ? row.formData : {}
+    const store = String(fd.store || '').trim()
+    if (!superUser) {
+      if (userStoreKeys.length > 0) {
+        if (!userStoreKeys.includes(store)) continue
+      } else if (row.submitterUsername !== req.user?.username) {
+        continue
+      }
+    }
+    const accountName = String(fd.accountName || '').trim()
+    const accountNumber = String(fd.accountNumber || '').trim()
+    const bankName = String(fd.bankName || '').trim()
+    const utilityType = String(fd.utilityType || '').trim()
+    if (!accountName && !accountNumber) continue
+    const dedupKey = `${accountName}||${accountNumber}||${bankName}`
+    if (seen.has(dedupKey)) continue
+    seen.add(dedupKey)
+    deduped.push({
+      id: row.id,
+      accountName,
+      accountNumber,
+      bankName,
+      store,
+      utilityType,
+      lastUsedAt: row.createdAt ? new Date(row.createdAt).toISOString() : '',
+    })
+  }
+
+  const ordered = storeKey
+    ? [
+        ...deduped.filter((item) => item.store === storeKey),
+        ...deduped.filter((item) => item.store !== storeKey),
+      ]
+    : deduped
+
+  res.json({ ok: true, rows: ordered.slice(0, 30) })
+}))
+
 /** 校验额外抄送人账号列表（去重；仅保留存在的非公开/收银账号） */
 async function validateCcUsernames(rawList) {
   if (!Array.isArray(rawList) || rawList.length === 0) return []
@@ -356,6 +449,9 @@ function buildTitle(template, formData) {
   }
   if (template.key === 'expense') {
     return `${d.expenseType || '费用'}报销 ${Number(d.amount || 0) / 100} 元`
+  }
+  if (template.key === 'utilities') {
+    return `${d.billingMonth || ''} ${d.utilityType || '水电费'} ${Number(d.amount || 0) / 100} 元`.trim()
   }
   return template.name
 }

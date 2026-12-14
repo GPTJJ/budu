@@ -1,6 +1,6 @@
 // 审批中心共享组件与工具（纯前端 UI，业务逻辑不变）
 import { useEffect, useRef, useState } from 'react'
-import { Banknote, FileSpreadsheet, FileText, Image as ImageIcon, Paperclip, Receipt, Upload, X } from 'lucide-react'
+import { Banknote, FileSpreadsheet, FileText, Image as ImageIcon, Paperclip, Receipt, Upload, X, Zap } from 'lucide-react'
 import { api } from '../../utils/api'
 
 /** 状态元数据（保持现有状态枚举，仅 UI 展示） */
@@ -37,10 +37,11 @@ export const ACTION_LABEL = {
   archive: '归档单据',
 }
 
-/** 模板前端元数据：图标/分类（一期仅两个真实模板，不虚构） */
+/** 模板前端元数据：图标/分类 */
 export const TEMPLATE_META = {
   payroll: { name: '工资审批', icon: Banknote, iconCls: 'bg-emerald-50 text-emerald-600', category: 'common' },
   expense: { name: '报销审批', icon: Receipt, iconCls: 'bg-amber-50 text-amber-600', category: 'finance' },
+  utilities: { name: '水电费', icon: Zap, iconCls: 'bg-sky-50 text-sky-600', category: 'finance' },
 }
 
 export const CATEGORY_LABEL = { common: '常用', finance: '财务', personnel: '人事', other: '其他' }

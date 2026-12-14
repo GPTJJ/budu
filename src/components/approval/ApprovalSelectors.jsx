@@ -6,6 +6,7 @@ import { Check, ChevronRight, Search } from 'lucide-react'
 import { employeeList, storeName } from '../../utils/selectors'
 import { api } from '../../utils/api'
 import { onUserDataUpdated } from '../../utils/userData'
+import { periodLabel } from '../../utils/payrollSlip'
 import { OverlayHeader, OverlayPanel, OverlayScrollRegion, OverlayViewport } from '../overlay/OverlayPrimitives'
 
 /** 通用底部弹出容器：半透明遮罩 + 取消/确定 + 安全区 */
@@ -336,6 +337,175 @@ export function CcSheet({ open, value = [], exclude, onChange, onClose }) {
                     {display}
                   </span>
                   <span className="block text-xs text-slate-400">{roleLabel(c.role)}</span>
+                </span>
+                {selected && <Check className="h-4 w-4 shrink-0 text-budu-500" />}
+              </button>
+            )
+          })
+        )}
+      </div>
+    </BottomSheet>
+  )
+}
+
+/** 已签收工资条选择器：支持按周期关键词搜索，点击确定后回传选中工资条 */
+export function PayrollNoticeSheet({ open, notices = [], value = '', onSelect, onClose }) {
+  const [draft, setDraft] = useState(value)
+  const [q, setQ] = useState('')
+
+  useEffect(() => {
+    if (open) {
+      setDraft(value || '')
+      setQ('')
+    }
+  }, [open, value])
+
+  const filtered = useMemo(() => {
+    const kw = q.trim().toLowerCase()
+    if (!kw) return notices
+    return notices.filter((n) => {
+      const label = String(periodLabel(n.periodType, n.periodKey) || '').toLowerCase()
+      const key = String(n.periodKey || '').toLowerCase()
+      return label.includes(kw) || key.includes(kw)
+    })
+  }, [notices, q])
+
+  const selectedNotice = useMemo(
+    () => notices.find((n) => n.id === draft) || null,
+    [notices, draft],
+  )
+
+  return (
+    <BottomSheet
+      open={open}
+      title={`已签收工资条（共 ${notices.length} 条）`}
+      onClose={onClose}
+      onConfirm={() => {
+        if (!selectedNotice) return
+        onClose()
+        onSelect?.(selectedNotice)
+      }}
+      confirmDisabled={!selectedNotice}
+    >
+      <div className="border-b border-slate-100 px-4 py-2.5">
+        <div className="flex items-center gap-2 rounded-lg bg-slate-50 px-3 py-2">
+          <Search className="h-4 w-4 shrink-0 text-slate-400" />
+          <input
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder="搜索周期（如 2026-09 或 09-21）"
+            className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-slate-300"
+          />
+        </div>
+      </div>
+      <div className="divide-y divide-slate-50 py-1">
+        {filtered.length === 0 ? (
+          <p className="py-10 text-center text-xs text-slate-300">未找到匹配的工资条</p>
+        ) : (
+          filtered.map((n) => {
+            const selected = draft === n.id
+            return (
+              <button
+                key={n.id}
+                type="button"
+                onClick={() => setDraft(n.id)}
+                className={`flex min-h-12 w-full items-center gap-3 px-5 text-left transition active:bg-slate-50 ${
+                  selected ? 'bg-budu-50/50' : ''
+                }`}
+              >
+                <span className={`min-w-0 flex-1 truncate text-[14px] ${selected ? 'font-semibold text-budu-600' : 'text-slate-700'}`}>
+                  {periodLabel(n.periodType, n.periodKey)}
+                </span>
+                <span className="shrink-0 text-xs font-bold tabular-nums text-budu-600">
+                  ¥{Number(n.totalCents || 0) / 100}
+                </span>
+                {selected && <Check className="h-4 w-4 shrink-0 text-budu-500" />}
+              </button>
+            )
+          })
+        )}
+      </div>
+    </BottomSheet>
+  )
+}
+
+/** 历史缴费账户选择器（水电费专用）：支持按账户名/账号/开户行搜索，确定后回填 */
+export function UtilityPayeeSheet({ open, payees = [], value = '', onSelect, onClose }) {
+  const [draft, setDraft] = useState(value)
+  const [q, setQ] = useState('')
+
+  useEffect(() => {
+    if (open) {
+      setDraft(value || '')
+      setQ('')
+    }
+  }, [open, value])
+
+  const filtered = useMemo(() => {
+    const kw = q.trim().toLowerCase()
+    if (!kw) return payees
+    return payees.filter((p) => {
+      const hay = [p.accountName, p.accountNumber, p.bankName, storeName(p.store) || p.store, p.utilityType]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+      return hay.includes(kw)
+    })
+  }, [payees, q])
+
+  const selectedPayee = useMemo(
+    () => payees.find((p) => p.id === draft) || null,
+    [payees, draft],
+  )
+
+  return (
+    <BottomSheet
+      open={open}
+      title={`历史缴费账户（共 ${payees.length} 条）`}
+      onClose={onClose}
+      onConfirm={() => {
+        if (!selectedPayee) return
+        onClose()
+        onSelect?.(selectedPayee)
+      }}
+      confirmDisabled={!selectedPayee}
+    >
+      <div className="border-b border-slate-100 px-4 py-2.5">
+        <div className="flex items-center gap-2 rounded-lg bg-slate-50 px-3 py-2">
+          <Search className="h-4 w-4 shrink-0 text-slate-400" />
+          <input
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder="搜索账户名 / 账号 / 开户行"
+            className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-slate-300"
+          />
+        </div>
+      </div>
+      <div className="divide-y divide-slate-50 py-1">
+        {filtered.length === 0 ? (
+          <p className="py-10 text-center text-xs text-slate-300">未找到匹配的历史账户</p>
+        ) : (
+          filtered.map((p) => {
+            const selected = draft === p.id
+            const subParts = [p.accountNumber, p.bankName, p.store ? storeName(p.store) || p.store : ''].filter(Boolean)
+            return (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => setDraft(p.id)}
+                className={`flex min-h-12 w-full items-center gap-3 px-5 py-2.5 text-left transition active:bg-slate-50 ${
+                  selected ? 'bg-budu-50/50' : ''
+                }`}
+              >
+                <span className="min-w-0 flex-1">
+                  <span className={`block truncate text-[14px] ${selected ? 'font-semibold text-budu-600' : 'text-slate-700'}`}>
+                    {p.accountName || p.accountNumber || '历史账户'}
+                  </span>
+                  {subParts.length > 0 && (
+                    <span className="mt-0.5 block truncate text-xs text-slate-400">
+                      {subParts.join(' · ')}
+                    </span>
+                  )}
                 </span>
                 {selected && <Check className="h-4 w-4 shrink-0 text-budu-500" />}
               </button>

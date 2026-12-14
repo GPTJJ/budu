@@ -1,12 +1,11 @@
 // 审批中心 · 发起审批表单页（企业微信风格单列表单）
 // 业务逻辑与接口完全复用现有实现；仅呈现层改版
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, Send, UserRound } from 'lucide-react'
+import { ArrowLeft, ChevronRight, Send, UserRound } from 'lucide-react'
 import { api } from '../../utils/api'
 import { allStores, storeName } from '../../utils/selectors'
 import { AttachmentUploader, templateName } from './ApprovalShared'
-import { EmployeeSheet, FieldRow, InputFieldRow, OptionSheet, TextAreaRow } from './ApprovalSelectors'
-import { CcSheet } from './ApprovalSelectors'
+import { CcSheet, EmployeeSheet, FieldRow, InputFieldRow, MonthSheet, OptionSheet, PayrollNoticeSheet, TextAreaRow, UtilityPayeeSheet } from './ApprovalSelectors'
 import PayrollSlipCard from '../PayrollSlipCard'
 import BuduSuccessFeedback from '../feedback/BuduSuccessFeedback'
 import { periodLabel } from '../../utils/payrollSlip'
@@ -140,6 +139,7 @@ export default function ApprovalFormView({ template, initial, user, onBack, onSa
   const [busy, setBusy] = useState(false)
   const [picker, setPicker] = useState(null) // { field, type: 'option'|'employee'|'month'|'cc' }
   const [payrollNotices, setPayrollNotices] = useState(null) // 已签收工资条（payroll 模板）
+  const [utilityPayees, setUtilityPayees] = useState([]) // 历史缴费账户（utilities 模板）
   const [importing, setImporting] = useState(false)
   const [slipNotice, setSlipNotice] = useState(null) // 当前导入的工资条（用于生成图片附件）
   const [candidates, setCandidates] = useState([]) // 账号姓名映射（抄送人/审批人显示）
@@ -158,11 +158,13 @@ export default function ApprovalFormView({ template, initial, user, onBack, onSa
   const fieldOf = (key) => schema.find((f) => f.key === key)
   const setField = (key) => (value) => setFormData((s) => ({ ...s, [key]: value }))
 
-  // 工资审批：员工变化后拉取该员工已签收工资条
+  // 工资审批：员工变化后拉取该员工已签收工资条，并清理非当前员工的已导入状态与抽屉
   useEffect(() => {
     if (template.key !== 'payroll') return undefined
     const emp = String(formData.employee || '')
     const empName = emp.split('::')[1] || ''
+    setSlipNotice((prev) => (prev && `${prev.storeKey}::${prev.employeeName}` === emp ? prev : null))
+    setPicker((prev) => (prev?.type === 'payrollNotice' ? null : prev))
     if (!empName) {
       setPayrollNotices(null)
       return undefined
@@ -230,6 +232,39 @@ export default function ApprovalFormView({ template, initial, user, onBack, onSa
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [formData.employee, template.key])
 
+  // 水电费审批：拉取历史缴费账户（按当前选中门店优先排序）
+  useEffect(() => {
+    if (template.key !== 'utilities') return undefined
+    let alive = true
+    const storeKey = String(formData.store || '').trim()
+    const qs = storeKey ? `?storeKey=${encodeURIComponent(storeKey)}` : ''
+    api(`/v2/approvals/utilities-payees${qs}`)
+      .then((res) => {
+        if (alive) setUtilityPayees(Array.isArray(res.rows) ? res.rows : [])
+      })
+      .catch(() => {
+        if (alive) setUtilityPayees([])
+      })
+    return () => {
+      alive = false
+    }
+  }, [formData.store, template.key])
+
+  const applyUtilityPayee = (payee) => {
+    if (!payee) return
+    setFormData((s) => ({
+      ...s,
+      accountName: payee.accountName || '',
+      accountNumber: payee.accountNumber || '',
+      bankName: payee.bankName || '',
+    }))
+  }
+
+  const isPayeeMatched = (payee) =>
+    String(formData.accountName || '').trim() === String(payee.accountName || '').trim() &&
+    String(formData.accountNumber || '').trim() === String(payee.accountNumber || '').trim() &&
+    String(formData.bankName || '').trim() === String(payee.bankName || '').trim()
+
   const buildTitle = () => {
     if (template.key === 'payroll') {
       const emp = String(formData.employee || '').split('::')[1] || ''
@@ -237,6 +272,9 @@ export default function ApprovalFormView({ template, initial, user, onBack, onSa
     }
     if (template.key === 'expense') {
       return `${formData.expenseType || '费用'}报销 ${Number(formData.amount || 0)} 元`
+    }
+    if (template.key === 'utilities') {
+      return `${storeName(formData.store) || '门店'} · ${formData.billingMonth || ''} ${formData.utilityType || '水电费'} ${Number(formData.amount || 0)} 元`
     }
     return template.name
   }
@@ -329,12 +367,16 @@ export default function ApprovalFormView({ template, initial, user, onBack, onSa
         await api(`/v2/approvals/requests/${initial.request.id}/submit`, { method: 'POST' })
       }
       if (submit) {
-        // 服务端真实成功后才播放卡皮巴拉动画（工资/报销审批提交）
-        setFeedback(
+        // 服务端真实成功后才播放卡皮巴拉动画（审批提交）
+        const feedbackTitle =
           template.key === 'payroll'
-            ? { title: t('工资审批已提交'), description: t('等待审批'), request: res.request || initial }
-            : { title: t('报销审批已提交'), description: t('等待审批'), request: res.request || initial },
-        )
+            ? t('工资审批已提交')
+            : template.key === 'expense'
+              ? t('报销审批已提交')
+              : template.key === 'utilities'
+                ? t('水电费审批已提交')
+                : t(`${template.name}已提交`)
+        setFeedback({ title: feedbackTitle, description: t('等待审批'), request: res.request || initial })
       } else {
         onSaved?.(res.request || initial, false)
       }
@@ -447,24 +489,98 @@ export default function ApprovalFormView({ template, initial, user, onBack, onSa
             maxLength={field.maxLength || 500}
           />
         )
-      default:
-        return (
+      default: {
+        const inputRow = (
           <InputFieldRow
             key={field.key}
             label={field.label}
             required={field.required}
             value={value}
             onChange={setField(field.key)}
-            placeholder="请输入"
+            placeholder={field.placeholder || '请输入'}
             maxLength={field.maxLength || 200}
           />
         )
+        if (template.key === 'utilities' && field.key === 'accountName') {
+          const visiblePayees = utilityPayees.slice(0, 3)
+          return (
+            <div key={field.key}>
+              <p className="border-b border-slate-100 bg-slate-50/70 px-4 py-2 text-xs font-semibold text-slate-400">
+                缴费信息
+              </p>
+              {utilityPayees.length > 0 && (
+                <div className="border-b border-slate-100 px-4 py-3">
+                  <p className="pb-2 text-xs font-semibold text-slate-400">常用历史账户（点击自动填充）</p>
+                  <div className="space-y-1.5">
+                    {visiblePayees.map((p) => {
+                      const matched = isPayeeMatched(p)
+                      const metaTag = [p.bankName, p.store ? storeName(p.store) || p.store : ''].filter(Boolean).join(' · ')
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => applyUtilityPayee(p)}
+                          className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left transition ${
+                            matched
+                              ? 'border-budu-400 bg-budu-50/70'
+                              : 'border-slate-100 hover:border-budu-200 hover:bg-budu-50/40'
+                          }`}
+                        >
+                          <span className="min-w-0 flex-1">
+                            <span className="flex items-center gap-1.5">
+                              <span className={`truncate text-xs font-semibold ${matched ? 'text-budu-700' : 'text-slate-700'}`}>
+                                {p.accountName || p.accountNumber || '历史账户'}
+                              </span>
+                              {matched && (
+                                <span className="shrink-0 rounded bg-budu-100 px-1.5 py-0.5 text-[10px] font-semibold text-budu-600">
+                                  已选
+                                </span>
+                              )}
+                            </span>
+                            {(p.accountNumber || metaTag) && (
+                              <span className="mt-0.5 block truncate text-[11px] text-slate-400">
+                                {[p.accountNumber, metaTag].filter(Boolean).join(' · ')}
+                              </span>
+                            )}
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                  {utilityPayees.length > 3 && (
+                    <button
+                      type="button"
+                      onClick={() => setPicker({ field: '', type: 'utilityPayee' })}
+                      className="mt-2 flex w-full items-center justify-between gap-2 rounded-lg border border-dashed border-slate-200 bg-slate-50/60 px-3 py-2 text-left text-xs font-medium text-slate-600 transition hover:border-budu-200 hover:bg-budu-50/40 hover:text-budu-600"
+                    >
+                      <span>查看全部历史账户（共 {utilityPayees.length} 条）</span>
+                      <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />
+                    </button>
+                  )}
+                </div>
+              )}
+              {inputRow}
+            </div>
+          )
+        }
+        return inputRow
+      }
     }
   }
 
-  // 工资审批：选中员工后展示已签收工资条选择（表单字段下方）
+  // 工资审批：选中员工后展示已签收工资条选择（表单字段下方，默认露出最近 5 条）
+  const PAYROLL_VISIBLE_LIMIT = 5
   const empName = String(formData.employee || '').split('::')[1] || ''
   const showPayrollPicker = template.key === 'payroll' && empName && Array.isArray(payrollNotices) && payrollNotices.length > 0
+  const visiblePayrollNotices = showPayrollPicker ? payrollNotices.slice(0, PAYROLL_VISIBLE_LIMIT) : []
+  const hasMorePayrollNotices = showPayrollPicker && payrollNotices.length > PAYROLL_VISIBLE_LIMIT
+  const importedHistoryNotice =
+    showPayrollPicker &&
+    slipNotice &&
+    !visiblePayrollNotices.some((n) => n.id === slipNotice.id) &&
+    payrollNotices.some((n) => n.id === slipNotice.id)
+      ? slipNotice
+      : null
 
   return (
     <div className="pb-24">
@@ -488,25 +604,61 @@ export default function ApprovalFormView({ template, initial, user, onBack, onSa
       <div className="mx-auto w-full max-w-[860px] bg-white">
         {schema.map((f) => renderField(f))}
 
-        {/* 已签收工资条导入（工资审批专用） */}
+        {/* 已签收工资条导入（工资审批专用：默认露出最近 5 条，超出走底部抽屉） */}
         {showPayrollPicker && (
           <div className="border-b border-slate-100 px-4 py-3">
             <p className="pb-2 text-xs font-semibold text-slate-400">导入已签收工资条（自动填充并生成图片附件）</p>
             <div className="space-y-1.5">
-              {payrollNotices.map((n) => (
-                <button
-                  key={n.id}
-                  onClick={() => importPayroll(n)}
-                  disabled={importing}
-                  className="flex w-full items-center justify-between gap-2 rounded-lg border border-slate-100 px-3 py-2 text-left transition hover:border-budu-200 hover:bg-budu-50/40 disabled:opacity-50"
-                >
-                  <span className="text-xs font-semibold text-slate-700">
-                    {periodLabel(n.periodType, n.periodKey)}
-                  </span>
-                  <span className="text-xs font-bold tabular-nums text-budu-600">¥{Number(n.totalCents || 0) / 100}</span>
-                </button>
-              ))}
+              {visiblePayrollNotices.map((n) => {
+                const imported = slipNotice?.id === n.id
+                return (
+                  <button
+                    key={n.id}
+                    type="button"
+                    onClick={() => importPayroll(n)}
+                    disabled={importing}
+                    className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left transition disabled:opacity-50 ${
+                      imported
+                        ? 'border-budu-400 bg-budu-50/70'
+                        : 'border-slate-100 hover:border-budu-200 hover:bg-budu-50/40'
+                    }`}
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span className={`truncate text-xs font-semibold ${imported ? 'text-budu-700' : 'text-slate-700'}`}>
+                        {periodLabel(n.periodType, n.periodKey)}
+                      </span>
+                      {imported && (
+                        <span className="shrink-0 rounded bg-budu-100 px-1.5 py-0.5 text-[10px] font-semibold text-budu-600">
+                          已导入
+                        </span>
+                      )}
+                    </span>
+                    <span className="shrink-0 text-xs font-bold tabular-nums text-budu-600">¥{Number(n.totalCents || 0) / 100}</span>
+                  </button>
+                )
+              })}
             </div>
+            {importedHistoryNotice && (
+              <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-budu-200 bg-budu-50/70 px-3 py-2 text-xs text-budu-700">
+                <span className="truncate font-medium">
+                  已导入历史工资条：{periodLabel(importedHistoryNotice.periodType, importedHistoryNotice.periodKey)} · ¥{Number(importedHistoryNotice.totalCents || 0) / 100}
+                </span>
+                <span className="shrink-0 rounded bg-budu-100 px-1.5 py-0.5 text-[10px] font-semibold text-budu-600">
+                  已导入
+                </span>
+              </div>
+            )}
+            {hasMorePayrollNotices && (
+              <button
+                type="button"
+                onClick={() => setPicker({ field: '', type: 'payrollNotice' })}
+                disabled={importing}
+                className="mt-2 flex w-full items-center justify-between gap-2 rounded-lg border border-dashed border-slate-200 bg-slate-50/60 px-3 py-2 text-left text-xs font-medium text-slate-600 transition hover:border-budu-200 hover:bg-budu-50/40 hover:text-budu-600 disabled:opacity-50"
+              >
+                <span>查看全部历史工资条（共 {payrollNotices.length} 条）</span>
+                <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />
+              </button>
+            )}
           </div>
         )}
 
@@ -554,6 +706,14 @@ export default function ApprovalFormView({ template, initial, user, onBack, onSa
       </div>
 
       {/* 选择器 */}
+      {picker?.type === 'month' && (
+        <MonthSheet
+          open
+          value={formData[picker.field]}
+          onChange={setField(picker.field)}
+          onClose={() => setPicker(null)}
+        />
+      )}
       {picker?.type === 'option' && (
         <OptionSheet
           open
@@ -579,6 +739,24 @@ export default function ApprovalFormView({ template, initial, user, onBack, onSa
           value={extraCc}
           exclude={user?.username}
           onChange={setExtraCc}
+          onClose={() => setPicker(null)}
+        />
+      )}
+      {picker?.type === 'payrollNotice' && (
+        <PayrollNoticeSheet
+          open
+          notices={payrollNotices || []}
+          value={slipNotice?.id || ''}
+          onSelect={(notice) => importPayroll(notice)}
+          onClose={() => setPicker(null)}
+        />
+      )}
+      {picker?.type === 'utilityPayee' && (
+        <UtilityPayeeSheet
+          open
+          payees={utilityPayees}
+          value={utilityPayees.find(isPayeeMatched)?.id || ''}
+          onSelect={applyUtilityPayee}
           onClose={() => setPicker(null)}
         />
       )}

@@ -2,7 +2,7 @@
 import { useMemo, useState } from 'react'
 import { ChevronRight, Search, Trash2 } from 'lucide-react'
 import { api } from '../../utils/api'
-import { CATEGORY_LABEL, StatusBadge, fmtShortTime, templateCategory, templateIcon, templateName, yuan } from './ApprovalShared'
+import { CATEGORY_LABEL, StatusBadge, TEMPLATE_META, fmtShortTime, templateCategory, templateIcon, templateName, yuan } from './ApprovalShared'
 
 const TABS = [
   { key: 'launch', label: '发起申请' },
@@ -99,7 +99,7 @@ export default function ApprovalHome({ user, templates, scope, onScope, rows, st
                 <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-4">
                   {list.map((t) => {
                     const Icon = templateIcon(t.key)
-                    const meta = { payroll: 'bg-emerald-50 text-emerald-600', expense: 'bg-amber-50 text-amber-600' }[t.key] || 'bg-budu-50 text-budu-600'
+                    const meta = TEMPLATE_META[t.key]?.iconCls || 'bg-budu-50 text-budu-600'
                     return (
                       <button
                         key={t.key}
@@ -158,7 +158,7 @@ export default function ApprovalHome({ user, templates, scope, onScope, rows, st
                   onClick={() => onOpenDetail(r.id)}
                   className="flex w-full items-center gap-3 py-3 text-left active:bg-slate-50"
                 >
-                  <span className={`grid h-9 w-9 shrink-0 place-items-center rounded-lg ${r.templateKey === 'payroll' ? 'bg-emerald-50 text-emerald-600' : 'bg-amber-50 text-amber-600'}`}>
+                  <span className={`grid h-9 w-9 shrink-0 place-items-center rounded-lg ${TEMPLATE_META[r.templateKey]?.iconCls || 'bg-amber-50 text-amber-600'}`}>
                     {(() => {
                       const Icon = templateIcon(r.templateKey)
                       return <Icon className="h-5 w-5" />
