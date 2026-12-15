@@ -1,5 +1,19 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Check, Clock, Link2, Plus, Save, Search, SlidersHorizontal, Store, Unlink, X } from 'lucide-react'
+import {
+  Check,
+  ChevronDown,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  Clock,
+  Link2,
+  Plus,
+  Save,
+  Search,
+  SlidersHorizontal,
+  Store,
+  Unlink,
+  X,
+} from 'lucide-react'
 import { api } from '../../utils/api'
 import { OverlayPanel, OverlayViewport } from '../overlay/OverlayPrimitives'
 
@@ -11,6 +25,7 @@ export default function DailyInventoryConfigTab() {
   const [selectedStore, setSelectedStore] = useState('')
   const [earliestTime, setEarliestTime] = useState('21:45')
   const [storeEnabledMap, setStoreEnabledMap] = useState({})
+  const [expandedCats, setExpandedCats] = useState({})
   const [saving, setSaving] = useState(false)
   const [catModal, setCatModal] = useState(null)
   const [itemModal, setItemModal] = useState(null)
@@ -35,6 +50,10 @@ export default function DailyInventoryConfigTab() {
   useEffect(() => {
     load()
   }, [load])
+
+  useEffect(() => {
+    setExpandedCats({})
+  }, [selectedStore])
 
   useEffect(() => {
     if (!config || !selectedStore) return
@@ -172,23 +191,40 @@ export default function DailyInventoryConfigTab() {
     ? (masterItemById.get(itemModal.inventoryItemId) || itemModal.inventoryItem || null)
     : null
 
+  const categories = config?.categories || []
+  const allCatsExpanded = categories.length > 0 && categories.every((c) => Boolean(expandedCats[c.id]))
+
+  const toggleCatExpand = (catId) => {
+    setExpandedCats((prev) => ({ ...prev, [catId]: !prev[catId] }))
+  }
+
+  const toggleAllCats = () => {
+    if (allCatsExpanded) {
+      setExpandedCats({})
+    } else {
+      const next = {}
+      for (const c of categories) next[c.id] = true
+      setExpandedCats(next)
+    }
+  }
+
   return (
-    <div className="mx-auto w-full max-w-3xl space-y-4 pb-28">
+    <div className="mx-auto w-full min-w-0 max-w-3xl space-y-4 pb-28">
       {error && <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-600">{error}</div>}
       {notice && <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-700">{notice}</div>}
 
       {/* 1. 门店盘点时间与启用品项 */}
-      <section className="rounded-2xl border border-slate-100 bg-white p-4 shadow-sm">
+      <section className="min-w-0 overflow-hidden rounded-2xl border border-slate-100 bg-white p-3.5 shadow-sm sm:p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
-            <Store className="h-4 w-4 text-budu-500" />
-            <h3 className="text-sm font-bold text-slate-800">门店盘点配置（最早时间 + 启用品项 + SKU 绑定）</h3>
+          <div className="flex min-w-0 items-center gap-1.5">
+            <Store className="h-4 w-4 shrink-0 text-budu-500" />
+            <h3 className="truncate text-sm font-bold text-slate-800">门店盘点配置（最早时间 + 启用品项 + SKU 绑定）</h3>
           </div>
           <button
             type="button"
             disabled={saving}
             onClick={saveStoreConfig}
-            className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-budu-500 px-3.5 text-xs font-semibold text-white active:opacity-85 disabled:opacity-50"
+            className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-xl bg-budu-500 px-3.5 text-xs font-semibold text-white active:opacity-85 disabled:opacity-50"
           >
             <Save className="h-3.5 w-3.5" />
             {saving ? '保存中…' : '保存本店配置'}
@@ -196,128 +232,204 @@ export default function DailyInventoryConfigTab() {
         </div>
 
         <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-          <label className="block">
+          <label className="block min-w-0 max-w-full">
             <span className="mb-1 block text-[11px] font-semibold text-slate-400">选择门店</span>
             <select
+              data-testid="config-store-select"
               value={selectedStore}
               onChange={(e) => setSelectedStore(e.target.value)}
-              className="h-11 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm font-semibold text-slate-800 outline-none"
+              className="block h-11 w-full min-w-0 max-w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm font-semibold text-slate-800 outline-none"
             >
               {(config?.stores || []).map((s) => (
                 <option key={s.key} value={s.key}>{s.name}</option>
               ))}
             </select>
           </label>
-          <label className="block">
+          <label className="block min-w-0 max-w-full">
             <span className="mb-1 flex items-center gap-1 text-[11px] font-semibold text-slate-400">
-              <Clock className="h-3 w-3" />最早盘点时间（软提醒阈值）
+              <Clock className="h-3 w-3 shrink-0" />最早盘点时间（软提醒阈值）
             </span>
             <input
               type="time"
+              data-testid="config-earliest-time-input"
               value={earliestTime}
               onChange={(e) => setEarliestTime(e.target.value)}
-              className="h-11 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm font-semibold text-slate-800 outline-none"
+              className="box-border block h-11 w-full min-w-0 max-w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm font-semibold text-slate-800 outline-none"
             />
           </label>
         </div>
 
-        {/* 分类启停明细 */}
-        <div className="mt-4 space-y-3">
-          {(config?.categories || []).map((cat) => {
+        {/* 分类列表工具条（默认全部折叠 + 批量展开/收起） */}
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-slate-500">
+            分类与品项启停（共 {categories.length} 类 · 点击分类展开编辑）
+          </span>
+          {categories.length > 0 && (
+            <button
+              type="button"
+              data-testid="config-toggle-all-cats"
+              onClick={toggleAllCats}
+              className="inline-flex min-h-10 shrink-0 items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-semibold text-slate-600 transition active:bg-slate-50"
+            >
+              {allCatsExpanded ? (
+                <>
+                  <ChevronsDownUp className="h-3.5 w-3.5 text-slate-400" />
+                  <span>全部收起</span>
+                </>
+              ) : (
+                <>
+                  <ChevronsUpDown className="h-3.5 w-3.5 text-slate-400" />
+                  <span>全部展开</span>
+                </>
+              )}
+            </button>
+          )}
+        </div>
+
+        {/* 分类启停明细（默认全部折叠） */}
+        <div className="mt-2.5 space-y-2.5">
+          {categories.map((cat) => {
             const items = itemsByCat.get(cat.id) || []
             const enabledCount = items.filter((it) => storeEnabledMap[it.id]).length
             const boundCount = items.filter((it) => Boolean(it.inventoryItemId)).length
+            const isExpanded = Boolean(expandedCats[cat.id])
             return (
-              <div key={cat.id} className="overflow-hidden rounded-xl border border-slate-100">
-                <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 px-3 py-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-xs font-bold text-slate-700">{cat.name}</span>
-                    <span className="text-[11px] tabular-nums text-slate-400">已启 {enabledCount}/{items.length}</span>
-                    {boundCount > 0 && (
-                      <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
-                        已绑SKU {boundCount}/{items.length}
-                      </span>
-                    )}
-                    {!cat.isActive && <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] text-rose-600">已停用</span>}
+              <div
+                key={cat.id}
+                data-testid={`config-cat-card-${cat.code}`}
+                className="min-w-0 overflow-hidden rounded-xl border border-slate-100"
+              >
+                <div
+                  role="button"
+                  tabIndex={0}
+                  aria-expanded={isExpanded}
+                  data-testid={`config-cat-header-${cat.code}`}
+                  onClick={() => toggleCatExpand(cat.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      toggleCatExpand(cat.id)
+                    }
+                  }}
+                  className="flex cursor-pointer flex-col gap-2 bg-slate-50 px-3 py-2.5 transition active:bg-slate-100 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div className="flex min-w-0 flex-1 items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                      <span data-testid={`config-cat-title-${cat.code}`} className="text-xs font-bold text-slate-700">{cat.name}</span>
+                      <span className="text-[11px] tabular-nums text-slate-400">已启 {enabledCount}/{items.length}</span>
+                      {boundCount > 0 && (
+                        <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
+                          已绑SKU {boundCount}/{items.length}
+                        </span>
+                      )}
+                      {!cat.isActive && <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] text-rose-600">已停用</span>}
+                    </div>
+                    <ChevronDown
+                      className={`h-4 w-4 shrink-0 text-slate-400 transition-transform duration-200 sm:hidden ${
+                        isExpanded ? 'rotate-180' : ''
+                      }`}
+                    />
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex shrink-0 items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => toggleCategoryForStore(cat.id, true)}
-                      className="min-h-8 rounded-lg border border-slate-200 bg-white px-2 text-[11px] font-semibold text-slate-600"
+                      data-testid={`config-cat-enable-all-${cat.code}`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        toggleCategoryForStore(cat.id, true)
+                      }}
+                      className="min-h-8 rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-semibold text-slate-600 active:bg-slate-100"
                     >
                       全启
                     </button>
                     <button
                       type="button"
-                      onClick={() => toggleCategoryForStore(cat.id, false)}
-                      className="min-h-8 rounded-lg border border-slate-200 bg-white px-2 text-[11px] font-semibold text-slate-500"
+                      data-testid={`config-cat-disable-all-${cat.code}`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        toggleCategoryForStore(cat.id, false)
+                      }}
+                      className="min-h-8 rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-semibold text-slate-500 active:bg-slate-100"
                     >
                       全关
                     </button>
                     <button
                       type="button"
-                      onClick={() => setCatModal({ ...cat })}
-                      className="min-h-8 rounded-lg bg-budu-50 px-2 text-[11px] font-semibold text-budu-600"
+                      data-testid={`config-cat-edit-${cat.code}`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setCatModal({ ...cat })
+                      }}
+                      className="min-h-8 rounded-lg bg-budu-50 px-2.5 text-[11px] font-semibold text-budu-600 active:bg-budu-100"
                     >
                       编辑分类
                     </button>
+                    <ChevronDown
+                      className={`ml-0.5 hidden h-4 w-4 shrink-0 text-slate-400 transition-transform duration-200 sm:block ${
+                        isExpanded ? 'rotate-180' : ''
+                      }`}
+                    />
                   </div>
                 </div>
-                <div className="grid grid-cols-1 divide-y divide-slate-50 sm:grid-cols-2 sm:divide-y-0">
-                  {items.map((it) => {
-                    const checked = Boolean(storeEnabledMap[it.id])
-                    return (
-                      <div key={it.id} className="flex items-center justify-between gap-2 px-3 py-2">
-                        <button
-                          type="button"
-                          onClick={() => setStoreEnabledMap((prev) => ({ ...prev, [it.id]: !prev[it.id] }))}
-                          className="flex min-h-11 min-w-0 flex-1 items-center gap-2 text-left"
-                        >
-                          <span className={`grid h-5 w-5 shrink-0 place-items-center rounded-md border ${checked ? 'border-budu-500 bg-budu-500 text-white' : 'border-slate-300 bg-white'}`}>
-                            {checked && <Check className="h-3.5 w-3.5" />}
-                          </span>
-                          <div className="min-w-0 flex-1">
-                            <p className={`truncate text-xs font-medium ${checked ? 'text-slate-800' : 'text-slate-400'}`}>
-                              {it.name}
-                              {it.inputType === 'level' ? ' [三档]' : it.unit ? ` (${it.unit})` : ''}
-                            </p>
-                            <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px]">
-                              {it.inventoryItem ? (
-                                <span className={`inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-medium ${it.transferable ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'}`}>
-                                  <Link2 className="h-2.5 w-2.5" />
-                                  {it.inventoryItem.name}
-                                </span>
-                              ) : (
-                                <span className="text-slate-300">未关联 SKU</span>
-                              )}
-                              {it.targetStock != null && (
-                                <span className="rounded bg-slate-100 px-1 py-0.5 tabular-nums text-slate-500">
-                                  安全库存 {it.targetStock}{it.unit}
-                                </span>
-                              )}
+                {isExpanded && (
+                  <div
+                    data-testid={`config-cat-items-${cat.code}`}
+                    className="grid grid-cols-1 divide-y divide-slate-50 sm:grid-cols-2 sm:divide-y-0"
+                  >
+                    {items.map((it) => {
+                      const checked = Boolean(storeEnabledMap[it.id])
+                      return (
+                        <div key={it.id} data-testid={`config-item-row-${it.id}`} className="flex items-center justify-between gap-2 px-3 py-2">
+                          <button
+                            type="button"
+                            onClick={() => setStoreEnabledMap((prev) => ({ ...prev, [it.id]: !prev[it.id] }))}
+                            className="flex min-h-11 min-w-0 flex-1 items-center gap-2 text-left"
+                          >
+                            <span className={`grid h-5 w-5 shrink-0 place-items-center rounded-md border ${checked ? 'border-budu-500 bg-budu-500 text-white' : 'border-slate-300 bg-white'}`}>
+                              {checked && <Check className="h-3.5 w-3.5" />}
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <p className={`truncate text-xs font-medium ${checked ? 'text-slate-800' : 'text-slate-400'}`}>
+                                {it.name}
+                                {it.inputType === 'level' ? ' [三档]' : it.unit ? ` (${it.unit})` : ''}
+                              </p>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px]">
+                                {it.inventoryItem ? (
+                                  <span className={`inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-medium ${it.transferable ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'}`}>
+                                    <Link2 className="h-2.5 w-2.5" />
+                                    {it.inventoryItem.name}
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-300">未关联 SKU</span>
+                                )}
+                                {it.targetStock != null && (
+                                  <span className="rounded bg-slate-100 px-1 py-0.5 tabular-nums text-slate-500">
+                                    安全库存 {it.targetStock}{it.unit}
+                                  </span>
+                                )}
+                              </div>
                             </div>
-                          </div>
-                        </button>
-                        <button
-                          type="button"
-                          data-testid={`config-edit-item-${it.id}`}
-                          onClick={() =>
-                            openItemModal({
-                              ...it,
-                              lowThreshold: it.lowThreshold ?? '',
-                              targetStock: it.targetStock ?? '',
-                              inventoryItemId: it.inventoryItemId || '',
-                            })
-                          }
-                          className="min-h-10 shrink-0 rounded-lg px-2.5 text-[11px] font-semibold text-slate-500 hover:bg-slate-100 hover:text-budu-600"
-                        >
-                          编辑
-                        </button>
-                      </div>
-                    )
-                  })}
-                </div>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`config-edit-item-${it.id}`}
+                            onClick={() =>
+                              openItemModal({
+                                ...it,
+                                lowThreshold: it.lowThreshold ?? '',
+                                targetStock: it.targetStock ?? '',
+                                inventoryItemId: it.inventoryItemId || '',
+                              })
+                            }
+                            className="min-h-10 shrink-0 rounded-lg px-2.5 text-[11px] font-semibold text-slate-500 hover:bg-slate-100 hover:text-budu-600"
+                          >
+                            编辑
+                          </button>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
               </div>
             )
           })}
