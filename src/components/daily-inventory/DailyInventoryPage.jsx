@@ -1,7 +1,8 @@
 import { useCallback, useRef, useState } from 'react'
-import { ArrowLeft, ClipboardList, LayoutGrid, SlidersHorizontal } from 'lucide-react'
+import { ArrowLeft, Banknote, ClipboardList, LayoutGrid, SlidersHorizontal } from 'lucide-react'
 import { t } from '../../utils/text'
 import DailyInventoryCountTab from './DailyInventoryCountTab'
+import DailyInventoryCashTab from './DailyInventoryCashTab'
 import DailyInventoryOverviewTab from './DailyInventoryOverviewTab'
 import DailyInventoryConfigTab from './DailyInventoryConfigTab'
 
@@ -14,7 +15,7 @@ export default function DailyInventoryPage({
 }) {
   const canViewOverview = Boolean(user && ['developer', 'admin', 'finance', 'manager'].includes(user.role))
   const canManageConfig = Boolean(user && ['developer', 'admin'].includes(user.role))
-  const [tab, setTab] = useState('count') // 'count' | 'overview' | 'config'
+  const [tab, setTab] = useState('count') // 'count' | 'cash' | 'overview' | 'config'
   const [jumpTarget, setJumpTarget] = useState({ storeKey: '', date: '' })
   const innerGuardRef = useRef(null)
 
@@ -32,7 +33,8 @@ export default function DailyInventoryPage({
   }
 
   const tabs = [
-    { key: 'count', label: '每日盘点', icon: ClipboardList },
+    { key: 'count', label: '库存盘点', icon: ClipboardList },
+    { key: 'cash', label: '现金盘点', icon: Banknote },
     ...(canViewOverview ? [{ key: 'overview', label: '盘点总览', icon: LayoutGrid }] : []),
     ...(canManageConfig ? [{ key: 'config', label: '模板配置', icon: SlidersHorizontal }] : []),
   ]
@@ -40,6 +42,11 @@ export default function DailyInventoryPage({
   const handleJumpToStore = (storeKey, date) => {
     setJumpTarget({ storeKey, date })
     setTab('count')
+  }
+
+  const handleJumpToCash = (storeKey, date) => {
+    setJumpTarget({ storeKey, date })
+    setTab('cash')
   }
 
   return (
@@ -55,16 +62,19 @@ export default function DailyInventoryPage({
           <span className="hidden sm:inline">{t('返回首页')}</span>
         </button>
         <div className="min-w-0 flex-1">
-          <h2 className="truncate text-lg font-bold text-slate-800 sm:text-xl">{t('每日库存盘点')}</h2>
+          <h2 className="truncate text-lg font-bold text-slate-800 sm:text-xl">{t('每日盘点')}</h2>
           <p className="truncate text-xs text-slate-400">
-            {t('晚班手机极速盘点 · 一键沿用昨日 · 自动归属与缺货标红')}
+            {t('库存盘点 · 早晚班现金面额点钞 · 自动汇总差额与审计留痕')}
           </p>
         </div>
       </div>
 
-      {/* 顶部轻量 Tab 切换（超过 1 个视角时展示） */}
+      {/* 顶部轻量 Tab 切换（最多 4 个 Tab，375px 单行不换行、零溢出） */}
       {tabs.length > 1 && (
-        <div className="mx-auto flex w-full max-w-3xl gap-1.5 rounded-2xl bg-white p-1.5 shadow-sm ring-1 ring-slate-100">
+        <div
+          data-testid="daily-inv-tab-bar"
+          className="mx-auto flex w-full max-w-3xl gap-1 rounded-2xl bg-white p-1 shadow-sm ring-1 ring-slate-100 sm:gap-1.5 sm:p-1.5"
+        >
           {tabs.map((item) => {
             const Icon = item.icon
             const active = tab === item.key
@@ -77,13 +87,13 @@ export default function DailyInventoryPage({
                   if (item.key === tab) return
                   runWithGuard(() => setTab(item.key))
                 }}
-                className={`flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-xl px-2 text-xs font-bold transition sm:text-sm ${
+                className={`flex min-h-11 min-w-0 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-xl px-1 text-[11px] font-bold transition sm:gap-1.5 sm:px-2 sm:text-sm ${
                   active
                     ? 'bg-budu-500 text-white shadow-sm'
                     : 'text-slate-500 hover:bg-slate-50 hover:text-slate-800'
                 }`}
               >
-                <Icon className="h-4 w-4 shrink-0" />
+                <Icon className="h-3.5 w-3.5 shrink-0 sm:h-4 sm:w-4" />
                 <span>{item.label}</span>
               </button>
             )
@@ -101,10 +111,18 @@ export default function DailyInventoryPage({
           onCreateTransfer={onCreateTransfer}
         />
       )}
+      {tab === 'cash' && (
+        <DailyInventoryCashTab
+          initialStoreKey={jumpTarget.storeKey}
+          initialDate={jumpTarget.date}
+          registerNavigationGuard={handleRegisterGuard}
+        />
+      )}
       {tab === 'overview' && canViewOverview && (
         <DailyInventoryOverviewTab
           user={user}
           onJumpToStore={handleJumpToStore}
+          onJumpToCash={handleJumpToCash}
           canCreateTransfer={canCreateTransfer}
           onCreateTransfer={onCreateTransfer}
         />

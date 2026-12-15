@@ -7,7 +7,7 @@ import { prisma } from '../server/pg.js'
 import { createApp } from '../server/app.js'
 import { hashPassword } from '../server/auth.js'
 import { ensureDailyInventoryTemplates } from '../server/daily-inventory-seed.js'
-import { getShanghaiNow } from '../server/daily-inventory.js'
+import { getShanghaiNow, normalizeCashBreakdown } from '../server/daily-inventory.js'
 import { hasModuleAccess, MODULE_KEYS, normalizeAccountPermissions } from '../shared/accountPermissions.js'
 
 const dbUrl = process.env.DATABASE_URL || ''
@@ -120,6 +120,9 @@ test('每日库存盘点 Phase 1 全链路回归测试', async (t) => {
     await prisma.dailyInventorySheet.deleteMany({
       where: { storeKey: { in: ['guanshe', 'tongying', 'xidan', 'chaowai'] }, date: { in: testDates } },
     })
+    await prisma.dailyCashCount.deleteMany({
+      where: { storeKey: { in: ['guanshe', 'tongying', 'xidan', 'chaowai'] }, date: { in: testDates } },
+    })
     if (origGuansheCfg) {
       await prisma.dailyInventoryStoreConfig.update({
         where: { storeKey: 'guanshe' },
@@ -169,6 +172,12 @@ test('每日库存盘点 Phase 1 全链路回归测试', async (t) => {
 
   // 清理目标日期可能存在的历史残留
   await prisma.dailyInventorySheet.deleteMany({
+    where: {
+      storeKey: 'guanshe',
+      date: { in: [today, yesterday, twoDaysAgo].map((d) => new Date(`${d}T00:00:00.000Z`)) },
+    },
+  })
+  await prisma.dailyCashCount.deleteMany({
     where: {
       storeKey: 'guanshe',
       date: { in: [today, yesterday, twoDaysAgo].map((d) => new Date(`${d}T00:00:00.000Z`)) },
@@ -587,5 +596,249 @@ test('每日库存盘点 Phase 1 全链路回归测试', async (t) => {
         },
       })
     }
+  })
+
+  // 10. 每日现金盘点：6档面额服务端重算、非法张数拦截、差额原因必填、权限锁定、总览融合与导出
+  await t.test('每日现金盘点全链路：面额重算、非法张数拦截、差额必填、跨日锁定与管理员修正、总览与导出', async () => {
+    // 10.1 纯函数校验：100×3 + 50×2 + 20×4 + 10×1 + 5×2 + 1×3 = ¥503 -> 50300 分
+    const calc = normalizeCashBreakdown({ '100': 3, '50': 2, '20': 4, '10': 1, '5': 2, '1': 3 })
+    assert.equal(calc.cents, 50300)
+    assert.equal(calc.totalCount, 15)
+    assert.deepEqual(calc.breakdown, { '100': 3, '50': 2, '20': 4, '10': 1, '5': 2, '1': 3 })
+
+    // 10.2 非法张数拦截（负数、小数、超 9999、非数字字符串、非法面额）
+    for (const bad of [
+      { '100': -1 },
+      { '50': 1.5 },
+      { '20': 10000 },
+      { '10': 'abc' },
+      { '2': 5 },
+    ]) {
+      const badRes = await reqJson(baseUrl, '/api/v2/daily-inventory/cash/opening', {
+        method: 'POST',
+        cookie: s1Cookie,
+        body: { storeKey: 'guanshe', date: today, breakdown: bad },
+      })
+      assert.equal(badRes.status, 400, `expected 400 for bad breakdown ${JSON.stringify(bad)}`)
+      assert.equal(badRes.json.code, 'INVALID_CASH_BREAKDOWN')
+    }
+
+    // 10.3 确认现金盘点不受晚班库存门禁（earliestTime = 23:59）限制，且不信任前端伪造总额
+    await prisma.dailyInventoryStoreConfig.update({ where: { storeKey: 'guanshe' }, data: { earliestTime: '23:59' } })
+    const openSubmit = await reqJson(baseUrl, '/api/v2/daily-inventory/cash/opening', {
+      method: 'POST',
+      cookie: s1Cookie,
+      body: {
+        storeKey: 'guanshe',
+        date: today,
+        openingCents: 9999999, // 伪造字段必须被忽略
+        breakdown: { '100': 3, '50': 2, '20': 4, '10': 1, '5': 2, '1': 3 },
+      },
+    })
+    assert.equal(openSubmit.status, 200)
+    assert.equal(openSubmit.json.action, 'opening_submit')
+    assert.equal(openSubmit.json.cashCount.openingCents, 50300)
+    assert.deepEqual(openSubmit.json.cashCount.openingBreakdown, { '100': 3, '50': 2, '20': 4, '10': 1, '5': 2, '1': 3 })
+    assert.equal(openSubmit.json.cashCount.openingUserName, '官舍员工A')
+    assert.equal(openSubmit.json.cashCount.status, 'opening_only')
+
+    // 10.4 当天另一普通员工尝试修改早班返回 403；原盘点人与本店店长可修改并留痕 opening_edit
+    const s2EditOpen = await reqJson(baseUrl, '/api/v2/daily-inventory/cash/opening', {
+      method: 'POST',
+      cookie: s2Cookie,
+      body: { storeKey: 'guanshe', date: today, breakdown: { '100': 5 } },
+    })
+    assert.equal(s2EditOpen.status, 403)
+
+    const mgrEditOpen = await reqJson(baseUrl, '/api/v2/daily-inventory/cash/opening', {
+      method: 'POST',
+      cookie: mgrCookie,
+      body: { storeKey: 'guanshe', date: today, breakdown: { '100': 3, '50': 2, '20': 4, '10': 1, '5': 2, '1': 3 } },
+    })
+    assert.equal(mgrEditOpen.status, 200)
+    assert.equal(mgrEditOpen.json.action, 'opening_edit')
+    assert.equal(mgrEditOpen.json.audit.operatorName, '官舍店长')
+
+    // 10.5 晚班闭店差额 != 0 未填原因（或仅 1 字）返回 400 DIFF_REASON_REQUIRED
+    const closingNoReason = await reqJson(baseUrl, '/api/v2/daily-inventory/cash/closing', {
+      method: 'POST',
+      cookie: s2Cookie,
+      body: {
+        storeKey: 'guanshe',
+        date: today,
+        breakdown: { '100': 4, '50': 2, '20': 4, '10': 1, '5': 2, '1': 3 }, // ¥603，差额 +¥100
+        diffReason: '收',
+      },
+    })
+    assert.equal(closingNoReason.status, 400)
+    assert.equal(closingNoReason.json.code, 'DIFF_REASON_REQUIRED')
+
+    // 10.6 填写 >= 2 字原因提交晚班闭店成功，正确计算 diffCents = +10000 分并持久化 breakdown
+    const closingOk = await reqJson(baseUrl, '/api/v2/daily-inventory/cash/closing', {
+      method: 'POST',
+      cookie: s2Cookie,
+      body: {
+        storeKey: 'guanshe',
+        date: today,
+        breakdown: { '100': 4, '50': 2, '20': 4, '10': 1, '5': 2, '1': 3 }, // ¥603
+        diffReason: '当日现金收款',
+      },
+    })
+    assert.equal(closingOk.status, 200)
+    assert.equal(closingOk.json.action, 'closing_submit')
+    assert.equal(closingOk.json.cashCount.closingCents, 60300)
+    assert.equal(closingOk.json.cashCount.diffCents, 10000)
+    assert.equal(closingOk.json.cashCount.diffReason, '当日现金收款')
+    assert.equal(closingOk.json.cashCount.closingUserName, '官舍员工B')
+    assert.equal(closingOk.json.cashCount.status, 'completed')
+    assert.deepEqual(closingOk.json.cashCount.closingBreakdown, { '100': 4, '50': 2, '20': 4, '10': 1, '5': 2, '1': 3 })
+
+    // 10.7 隔天锁定拦截普通员工 + 管理员受控修正落库（写入昨日并核验今日 previousClosing 返回）
+    const pastClosingDenied = await reqJson(baseUrl, '/api/v2/daily-inventory/cash/closing', {
+      method: 'POST',
+      cookie: s1Cookie,
+      body: { storeKey: 'guanshe', date: yesterday, breakdown: { '100': 5 }, diffReason: '' },
+    })
+    assert.equal(pastClosingDenied.status, 403)
+    assert.equal(pastClosingDenied.json.code, 'LOCKED_PAST_DATE')
+
+    const mgrReviseDenied = await reqJson(baseUrl, '/api/v2/daily-inventory/cash/revise', {
+      method: 'POST',
+      cookie: mgrCookie,
+      body: { storeKey: 'guanshe', date: yesterday, openingBreakdown: { '100': 5 }, reviseReason: '店长无权跨日改' },
+    })
+    assert.equal(mgrReviseDenied.status, 403)
+
+    const devReviseNoDiffReason = await reqJson(baseUrl, '/api/v2/daily-inventory/cash/revise', {
+      method: 'POST',
+      cookie: devCookie,
+      body: {
+        storeKey: 'guanshe',
+        date: yesterday,
+        openingBreakdown: { '100': 5 },
+        closingBreakdown: { '100': 4, '50': 1 }, // ¥450，差 -¥50
+        reviseReason: '补录昨日现金台账',
+      },
+    })
+    assert.equal(devReviseNoDiffReason.status, 400)
+    assert.equal(devReviseNoDiffReason.json.code, 'DIFF_REASON_REQUIRED')
+
+    const devReviseOk = await reqJson(baseUrl, '/api/v2/daily-inventory/cash/revise', {
+      method: 'POST',
+      cookie: devCookie,
+      body: {
+        storeKey: 'guanshe',
+        date: yesterday,
+        openingBreakdown: { '100': 5 }, // ¥500
+        closingBreakdown: { '100': 4, '50': 1 }, // ¥450
+        diffReason: '现金采购/支出',
+        reviseReason: '补录昨日现金盘点基线',
+      },
+    })
+    assert.equal(devReviseOk.status, 200)
+    assert.equal(devReviseOk.json.audit.action, 'admin_revise')
+    assert.equal(devReviseOk.json.cashCount.diffCents, -5000)
+
+    // GET /cash 返回今日详情 + previousClosing（昨日闭店 ¥450） + 审计记录
+    const cashGet = await reqJson(baseUrl, `/api/v2/daily-inventory/cash?storeKey=guanshe&date=${today}`, { cookie: s1Cookie })
+    assert.equal(cashGet.status, 200)
+    assert.equal(cashGet.json.cashCount.openingCents, 50300)
+    assert.equal(cashGet.json.cashCount.closingCents, 60300)
+    assert.equal(cashGet.json.cashCount.diffCents, 10000)
+    assert.equal(cashGet.json.previousClosing.date, yesterday)
+    assert.equal(cashGet.json.previousClosing.closingCents, 45000)
+    assert.ok(cashGet.json.audits.length >= 3)
+
+    // 10.8 未来日期全部写接口返回 400 FUTURE_DATE_FORBIDDEN
+    const tomorrow = addDays(today, 1)
+    for (const [ep, payload] of [
+      ['/api/v2/daily-inventory/cash/opening', { storeKey: 'guanshe', date: tomorrow, breakdown: { '100': 1 } }],
+      ['/api/v2/daily-inventory/cash/closing', { storeKey: 'guanshe', date: tomorrow, breakdown: { '100': 1 }, diffReason: '' }],
+      ['/api/v2/daily-inventory/cash/revise', { storeKey: 'guanshe', date: tomorrow, openingBreakdown: { '100': 1 }, reviseReason: '测试未来修正' }],
+    ]) {
+      const r = await reqJson(baseUrl, ep, { method: 'POST', cookie: devCookie, body: payload })
+      assert.equal(r.status, 400, `${ep} should return 400 for future date`)
+      assert.equal(r.json.code, 'FUTURE_DATE_FORBIDDEN')
+    }
+
+    // 10.9 总览返回每个门店的 cash 摘要
+    const ovWithCash = await reqJson(baseUrl, `/api/v2/daily-inventory/overview?date=${today}`, { cookie: mgrCookie })
+    assert.equal(ovWithCash.status, 200)
+    const gsOv = ovWithCash.json.stores.find((s) => s.storeKey === 'guanshe')
+    assert.equal(gsOv.cash.status, 'completed')
+    assert.equal(gsOv.cash.openingCents, 50300)
+    assert.equal(gsOv.cash.closingCents, 60300)
+    assert.equal(gsOv.cash.diffCents, 10000)
+    assert.equal(gsOv.cash.diffReason, '当日现金收款')
+    assert.equal(gsOv.cash.openingUserName, '官舍员工A')
+    assert.equal(gsOv.cash.closingUserName, '官舍员工B')
+
+    // 10.10 现金导出 CSV / XLSX（含 11 列、面额明细、差额原因），超 93 天拦截 400
+    const csvExport = await reqJson(baseUrl, `/api/v2/daily-inventory/cash/export?storeKey=guanshe&from=${yesterday}&to=${today}&format=csv`, { cookie: mgrCookie })
+    assert.equal(csvExport.status, 200)
+    assert.ok(csvExport.raw.includes('早班面额明细'))
+    assert.ok(csvExport.raw.includes('100元×3 / 50元×2 / 20元×4 / 10元×1 / 5元×2 / 1元×3'))
+    assert.ok(csvExport.raw.includes('100元×4 / 50元×2 / 20元×4 / 10元×1 / 5元×2 / 1元×3'))
+    assert.ok(csvExport.raw.includes('当日现金收款'))
+
+    const xlsxResp = await fetch(`${baseUrl}/api/v2/daily-inventory/cash/export?storeKey=guanshe&from=${yesterday}&to=${today}&format=xlsx`, {
+      headers: { Cookie: mgrCookie },
+    })
+    assert.equal(xlsxResp.status, 200)
+    const xlsxBuf = Buffer.from(await xlsxResp.arrayBuffer())
+    assert.ok(xlsxBuf.length > 500 && xlsxBuf[0] === 0x50 && xlsxBuf[1] === 0x4b, 'xlsx should be a valid zip archive')
+
+    const tooLongExport = await reqJson(baseUrl, `/api/v2/daily-inventory/cash/export?storeKey=guanshe&from=${addDays(today, -100)}&to=${today}&format=csv`, { cookie: mgrCookie })
+    assert.equal(tooLongExport.status, 400)
+
+    // 10.11 单店周期在线预览 GET /daily-inventory/history-preview（库存 + 现金 + 62天上限 + 权限）
+    const staffPreview = await reqJson(baseUrl, `/api/v2/daily-inventory/history-preview?storeKey=guanshe&from=${yesterday}&to=${today}&type=inventory`, { cookie: s1Cookie })
+    assert.equal(staffPreview.status, 403)
+
+    const crossStorePreview = await reqJson(baseUrl, `/api/v2/daily-inventory/history-preview?storeKey=tongying&from=${yesterday}&to=${today}&type=inventory`, { cookie: mgrCookie })
+    assert.equal(crossStorePreview.status, 403)
+    assert.equal(crossStorePreview.json.code, 'STORE_FORBIDDEN')
+
+    const tooWidePreview = await reqJson(baseUrl, `/api/v2/daily-inventory/history-preview?storeKey=guanshe&from=${addDays(today, -62)}&to=${today}&type=inventory`, { cookie: mgrCookie })
+    assert.equal(tooWidePreview.status, 400)
+    assert.equal(tooWidePreview.json.code, 'RANGE_TOO_LARGE')
+    assert.ok(tooWidePreview.json.error.includes('62'))
+
+    const invPreview = await reqJson(baseUrl, `/api/v2/daily-inventory/history-preview?storeKey=guanshe&from=${yesterday}&to=${today}&type=inventory`, { cookie: mgrCookie })
+    assert.equal(invPreview.status, 200)
+    assert.equal(invPreview.json.type, 'inventory')
+    assert.deepEqual(invPreview.json.dates, [yesterday, today])
+    assert.equal(invPreview.json.sheetsByDate[today].status, 'submitted')
+    assert.equal(invPreview.json.sheetsByDate[yesterday].status, 'submitted')
+
+    const candyCat = invPreview.json.categories.find((c) => c.code === 'candy_box')
+    assert.ok(candyCat && candyCat.showSum)
+    assert.equal(candyCat.sumsByDate[yesterday], 6) // 昨日 candy1=6, candy2=0
+    assert.equal(candyCat.sumsByDate[today], 5) // 今日最后提交 candy1=5, candy2=0
+    const candy1Row = candyCat.items.find((x) => x.id === candy1.id)
+    const candy2Row = candyCat.items.find((x) => x.id === candy2.id)
+    assert.equal(candy1Row.hasAlertInRange, false)
+    assert.equal(candy2Row.hasAlertInRange, true)
+    assert.equal(candy2Row.valuesByDate[today].severity, 'out')
+
+    const matCat = invPreview.json.categories.find((c) => c.code === 'material')
+    const mat1Row = matCat.items.find((x) => x.id === mat1.id)
+    assert.equal(mat1Row.hasAlertInRange, true)
+    assert.equal(mat1Row.valuesByDate[yesterday].severity, 'low')
+    assert.equal(mat1Row.valuesByDate[today].severity, 'out')
+
+    const cashPreview = await reqJson(baseUrl, `/api/v2/daily-inventory/history-preview?storeKey=guanshe&from=${yesterday}&to=${today}&type=cash`, { cookie: mgrCookie })
+    assert.equal(cashPreview.status, 200)
+    assert.equal(cashPreview.json.type, 'cash')
+    assert.deepEqual(cashPreview.json.summary, {
+      recordedDays: 2,
+      completedDays: 2,
+      totalDiffCents: 5000, // 昨日 -5000 + 今日 +10000
+      diffDays: 2,
+    })
+    assert.equal(cashPreview.json.rows.length, 2)
+    assert.equal(cashPreview.json.rows[0].date, today) // 按日期倒序
+    assert.equal(cashPreview.json.rows[1].date, yesterday)
+    assert.deepEqual(cashPreview.json.rows[0].openingBreakdown, { '100': 3, '50': 2, '20': 4, '10': 1, '5': 2, '1': 3 })
   })
 })

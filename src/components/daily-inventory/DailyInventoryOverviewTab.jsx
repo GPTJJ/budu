@@ -1,18 +1,19 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowRight,
+  Banknote,
   CalendarDays,
+  CalendarRange,
   CheckCircle2,
   ChevronRight,
-  Download,
-  FileSpreadsheet,
   RefreshCw,
   Truck,
 } from 'lucide-react'
 import { api } from '../../utils/api'
 import { hasInventoryTransferAll } from '../../../shared/accountPermissions'
 import { buildTransferPrefillPayload } from './dailyInventoryReplenishment'
+import DailyInventoryHistoryPreview from './DailyInventoryHistoryPreview'
 
 function shanghaiTodayStr() {
   try {
@@ -27,15 +28,22 @@ function shanghaiTodayStr() {
   }
 }
 
-function daysAgoStr(days) {
-  const d = new Date()
-  d.setDate(d.getDate() - days)
-  return d.toISOString().slice(0, 10)
+function formatYuanCompact(cents, { signed = false } = {}) {
+  if (cents === null || cents === undefined) return '—'
+  const absYuan = Math.abs(cents) / 100
+  const numStr = Number.isInteger(absYuan) ? absYuan.toLocaleString('zh-CN') : absYuan.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  if (signed) {
+    if (cents > 0) return `+¥${numStr}`
+    if (cents < 0) return `-¥${numStr}`
+    return '¥0'
+  }
+  return `${cents < 0 ? '-' : ''}¥${numStr}`
 }
 
 export default function DailyInventoryOverviewTab({
   user,
   onJumpToStore,
+  onJumpToCash,
   canCreateTransfer = false,
   onCreateTransfer,
 }) {
@@ -44,10 +52,8 @@ export default function DailyInventoryOverviewTab({
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [alertFilter, setAlertFilter] = useState('all') // 'all' | 'out' | 'low'
-  const [exportStore, setExportStore] = useState('')
-  const [exportFrom, setExportFrom] = useState(daysAgoStr(6))
-  const [exportTo, setExportTo] = useState(shanghaiTodayStr())
-  const [exporting, setExporting] = useState(false)
+  const [focusStoreRequest, setFocusStoreRequest] = useState(null)
+  const historySectionRef = useRef(null)
 
   const canTransferForStore = (targetStoreKey) => {
     if (!canCreateTransfer || !onCreateTransfer) return false
@@ -61,45 +67,22 @@ export default function DailyInventoryOverviewTab({
     try {
       const res = await api(`/v2/daily-inventory/overview?date=${encodeURIComponent(targetDate)}`)
       setData(res)
-      if (!exportStore && res.stores?.[0]?.storeKey) {
-        setExportStore(res.stores[0].storeKey)
-      }
     } catch (e) {
       setError(e.message || '加载盘点总览失败')
     } finally {
       setLoading(false)
     }
-  }, [exportStore])
+  }, [])
 
   useEffect(() => {
     load(date)
   }, [date, load])
 
-  const handleExport = async (format) => {
-    if (!exportStore || exporting) return
-    setExporting(true)
-    setError('')
-    try {
-      const qs = new URLSearchParams({ storeKey: exportStore, from: exportFrom, to: exportTo, format })
-      const resp = await fetch(`/api/v2/daily-inventory/export?${qs.toString()}`, { credentials: 'include' })
-      if (!resp.ok) {
-        const j = await resp.json().catch(() => ({}))
-        throw new Error(j.error || '导出失败')
-      }
-      const blob = await resp.blob()
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = `每日盘点-${exportStore}-${exportFrom}_${exportTo}.${format}`
-      document.body.appendChild(a)
-      a.click()
-      a.remove()
-      URL.revokeObjectURL(url)
-    } catch (e) {
-      setError(e.message || '导出失败')
-    } finally {
-      setExporting(false)
-    }
+  const handleJumpToHistory = (targetStoreKey) => {
+    setFocusStoreRequest({ storeKey: targetStoreKey, seq: Date.now() })
+    requestAnimationFrame(() => {
+      historySectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    })
   }
 
   const handleGenerateTransfer = (storeSummary) => {
@@ -206,6 +189,72 @@ export default function DailyInventoryOverviewTab({
                       ))}
                     </div>
                   )}
+                </button>
+
+                {/* 门店每日现金盘点状态条（点击直达现金盘点 Tab） */}
+                {(() => {
+                  const cash = s.cash || { status: 'none' }
+                  const diff = cash.diffCents
+                  const diffBadgeCls = diff > 0
+                    ? 'text-emerald-700 bg-emerald-50'
+                    : diff < 0
+                      ? 'text-rose-600 bg-rose-50'
+                      : 'text-slate-600 bg-slate-100'
+                  return (
+                    <button
+                      type="button"
+                      data-testid={`overview-cash-row-${s.storeKey}`}
+                      onClick={() => onJumpToCash?.(s.storeKey, date)}
+                      className="mt-2.5 flex min-h-11 w-full flex-col justify-center rounded-xl border border-slate-100 bg-slate-50/80 px-2.5 py-2 text-left transition active:bg-slate-100"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1 tabular-nums">
+                          <Banknote className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                          <span className="font-bold text-slate-700">现金：</span>
+                          {cash.status === 'completed' ? (
+                            <>
+                              <span className="text-slate-600">早 {formatYuanCompact(cash.openingCents)}</span>
+                              <span className="text-slate-300">·</span>
+                              <span className="text-slate-600">晚 {formatYuanCompact(cash.closingCents)}</span>
+                              <span className={`rounded px-1.5 py-0.5 font-bold ${diffBadgeCls}`}>
+                                差 {formatYuanCompact(diff, { signed: true })}
+                              </span>
+                            </>
+                          ) : cash.status === 'opening_only' ? (
+                            <span className="text-amber-700 font-semibold">
+                              早 {formatYuanCompact(cash.openingCents)} · 晚班待盘
+                            </span>
+                          ) : cash.status === 'closing_only' ? (
+                            <span className="text-indigo-700 font-semibold">
+                              早班待盘 · 晚 {formatYuanCompact(cash.closingCents)}
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">未盘</span>
+                          )}
+                        </div>
+                        <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                      </div>
+                      {cash.diffReason && (
+                        <p className="mt-1 truncate pl-5 text-[11px] text-slate-500">
+                          原因：{cash.diffReason}
+                        </p>
+                      )}
+                    </button>
+                  )
+                })()}
+
+                {/* 周期明细快捷入口 */}
+                <button
+                  type="button"
+                  data-testid={`overview-history-btn-${s.storeKey}`}
+                  onClick={() => handleJumpToHistory(s.storeKey)}
+                  className="mt-2 flex min-h-11 w-full items-center justify-between rounded-xl border border-slate-100 bg-white px-2.5 text-xs font-semibold text-slate-600 transition active:bg-slate-50"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <CalendarRange className="h-3.5 w-3.5 text-budu-500" />
+                    <span>周期明细（近7天库存与现金）</span>
+                  </span>
+                  <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
                 </button>
 
                 {hasAlerts && (
@@ -338,56 +387,12 @@ export default function DailyInventoryOverviewTab({
         )}
       </section>
 
-      {/* 历史明细导出 */}
-      <section className="rounded-2xl border border-slate-100 bg-white p-4 shadow-sm">
-        <div className="flex items-center gap-1.5">
-          <FileSpreadsheet className="h-4 w-4 text-budu-600" />
-          <h3 className="text-sm font-bold text-slate-800">历史盘点表导出</h3>
-        </div>
-        <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-          <select
-            value={exportStore}
-            onChange={(e) => setExportStore(e.target.value)}
-            className="h-11 rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm font-medium text-slate-800 outline-none"
-          >
-            {(data?.stores || []).map((s) => (
-              <option key={s.key || s.storeKey} value={s.storeKey}>{s.storeName}</option>
-            ))}
-          </select>
-          <input
-            type="date"
-            value={exportFrom}
-            onChange={(e) => e.target.value && setExportFrom(e.target.value)}
-            className="h-11 rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm font-medium text-slate-800 outline-none"
-          />
-          <input
-            type="date"
-            value={exportTo}
-            onChange={(e) => e.target.value && setExportTo(e.target.value)}
-            className="h-11 rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm font-medium text-slate-800 outline-none"
-          />
-        </div>
-        <div className="mt-3 flex flex-wrap gap-2">
-          <button
-            type="button"
-            disabled={exporting || !exportStore}
-            onClick={() => handleExport('xlsx')}
-            className="inline-flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-xl bg-budu-500 px-4 text-sm font-semibold text-white active:opacity-85 disabled:opacity-50"
-          >
-            <Download className="h-4 w-4" />
-            导出 Excel (.xlsx)
-          </button>
-          <button
-            type="button"
-            disabled={exporting || !exportStore}
-            onClick={() => handleExport('csv')}
-            className="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-600 active:bg-slate-50 disabled:opacity-50"
-          >
-            <Download className="h-4 w-4" />
-            导出 CSV
-          </button>
-        </div>
-      </section>
+      {/* 单店周期查看与导出（库存矩阵 + 现金按日卡片 + 仅导出 Excel） */}
+      <DailyInventoryHistoryPreview
+        stores={data?.stores || []}
+        focusStoreRequest={focusStoreRequest}
+        sectionRef={historySectionRef}
+      />
     </div>
   )
 }

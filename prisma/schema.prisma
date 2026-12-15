@@ -3184,3 +3184,47 @@ model DailyInventoryAudit {
   @@index([sheetId, createdAt])
   @@map("daily_inventory_audits")
 }
+
+// ================= 每日现金盘点（Daily Cash Count · 早班开档 + 晚班闭店面额点钞） =================
+
+model DailyCashCount {
+  id                   String                @id
+  storeKey             String                @map("store_key")
+  date                 DateTime              @db.Date
+  openingCents         Int?                  @map("opening_cents")
+  openingBreakdownJson Json?                 @map("opening_breakdown_json")
+  openingUserId        String                @default("") @map("opening_user_id")
+  openingUserName      String                @default("") @map("opening_user_name")
+  openingSubmittedAt   DateTime?             @map("opening_submitted_at")
+  closingCents         Int?                  @map("closing_cents")
+  closingBreakdownJson Json?                 @map("closing_breakdown_json")
+  closingUserId        String                @default("") @map("closing_user_id")
+  closingUserName      String                @default("") @map("closing_user_name")
+  closingSubmittedAt   DateTime?             @map("closing_submitted_at")
+  diffCents            Int?                  @map("diff_cents")
+  diffReason           String                @default("") @map("diff_reason")
+  version              Int                   @default(0)
+  createdAt            DateTime              @default(now()) @map("created_at")
+  updatedAt            DateTime              @default(now()) @updatedAt @map("updated_at")
+  audits               DailyCashCountAudit[]
+
+  @@unique([storeKey, date])
+  @@index([date])
+  @@map("daily_cash_counts")
+}
+
+model DailyCashCountAudit {
+  id             String         @id
+  cashCountId    String         @map("cash_count_id")
+  action         String // opening_submit | opening_edit | closing_submit | closing_edit | admin_revise
+  operatorUserId String         @default("") @map("operator_user_id")
+  operatorName   String         @default("") @map("operator_name")
+  reason         String         @default("")
+  beforeJson     Json?          @map("before_json")
+  afterJson      Json?          @map("after_json")
+  createdAt      DateTime       @default(now()) @map("created_at")
+  cashCount      DailyCashCount @relation(fields: [cashCountId], references: [id], onDelete: Cascade)
+
+  @@index([cashCountId, createdAt])
+  @@map("daily_cash_count_audits")
+}
