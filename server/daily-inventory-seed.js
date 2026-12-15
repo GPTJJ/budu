@@ -85,22 +85,22 @@ export const AUTHORITATIVE_SKU_MAP = Object.freeze({
 })
 
 export const DEFAULT_TARGET_STOCK_BY_CATEGORY = Object.freeze({
-  candy_box: 3,
-  gift_box: 4,
-  nama: 4,
-  nama_sample: 2,
-  choco_bean: 4,
-  ice_cream: 4,
+  candy_box: 1,
+  gift_box: 1,
+  ice_cream: 1,
+  nama: 1,
+  nama_sample: 1,
+  choco_bean: 1,
+  senxing: 1,
+  shop_12: 1,
 })
 
-export function defaultTargetStockForItem(categoryCode, itemName) {
+export function defaultTargetStockForItem(categoryCode, itemName, inputType = 'integer') {
+  if (inputType === 'level') return null
   if (Object.prototype.hasOwnProperty.call(DEFAULT_TARGET_STOCK_BY_CATEGORY, categoryCode)) {
     return DEFAULT_TARGET_STOCK_BY_CATEGORY[categoryCode]
   }
-  if (categoryCode === 'material' && (itemName === '湿巾' || itemName === '纸巾')) {
-    return 3
-  }
-  return null
+  return 1
 }
 
 /** 严格按「规范 ProductCategory 名称 + 精确 InventoryItem.name + transferEnabled=true + category」解析权威 SKU */
@@ -340,7 +340,7 @@ export async function ensureDailyInventoryTemplates(db = prisma) {
       const it = cat.items[idx]
       const seedId = `dii-${cat.code}-${String(idx + 1).padStart(2, '0')}`
       const authoritativeInventoryItemId = resolveAuthoritativeInventoryItemId(cat.code, it.name, transferableItems)
-      const defaultTargetStock = defaultTargetStockForItem(cat.code, it.name)
+      const defaultTargetStock = defaultTargetStockForItem(cat.code, it.name, it.inputType)
       const existing =
         (await db.dailyInventoryItem.findUnique({ where: { id: seedId } }))
         || (await db.dailyInventoryItem.findUnique({

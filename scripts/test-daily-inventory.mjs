@@ -426,6 +426,12 @@ test('每日库存盘点 Phase 1 全链路回归测试', async (t) => {
     const invalidBindings = bound.filter((x) => !x.inventoryItem?.transferEnabled)
     assert.equal(invalidBindings.length, 0)
 
+    // 确认全部整数类品项安全库存统一为 1，三档物料为 null
+    const intItems = allDailyItems.filter((x) => x.inputType === 'integer')
+    const levelItems = allDailyItems.filter((x) => x.inputType === 'level')
+    assert.ok(intItems.length > 0 && intItems.every((x) => x.targetStock === 1), 'all integer items should have targetStock = 1')
+    assert.ok(levelItems.length > 0 && levelItems.every((x) => x.targetStock === null), 'all level items should have targetStock = null')
+
     // 确认合作品与口罩保持不绑定
     const shouldStayUnbound = allDailyItems.filter(
       (x) => ['senxing', 'shop_12'].includes(x.category.code) || (x.category.code === 'material' && x.name === '口罩'),
@@ -486,9 +492,9 @@ test('每日库存盘点 Phase 1 全链路回归测试', async (t) => {
     assert.equal(gsSummary.nonTransferableAlertCount, 2)
 
     const alertByItemId = new Map(ov.json.alerts.map((a) => [a.itemId, a]))
-    assert.equal(alertByItemId.get(candy2.id).replenishment.suggestionLabel, '缺货 · 建议补 3 盒')
+    assert.equal(alertByItemId.get(candy2.id).replenishment.suggestionLabel, '缺货 · 建议补 1 盒')
     assert.equal(alertByItemId.get(candy2.id).replenishment.transferable, true)
-    assert.equal(alertByItemId.get(sampleItem.id).replenishment.suggestionLabel, '缺货 · 建议补 2 盒')
+    assert.equal(alertByItemId.get(sampleItem.id).replenishment.suggestionLabel, '缺货 · 建议补 1 盒')
     assert.equal(alertByItemId.get(sampleItem.id).replenishment.transferable, true)
     assert.equal(alertByItemId.get(mat1.id).replenishment.suggestionLabel, '缺货 · 急补')
     assert.equal(alertByItemId.get(mat1.id).replenishment.transferable, true)

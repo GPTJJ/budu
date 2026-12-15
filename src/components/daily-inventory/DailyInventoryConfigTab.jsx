@@ -344,7 +344,7 @@ export default function DailyInventoryConfigTab() {
               unit: '',
               inputType: 'integer',
               lowThreshold: 0,
-              targetStock: '',
+              targetStock: 1,
               inventoryItemId: '',
               sortOrder: 100,
               isActive: true,
@@ -465,7 +465,7 @@ export default function DailyInventoryConfigTab() {
                       setItemModal((s) => ({
                         ...s,
                         inputType: e.target.value,
-                        targetStock: e.target.value === 'level' ? '' : s.targetStock,
+                        targetStock: e.target.value === 'level' ? '' : (s.targetStock === '' ? 1 : s.targetStock),
                       }))
                     }
                     className="h-11 w-full rounded-xl border border-slate-200 px-3"
