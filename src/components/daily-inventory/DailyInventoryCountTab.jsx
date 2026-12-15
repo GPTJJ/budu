@@ -105,7 +105,7 @@ export default function DailyInventoryCountTab({
   const [values, setValues] = useState({}) // { [itemId]: { intValue: number|null, levelValue: number|null, note: string } }
   const [dirty, setDirty] = useState(false)
   const [filterMode, setFilterMode] = useState('all') // 'all' | 'unfilled' | 'alert'
-  const [collapsed, setCollapsed] = useState({})
+  const [expanded, setExpanded] = useState({})
   const [busy, setBusy] = useState('') // '' | 'copy' | 'draft' | 'submit' | 'revise'
   const [earlyModal, setEarlyModal] = useState(null) // { earliestTime, currentTime, message }
   const [unfilledModal, setUnfilledModal] = useState(null) // { unfilledCount }
@@ -171,6 +171,7 @@ export default function DailyInventoryCountTab({
   }, [])
 
   useEffect(() => {
+    setExpanded({})
     loadSheet(storeKey, date)
   }, [storeKey, date, loadSheet])
 
@@ -445,11 +446,13 @@ export default function DailyInventoryCountTab({
   }
 
   const jumpToCategory = (catId) => {
-    setCollapsed((prev) => ({ ...prev, [catId]: false }))
-    const el = catRefs.current[catId]
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'start' })
-    }
+    setExpanded((prev) => ({ ...prev, [catId]: true }))
+    requestAnimationFrame(() => {
+      const el = catRefs.current[catId]
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      }
+    })
   }
 
   const showCopyBanner = Boolean(
@@ -686,6 +689,7 @@ export default function DailyInventoryCountTab({
                 <button
                   key={cat.id}
                   type="button"
+                  data-testid={`cat-pill-${cat.code}`}
                   onClick={() => jumpToCategory(cat.id)}
                   className={`inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition active:scale-95 ${
                     allDone
@@ -731,7 +735,7 @@ export default function DailyInventoryCountTab({
             })
             if (filteredItems.length === 0) return null
 
-            const isCollapsed = Boolean(collapsed[cat.id])
+            const isCollapsed = !expanded[cat.id]
             const catFilled = catItems.filter((it) => isItemFilled(it, values[it.id])).length
             const catSum = cat.showSum
               ? catItems.reduce((acc, it) => acc + (it.inputType === 'integer' ? Number(values[it.id]?.intValue || 0) : 0), 0)
@@ -747,7 +751,9 @@ export default function DailyInventoryCountTab({
                 {/* 分类头部 */}
                 <button
                   type="button"
-                  onClick={() => setCollapsed((prev) => ({ ...prev, [cat.id]: !prev[cat.id] }))}
+                  data-testid={`cat-toggle-${cat.code}`}
+                  aria-expanded={!isCollapsed}
+                  onClick={() => setExpanded((prev) => ({ ...prev, [cat.id]: !prev[cat.id] }))}
                   className="flex min-h-[52px] w-full items-center justify-between gap-2 bg-slate-50/70 px-3.5 py-2.5 text-left active:bg-slate-100"
                 >
                   <div className="min-w-0 flex-1">
