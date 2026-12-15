@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from 'react'
-import { ArrowLeft, Banknote, ClipboardList, LayoutGrid, SlidersHorizontal } from 'lucide-react'
+import { ArrowLeft, Banknote, ClipboardList, LayoutGrid, Settings } from 'lucide-react'
 import { t } from '../../utils/text'
 import DailyInventoryCountTab from './DailyInventoryCountTab'
 import DailyInventoryCashTab from './DailyInventoryCashTab'
@@ -36,7 +36,7 @@ export default function DailyInventoryPage({
     { key: 'count', label: '库存盘点', icon: ClipboardList },
     { key: 'cash', label: '现金盘点', icon: Banknote },
     ...(canViewOverview ? [{ key: 'overview', label: '盘点总览', icon: LayoutGrid }] : []),
-    ...(canManageConfig ? [{ key: 'config', label: '模板配置', icon: SlidersHorizontal }] : []),
+    ...(canManageConfig ? [{ key: 'config', label: '模板配置', icon: Settings, iconOnly: true }] : []),
   ]
 
   const handleJumpToStore = (storeKey, date) => {
@@ -69,7 +69,7 @@ export default function DailyInventoryPage({
         </div>
       </div>
 
-      {/* 顶部轻量 Tab 切换（最多 4 个 Tab，375px 单行不换行、零溢出） */}
+      {/* 顶部轻量 Tab 切换（3 主 Tab 平分 + 右侧紧凑齿轮图标按钮，375px 单行零溢出） */}
       {tabs.length > 1 && (
         <div
           data-testid="daily-inv-tab-bar"
@@ -78,23 +78,30 @@ export default function DailyInventoryPage({
           {tabs.map((item) => {
             const Icon = item.icon
             const active = tab === item.key
+            const isIconOnly = Boolean(item.iconOnly)
             return (
               <button
                 key={item.key}
                 type="button"
+                aria-label={isIconOnly ? item.label : undefined}
+                title={isIconOnly ? item.label : undefined}
                 data-testid={`daily-inv-tab-${item.key}`}
                 onClick={() => {
                   if (item.key === tab) return
                   runWithGuard(() => setTab(item.key))
                 }}
-                className={`flex min-h-11 min-w-0 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-xl px-1 text-[11px] font-bold transition sm:gap-1.5 sm:px-2 sm:text-sm ${
+                className={`flex min-h-11 items-center justify-center whitespace-nowrap rounded-xl font-bold transition ${
+                  isIconOnly
+                    ? 'w-11 shrink-0'
+                    : 'min-w-0 flex-1 gap-1.5 px-1.5 text-xs sm:px-2.5 sm:text-sm'
+                } ${
                   active
                     ? 'bg-budu-500 text-white shadow-sm'
                     : 'text-slate-500 hover:bg-slate-50 hover:text-slate-800'
                 }`}
               >
-                <Icon className="h-3.5 w-3.5 shrink-0 sm:h-4 sm:w-4" />
-                <span>{item.label}</span>
+                <Icon className="h-[18px] w-[18px] shrink-0 sm:h-5 sm:w-5" />
+                {!isIconOnly && <span>{item.label}</span>}
               </button>
             )
           })}
