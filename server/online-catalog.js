@@ -1357,7 +1357,8 @@ onlineCatalogRouter.get('/online-catalog/coupon-report', wrap(async (req, res) =
 
   let cohort = 0
   for (const coupon of coupons) {
-    if (stamp(coupon.receiveTime) < since) continue
+    const receivedAt = stamp(coupon.receiveTime) || stamp(coupon.createdAt) || stamp(coupon.startTime)
+    if (receivedAt < since) continue
     cohort += 1
     const bucket = bucketOf(String(coupon.templateId || ''))
     bucket.received += 1
