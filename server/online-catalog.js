@@ -150,11 +150,113 @@ export function normalizeMpId(value, required = false) {
   return id
 }
 
-/** Deterministic SKU identity used by orders/online-catalog.js for non-combo products. */
-export function onlineSkuId(mpId, comboFlavors = null) {
+/** Deterministic SKU identity used by orders/online-catalog.js for single, combo, and variant products. */
+export function onlineSkuId(mpId, choices = null) {
+  let normalized = null
+  if (Array.isArray(choices)) {
+    normalized = choices.slice().sort()
+  } else if (choices && typeof choices === 'object' && typeof choices.variantId === 'string' && choices.variantId.trim()) {
+    normalized = { variantId: choices.variantId.trim() }
+  }
   return 'sku-' + crypto.createHash('sha256')
-    .update(JSON.stringify([mpId, comboFlavors === null ? null : comboFlavors.slice().sort()]))
+    .update(JSON.stringify([mpId, normalized]))
     .digest('hex')
+}
+
+export const VARIANT_MAX_COUNT = 30
+const VARIANT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i
+const VARIANT_IMAGE_RE = /^(data:image\/(png|jpe?g|webp|gif);base64,|cloud:\/\/|https:\/\/|\/images\/)/i
+
+/** 校验并归一化多规格子款式数组 */
+export function normalizeVariants(value, { combo = null } = {}) {
+  if (value === undefined || value === null) return []
+  if (!Array.isArray(value)) throw httpError('多规格列表必须是数组')
+  if (!value.length) return []
+  if (combo) throw httpError('组合商品不能同时配置多规格子款式')
+  if (value.length > VARIANT_MAX_COUNT) throw httpError(`多规格最多 ${VARIANT_MAX_COUNT} 个`)
+
+  const seenIds = new Set()
+  const seenLabels = new Set()
+  const seenItems = new Set()
+
+  const rows = value.map((raw, idx) => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw httpError('规格项格式不正确')
+    const rawId = String(raw.id ?? '').trim()
+    const id = rawId || `ov-${crypto.randomUUID()}`
+    if (!VARIANT_ID_RE.test(id)) throw httpError(`规格 ID 无效：${id}`)
+    if (seenIds.has(id)) throw httpError(`规格 ID 重复：${id}`)
+    seenIds.add(id)
+
+    const label = text(raw.label, 30, '规格展示名', true)
+    if (seenLabels.has(label)) throw httpError(`规格展示名重复：${label}`)
+    seenLabels.add(label)
+
+    const inventoryItemId = text(raw.inventoryItemId, 120, '绑定 OS 商品', true)
+    if (seenItems.has(inventoryItemId)) throw httpError(`同一 OS SKU 不能重复绑定到多个规格：${label}`)
+    seenItems.add(inventoryItemId)
+
+    let priceCents = null
+    if (raw.priceCents !== undefined && raw.priceCents !== null && raw.priceCents !== '') {
+      priceCents = parseCents(raw.priceCents, `规格「${label}」售价`)
+    } else if (raw.price !== undefined && raw.price !== null && raw.price !== '') {
+      priceCents = yuanToCentsValue(raw.price, `规格「${label}」售价`)
+    }
+    if (priceCents !== null && priceCents <= 0n) {
+      throw httpError(`规格「${label}」售价必须大于 0`)
+    }
+
+    const image = String(raw.image ?? '').trim()
+    if (image.length > 600000) throw httpError(`规格「${label}」缩略图过大`)
+    if (image && !VARIANT_IMAGE_RE.test(image)) throw httpError(`规格「${label}」缩略图格式不正确`)
+
+    return {
+      id,
+      label,
+      inventoryItemId,
+      priceCents,
+      image,
+      sortOrder: integer(raw.sortOrder !== undefined ? raw.sortOrder : idx, '规格排序'),
+      isActive: raw.isActive !== false,
+    }
+  })
+
+  if (!rows.some((r) => r.isActive)) {
+    throw httpError('多规格商品至少需要保留 1 个启用中的规格')
+  }
+  return rows.sort((a, b) => a.sortOrder - b.sortOrder || a.id.localeCompare(b.id))
+}
+
+/** 同步多规格商品的 online_product_policies（不删历史单品 policy，停用规格自动 disable） */
+export async function syncVariantPolicies(tx, { mpId, variants, enabled, userId }) {
+  const activeVariants = (variants || []).filter((v) => v && v.isActive !== false)
+  const base = { namespace: ONLINE_CATALOG_NAMESPACE, externalProductId: mpId }
+  const activeSkuIds = []
+
+  for (const v of activeVariants) {
+    const externalSkuId = onlineSkuId(mpId, { variantId: v.id })
+    activeSkuIds.push(externalSkuId)
+    await tx.onlineProductPolicy.upsert({
+      where: { namespace_externalProductId_externalSkuId: { ...base, externalSkuId } },
+      update: { productId: v.inventoryItemId, enabled: Boolean(enabled), updatedById: userId },
+      create: {
+        id: `opp-${crypto.randomUUID()}`,
+        ...base,
+        externalSkuId,
+        productId: v.inventoryItemId,
+        enabled: Boolean(enabled),
+        updatedById: userId,
+      },
+    })
+  }
+
+  // 停用已被移除或关闭的规格 policy（保留无规格单品 policy 供旧版小程序兼容）
+  const baseSingleSkuId = onlineSkuId(mpId, null)
+  const keepSkuIds = [...activeSkuIds, baseSingleSkuId]
+  await tx.onlineProductPolicy.updateMany({
+    where: { ...base, externalSkuId: { notIn: keepSkuIds } },
+    data: { enabled: false, updatedById: userId },
+  })
+  return activeSkuIds
 }
 
 const MP_ID_PREFIX = {
@@ -306,6 +408,25 @@ export function serializeProfile(profile) {
     storage: profile.storage,
     media: profile.media || {},
     combo: profile.combo || null,
+    variants: Array.isArray(profile.variants)
+      ? profile.variants.map((v) => ({
+        id: v.id,
+        profileId: v.profileId,
+        inventoryItemId: v.inventoryItemId,
+        label: v.label,
+        priceCents: v.priceCents === null || v.priceCents === undefined ? null : String(v.priceCents),
+        image: v.image || '',
+        sortOrder: v.sortOrder ?? 0,
+        isActive: v.isActive !== false,
+        item: v.inventoryItem ? {
+          id: v.inventoryItem.id,
+          name: v.inventoryItem.name,
+          sku: v.inventoryItem.sku,
+          salePriceCents: v.inventoryItem.salePriceCents === null ? null : String(v.inventoryItem.salePriceCents),
+          isActive: v.inventoryItem.isActive,
+        } : null,
+      }))
+      : [],
     sortOrder: profile.sortOrder,
     status: profile.status,
     publishState: profile.publishState,
@@ -346,7 +467,14 @@ function previewMedia(media) {
   }
 }
 
-const profileInclude = { category: true, inventoryItem: true }
+const profileInclude = {
+  category: true,
+  inventoryItem: true,
+  variants: {
+    orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
+    include: { inventoryItem: true },
+  },
+}
 
 async function loadProfile(id) {
   const profile = await prisma.onlineProductProfile.findUnique({ where: { id }, include: profileInclude })
@@ -1473,11 +1601,12 @@ onlineCatalogRouter.get('/online-catalog/items', wrap(async (req, res) => {
   if (!dbReady()) throw httpError('数据库未配置', 503)
   requireConsole(req.user, 'products')
   const query = text(req.query.q, 50, '搜索词')
+  const includeBound = String(req.query.includeBound || '') === '1'
   const items = await prisma.inventoryItem.findMany({
     where: {
       category: 'product',
       isActive: true,
-      onlineProfile: { is: null },
+      ...(includeBound ? {} : { onlineProfile: { is: null } }),
       ...(query ? { OR: [{ name: { contains: query } }, { sku: { contains: query } }] } : {}),
     },
     orderBy: { name: 'asc' },
@@ -1617,8 +1746,55 @@ onlineCatalogRouter.put('/online-catalog/products/:id', wrap(async (req, res) =>
   }
   const data = productProfileData(body, { existing, item: existing.inventoryItem })
   if (data.combo) await assertComboFlavors(prisma, data.combo, existing.mpId)
+  const hasVariantsInput = Object.prototype.hasOwnProperty.call(body, 'variants')
+  const normalizedVariants = hasVariantsInput ? normalizeVariants(body.variants, { combo: data.combo }) : null
   if (data.status === 'ON' && existing.inventoryItem.isActive !== true) throw httpError('对应 OS 商品未启用，不能上架', 409)
   const updated = await prisma.$transaction(async (tx) => {
+    if (hasVariantsInput && normalizedVariants.length > 0) {
+      const itemIds = normalizedVariants.map((v) => v.inventoryItemId)
+      const items = await tx.inventoryItem.findMany({ where: { id: { in: itemIds } } })
+      const byId = new Map(items.map((it) => [it.id, it]))
+      for (const v of normalizedVariants) {
+        const it = byId.get(v.inventoryItemId)
+        if (!it) throw httpError(`规格「${v.label}」绑定的 OS 商品不存在`, 404)
+        if (it.isActive !== true) throw httpError(`规格「${v.label}」绑定的 OS 商品未启用`, 409)
+        if (v.priceCents === null) {
+          if (it.salePriceCents === null || it.salePriceCents <= 0n) {
+            throw httpError(`规格「${v.label}」缺少有效售价，请填写独立售价`, 400)
+          }
+          v.priceCents = it.salePriceCents
+        }
+      }
+      const keepIds = normalizedVariants.map((v) => v.id)
+      await tx.onlineProductVariant.deleteMany({
+        where: { profileId: existing.id, id: { notIn: keepIds } },
+      })
+      for (const v of normalizedVariants) {
+        await tx.onlineProductVariant.upsert({
+          where: { id: v.id },
+          update: {
+            inventoryItemId: v.inventoryItemId,
+            label: v.label,
+            priceCents: v.priceCents,
+            image: v.image,
+            sortOrder: v.sortOrder,
+            isActive: v.isActive,
+          },
+          create: {
+            id: v.id,
+            profileId: existing.id,
+            inventoryItemId: v.inventoryItemId,
+            label: v.label,
+            priceCents: v.priceCents,
+            image: v.image,
+            sortOrder: v.sortOrder,
+            isActive: v.isActive,
+          },
+        })
+      }
+    } else if (hasVariantsInput && normalizedVariants.length === 0) {
+      await tx.onlineProductVariant.deleteMany({ where: { profileId: existing.id } })
+    }
     const profile = await tx.onlineProductProfile.update({
       where: { id: existing.id },
       data: {
@@ -1628,10 +1804,6 @@ onlineCatalogRouter.put('/online-catalog/products/:id', wrap(async (req, res) =>
       },
       include: profileInclude,
     })
-    await tx.onlineProductPolicy.updateMany({
-      where: { namespace: ONLINE_CATALOG_NAMESPACE, externalProductId: existing.mpId },
-      data: { enabled: profile.status === 'ON', productId: existing.inventoryItemId, updatedById: req.user.id },
-    })
     if (data.combo) {
       await syncComboPolicies(tx, {
         mpId: existing.mpId,
@@ -1640,6 +1812,43 @@ onlineCatalogRouter.put('/online-catalog/products/:id', wrap(async (req, res) =>
         enabled: profile.status === 'ON',
         userId: req.user.id,
       })
+    } else if (Array.isArray(profile.variants) && profile.variants.length > 0) {
+      await syncVariantPolicies(tx, {
+        mpId: existing.mpId,
+        variants: profile.variants,
+        enabled: profile.status === 'ON',
+        userId: req.user.id,
+      })
+      // 同步旧版单品默认 policy（兼容旧版小程序回退），其余停用
+      await tx.onlineProductPolicy.upsert({
+        where: { namespace_externalProductId_externalSkuId: { namespace: ONLINE_CATALOG_NAMESPACE, externalProductId: existing.mpId, externalSkuId: onlineSkuId(existing.mpId, null) } },
+        update: { productId: existing.inventoryItemId, enabled: profile.status === 'ON', updatedById: req.user.id },
+        create: {
+          id: `opp-${crypto.randomUUID()}`,
+          namespace: ONLINE_CATALOG_NAMESPACE,
+          externalProductId: existing.mpId,
+          externalSkuId: onlineSkuId(existing.mpId, null),
+          productId: existing.inventoryItemId,
+          enabled: profile.status === 'ON',
+          updatedById: req.user.id,
+        },
+      })
+    } else {
+      await tx.onlineProductPolicy.updateMany({
+        where: { namespace: ONLINE_CATALOG_NAMESPACE, externalProductId: existing.mpId },
+        data: { enabled: profile.status === 'ON', productId: existing.inventoryItemId, updatedById: req.user.id },
+      })
+      if (hasVariantsInput) {
+        // 清空全部规格时，停用残留的 variant policies，仅保留单品默认 policy
+        await tx.onlineProductPolicy.updateMany({
+          where: {
+            namespace: ONLINE_CATALOG_NAMESPACE,
+            externalProductId: existing.mpId,
+            externalSkuId: { not: onlineSkuId(existing.mpId, null) },
+          },
+          data: { enabled: false, updatedById: req.user.id },
+        })
+      }
     }
     return profile
   })

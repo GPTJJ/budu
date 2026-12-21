@@ -365,6 +365,7 @@ model InventoryItem {
   sweetCardAllocations        SweetCardRedemptionItem[]
   onlinePolicies              OnlineProductPolicy[]
   onlineProfile               OnlineProductProfile?
+  onlineVariants              OnlineProductVariant[]
   partnerReplenishmentEnabled Boolean                    @default(false)
   partnerOrderUnit            String?
   partnerKgBasePriceCents     BigInt?
@@ -2507,10 +2508,31 @@ model OnlineProductProfile {
   updatedAt        DateTime        @default(now()) @updatedAt @map("updated_at")
   inventoryItem    InventoryItem   @relation(fields: [inventoryItemId], references: [id], onDelete: Restrict)
   category         OnlineCategory? @relation(fields: [onlineCategoryId], references: [id], onDelete: Restrict)
+  variants         OnlineProductVariant[]
 
   @@index([status, sortOrder])
   @@index([onlineCategoryId, sortOrder])
   @@map("online_product_profiles")
+}
+
+/// 线上商品多规格 / 子款式（1 个线上商品对应多个真实 OS SKU，支持独立售价与规格图）
+model OnlineProductVariant {
+  id              String               @id
+  profileId       String               @map("profile_id")
+  inventoryItemId String               @map("inventory_item_id")
+  label           String
+  priceCents      BigInt?              @map("price_cents")
+  image           String               @default("")
+  sortOrder       Int                  @default(0) @map("sort_order")
+  isActive        Boolean              @default(true) @map("is_active")
+  createdAt       DateTime             @default(now()) @map("created_at")
+  updatedAt       DateTime             @default(now()) @updatedAt @map("updated_at")
+  profile         OnlineProductProfile @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  inventoryItem   InventoryItem        @relation(fields: [inventoryItemId], references: [id], onDelete: Restrict)
+
+  @@unique([profileId, inventoryItemId])
+  @@index([profileId, isActive, sortOrder])
+  @@map("online_product_variants")
 }
 
 /// 首页轮播（BUDU-MP-CONSOLE-001 / 营销）。OS 为编辑权威，发布后写入 CloudBase

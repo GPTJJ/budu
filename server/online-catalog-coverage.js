@@ -7,7 +7,25 @@ export function enumerateOnlineSkus(products) {
     if (typeof p.id !== 'string' || !p.id || ids.has(p.id)) throw Error('ONLINE_CATALOG_IDENTITY_CONFLICT')
     ids.add(p.id)
     const add = choices => rows.push({ productId:p.id, skuId:'sku-'+crypto.createHash('sha256').update(JSON.stringify([p.id,choices])).digest('hex'), choices })
-    if (!p.combo) { add(null); continue }
+    if (p.combo && Array.isArray(p.variants) && p.variants.some(v => v && v.isActive !== false)) {
+      throw Error('ONLINE_CATALOG_COMBO_VARIANT_CONFLICT')
+    }
+    if (!p.combo) {
+      const activeVariants = Array.isArray(p.variants)
+        ? p.variants.filter(v => v && v.isActive !== false)
+        : []
+      if (activeVariants.length > 0) {
+        const seen = new Set()
+        for (const v of activeVariants) {
+          if (typeof v.id !== 'string' || !v.id || seen.has(v.id)) throw Error('ONLINE_CATALOG_VARIANT_INVALID')
+          seen.add(v.id)
+          add({ variantId: v.id })
+        }
+        continue
+      }
+      add(null)
+      continue
+    }
     const {slots,repeat,flavorIds}=p.combo
     if (!Number.isInteger(slots)||slots<1||slots>100||typeof repeat!=='boolean'||!Array.isArray(flavorIds)||!flavorIds.length||new Set(flavorIds).size!==flavorIds.length) throw Error('ONLINE_CATALOG_COMBO_INVALID')
     const flavors=flavorIds.filter(id=>products.some(x=>x.id===id&&x.status==='on')).sort()

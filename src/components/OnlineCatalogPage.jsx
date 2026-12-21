@@ -92,6 +92,9 @@ export default function OnlineCatalogPage({ embedded = false }) {
   const [categoryForm, setCategoryForm] = useState(null)
   const [items, setItems] = useState([])
   const [itemQuery, setItemQuery] = useState('')
+  const [variantSkuQuery, setVariantSkuQuery] = useState('')
+  const [variantSkuResults, setVariantSkuResults] = useState([])
+  const [activeVariantIdx, setActiveVariantIdx] = useState(null)
   const [busy, setBusy] = useState(false)
   const [uploading, setUploading] = useState(false)
   const [cloudbaseConfigured, setCloudbaseConfigured] = useState(null)
@@ -169,7 +172,24 @@ export default function OnlineCatalogPage({ embedded = false }) {
       media: product.media || { cover: '', gallery: [], detail: [] },
       displayMedia: product.mediaDisplay || { cover: '', gallery: [], detail: [] },
       combo: product.combo || null,
+      variants: Array.isArray(product.variants)
+        ? product.variants.map((v, idx) => ({
+          id: v.id || '',
+          label: v.label || '',
+          inventoryItemId: v.inventoryItemId || '',
+          itemName: v.item?.name || '',
+          itemSku: v.item?.sku || '',
+          price: v.priceCents === null || v.priceCents === undefined ? '' : centsToYuan(v.priceCents),
+          image: v.image || '',
+          displayImage: DIRECT_SRC.test(v.image || '') ? v.image : '',
+          sortOrder: v.sortOrder ?? idx,
+          isActive: v.isActive !== false,
+        }))
+        : [],
     })
+    setVariantSkuQuery('')
+    setVariantSkuResults([])
+    setActiveVariantIdx(null)
   }
 
   const chooseItem = (item) => {
@@ -190,6 +210,78 @@ export default function OnlineCatalogPage({ embedded = false }) {
   const update = (key, value) => setForm((current) => ({ ...current, [key]: value }))
 
   const updateCombo = (patch) => setForm((current) => (current ? { ...current, combo: { ...(current.combo || {}), ...patch } } : current))
+
+  const searchVariantItems = async (query) => {
+    try {
+      const result = await api(`/v2/online-catalog/items?includeBound=1${query ? `&q=${encodeURIComponent(query)}` : ''}`)
+      setVariantSkuResults(result.items || [])
+    } catch (err) {
+      setError(err.message || '搜索 OS SKU 失败')
+    }
+  }
+
+  const addVariant = () => {
+    setForm((current) => {
+      if (!current) return current
+      const next = [...(current.variants || [])]
+      next.push({
+        id: '',
+        label: '',
+        inventoryItemId: '',
+        itemName: '',
+        itemSku: '',
+        price: current.price || '',
+        image: '',
+        displayImage: '',
+        sortOrder: next.length,
+        isActive: true,
+      })
+      return { ...current, variants: next }
+    })
+  }
+
+  const updateVariant = (index, patch) => {
+    setForm((current) => {
+      if (!current) return current
+      const next = (current.variants || []).map((v, idx) => (idx === index ? { ...v, ...patch } : v))
+      return { ...current, variants: next }
+    })
+  }
+
+  const removeVariant = (index) => {
+    setForm((current) => {
+      if (!current) return current
+      const next = (current.variants || []).filter((_, idx) => idx !== index).map((v, idx) => ({ ...v, sortOrder: idx }))
+      return { ...current, variants: next }
+    })
+    if (activeVariantIdx === index) setActiveVariantIdx(null)
+  }
+
+  const moveVariant = (index, dir) => {
+    setForm((current) => {
+      if (!current) return current
+      const list = [...(current.variants || [])]
+      const target = index + dir
+      if (target < 0 || target >= list.length) return current
+      const [moved] = list.splice(index, 1)
+      list.splice(target, 0, moved)
+      return { ...current, variants: list.map((v, idx) => ({ ...v, sortOrder: idx })) }
+    })
+  }
+
+  const onVariantImageFile = async (index, file) => {
+    if (!file) return
+    setUploading(true)
+    setError('')
+    try {
+      const { fileId, preview } = await uploadImage(file)
+      updateVariant(index, { image: fileId, displayImage: preview })
+    } catch (err) {
+      setError(err.message || '规格缩略图上传失败')
+    } finally {
+      setUploading(false)
+    }
+  }
 
   const toggleComboFlavor = (mpId) => setForm((current) => {
     if (!current?.combo) return current
@@ -339,6 +431,17 @@ export default function OnlineCatalogPage({ embedded = false }) {
         status: form.status,
         media: form.media,
         ...(form.combo ? { combo: { slots: Number(form.combo.slots), repeat: form.combo.repeat === true, flavorIds: form.combo.flavorIds || [] } } : {}),
+        ...(!form.combo && form.mode === 'edit' && Array.isArray(form.variants) ? {
+          variants: form.variants.map((v, idx) => ({
+            ...(v.id ? { id: v.id } : {}),
+            label: v.label,
+            inventoryItemId: v.inventoryItemId,
+            price: v.price,
+            image: v.image || '',
+            sortOrder: idx,
+            isActive: v.isActive !== false,
+          })),
+        } : {}),
       }
       if (form.mode === 'edit') {
         await api(`/v2/online-catalog/products/${form.id}`, { method: 'PUT', body: JSON.stringify(payload) })
@@ -674,6 +777,105 @@ export default function OnlineCatalogPage({ embedded = false }) {
                   </div>
                   <div className="mt-1 text-[11px] text-slate-400">只有已上架、非组合的商品可以作为口味。</div>
                 </div>
+              </div>
+            ) : null}
+
+            {!form.combo && form.mode === 'edit' ? (
+              <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-700">多规格子款式（可选）</div>
+                    <div className="text-[11px] text-slate-400">绑定多个真实 OS SKU（支持独立售价与缩略图）；留空则按单品销售。</div>
+                  </div>
+                  <button type="button" className="rounded-lg border border-budu-300 bg-white px-2.5 py-1 text-xs font-medium text-budu-600 hover:bg-budu-50" onClick={addVariant}>+ 添加规格</button>
+                </div>
+
+                {(form.variants || []).length ? (
+                  <div className="space-y-2">
+                    {form.variants.map((variant, index) => (
+                      <div key={variant.id || `new-v-${index}`} className="rounded-lg border border-slate-200 bg-white p-2.5 text-xs">
+                        <div className="grid gap-2 md:grid-cols-[auto_1fr_1fr_110px_auto] md:items-center">
+                          <div className="flex items-center gap-1.5">
+                            <MediaThumb src={variant.displayImage || ''} className="h-10 w-10" rounded="rounded-md" emptyLabel="图" textClass="text-[9px]" />
+                            <label className="cursor-pointer rounded border border-slate-200 px-1.5 py-1 text-[10px] text-slate-600 hover:bg-slate-50">
+                              传图
+                              <input type="file" accept="image/*" className="hidden" onChange={(event) => onVariantImageFile(index, event.target.files?.[0])} />
+                            </label>
+                          </div>
+                          <input
+                            className={inputClass}
+                            placeholder="展示名（如 粉 / 奶油夹心）"
+                            value={variant.label}
+                            onChange={(event) => updateVariant(index, { label: event.target.value })}
+                          />
+                          <button
+                            type="button"
+                            className="truncate rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-left text-xs text-slate-700 hover:bg-slate-100"
+                            onClick={() => {
+                              setActiveVariantIdx(index)
+                              searchVariantItems(variantSkuQuery)
+                            }}
+                          >
+                            {variant.itemSku ? `${variant.itemName || ''} (${variant.itemSku})` : (variant.inventoryItemId || '点击绑定 OS SKU')}
+                          </button>
+                          <input
+                            className={inputClass}
+                            placeholder="售价(元)"
+                            value={variant.price}
+                            onChange={(event) => updateVariant(index, { price: event.target.value })}
+                          />
+                          <div className="flex items-center gap-1">
+                            <label className="flex items-center gap-1 text-[11px] text-slate-600">
+                              <input type="checkbox" checked={variant.isActive !== false} onChange={(event) => updateVariant(index, { isActive: event.target.checked })} />
+                              启用
+                            </label>
+                            <button type="button" disabled={index === 0} onClick={() => moveVariant(index, -1)} className="rounded border border-slate-200 px-1.5 py-1 text-[10px] disabled:opacity-30">↑</button>
+                            <button type="button" disabled={index === form.variants.length - 1} onClick={() => moveVariant(index, 1)} className="rounded border border-slate-200 px-1.5 py-1 text-[10px] disabled:opacity-30">↓</button>
+                            <button type="button" onClick={() => removeVariant(index)} className="rounded border border-rose-200 px-1.5 py-1 text-[10px] text-rose-500">删</button>
+                          </div>
+                        </div>
+                        {activeVariantIdx === index ? (
+                          <div className="mt-2 rounded-lg border border-slate-200 bg-slate-50 p-2">
+                            <div className="mb-1.5 flex gap-1.5">
+                              <input
+                                className={inputClass}
+                                placeholder="按名称或 SKU 搜索已启用 OS 商品"
+                                value={variantSkuQuery}
+                                onChange={(event) => setVariantSkuQuery(event.target.value)}
+                              />
+                              <button type="button" className="shrink-0 rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-600" onClick={() => searchVariantItems(variantSkuQuery)}>搜索</button>
+                              <button type="button" className="shrink-0 rounded-lg px-2 text-xs text-slate-400" onClick={() => setActiveVariantIdx(null)}>收起</button>
+                            </div>
+                            <div className="max-h-36 space-y-1 overflow-y-auto">
+                              {variantSkuResults.map((item) => (
+                                <button
+                                  key={item.id}
+                                  type="button"
+                                  className="flex w-full items-center justify-between rounded border border-slate-100 bg-white px-2.5 py-1.5 text-left text-xs hover:bg-budu-50"
+                                  onClick={() => {
+                                    updateVariant(index, {
+                                      inventoryItemId: item.id,
+                                      itemName: item.name,
+                                      itemSku: item.sku || '',
+                                      price: variant.price || (item.salePriceCents === null ? '' : centsToYuan(item.salePriceCents)),
+                                    })
+                                    setActiveVariantIdx(null)
+                                  }}
+                                >
+                                  <span className="truncate">{item.name} · <span className="font-mono text-slate-400">{item.sku || '-'}</span></span>
+                                  <span className="shrink-0 text-slate-500">¥{item.salePriceCents === null ? '-' : centsToYuan(item.salePriceCents)}</span>
+                                </button>
+                              ))}
+                              {!variantSkuResults.length ? <div className="py-2 text-center text-[11px] text-slate-400">暂无匹配 OS 商品</div> : null}
+                            </div>
+                          </div>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="rounded-lg border border-dashed border-slate-200 bg-white px-3 py-2 text-[11px] text-slate-400">未配置多规格（当前按单品销售）</div>
+                )}
               </div>
             ) : null}
 

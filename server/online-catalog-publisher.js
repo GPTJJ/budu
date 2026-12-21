@@ -39,13 +39,46 @@ export function normalizeCombo(value, unitPriceCent) {
   return combo
 }
 
-export function buildProductDoc({ profile, category, item, combo = null }) {
+/** 多规格子款式：仅投影启用项，字段白名单与小程序端契约一致 */
+export function normalizeVariantsForDoc(variants) {
+  if (!Array.isArray(variants) || !variants.length) return []
+  return variants
+    .filter((v) => v && v.isActive !== false && typeof v.id === 'string' && v.id.trim() !== '')
+    .map((v, idx) => {
+      const rawPrice = v.unitPriceCent !== undefined && v.unitPriceCent !== null
+        ? v.unitPriceCent
+        : (v.priceCents !== undefined && v.priceCents !== null ? v.priceCents : v.inventoryItem?.salePriceCents)
+      const priceCent = rawPrice === undefined || rawPrice === null ? 0 : Number(rawPrice)
+      if (!Number.isSafeInteger(priceCent) || priceCent < 0) throw httpError(`规格「${v.label || v.id}」售价无效`, 409)
+      return {
+        id: String(v.id).trim(),
+        label: String(v.label || '').trim(),
+        unitPriceCent: priceCent,
+        image: typeof v.image === 'string' ? v.image.trim() : '',
+        sortOrder: Number.isFinite(Number(v.sortOrder)) ? Number(v.sortOrder) : idx,
+      }
+    })
+    .sort((a, b) => a.sortOrder - b.sortOrder || a.id.localeCompare(b.id))
+}
+
+export function buildProductDoc({ profile, category, item, combo = null, variants = null }) {
   if (!profile?.mpId) throw httpError('缺少小程序商品 ID', 409)
   if (!category?.name) throw httpError('缺少线上分类', 409)
+  const resolvedCombo = normalizeCombo(combo, 0)
+  const resolvedVariants = normalizeVariantsForDoc(variants !== null ? variants : profile.variants)
+  if (resolvedCombo && resolvedVariants.length > 0) {
+    throw httpError('组合商品不能同时配置多规格子款式', 409)
+  }
   const price = profile.priceCents !== null && profile.priceCents !== undefined ? profile.priceCents : item?.salePriceCents
-  const unitPriceCent = price === null || price === undefined ? 0 : Number(price)
+  const baseUnitPriceCent = price === null || price === undefined ? 0 : Number(price)
+  const unitPriceCent = resolvedVariants.length > 0
+    ? Math.min(...resolvedVariants.map((v) => v.unitPriceCent))
+    : baseUnitPriceCent
   if (!Number.isSafeInteger(unitPriceCent) || unitPriceCent < 0) throw httpError('线上售价无效', 409)
   if (profile.status === 'ON' && unitPriceCent <= 0) throw httpError('上架商品必须有大于 0 的售价', 409)
+  if (profile.status === 'ON' && resolvedVariants.some((v) => v.unitPriceCent <= 0)) {
+    throw httpError('上架商品的所有启用规格售价必须大于 0', 409)
+  }
   return {
     id: profile.mpId,
     name: profile.title || item?.name || '',
@@ -60,6 +93,7 @@ export function buildProductDoc({ profile, category, item, combo = null }) {
     subtitle: profile.subtitle || '',
     media: profile.media && typeof profile.media === 'object' ? profile.media : {},
     combo: normalizeCombo(combo, unitPriceCent),
+    variants: resolvedVariants,
     categoryMeta: category.meta && typeof category.meta === 'object' ? category.meta : {},
   }
 }
@@ -115,8 +149,16 @@ export function createOnlineCatalogPublisher({ app, envId = '', logger = console
   async function publishProduct({ profile, category, item }) {
     const existing = await readProduct(profile.mpId)
     // 档案没存组合定义时，沿用 CloudBase 现有值，避免把 combo 覆盖成 null
-    const doc = buildProductDoc({ profile, category, item, combo: profile.combo ?? existing?.combo ?? null })
+    const doc = buildProductDoc({ profile, category, item, combo: profile.combo ?? existing?.combo ?? null, variants: profile.variants })
     doc.media = await materializeMedia(doc.media, doc.id)
+    if (Array.isArray(doc.variants) && doc.variants.length > 0) {
+      for (let i = 0; i < doc.variants.length; i += 1) {
+        const v = doc.variants[i]
+        if (typeof v.image === 'string' && DATA_URL_RE.test(v.image)) {
+          v.image = await uploadDataUrl(v.image, doc.id, `variant-${v.id}`, i)
+        }
+      }
+    }
     if (existing) {
       // @cloudbase/node-sdk document.update/add/set take the payload directly
       // (unlike the wx client SDK's { data: ... } wrapper).
@@ -145,6 +187,7 @@ export function createOnlineCatalogPublisher({ app, envId = '', logger = console
         subtitle: readBack.subtitle,
         media: readBack.media || {},
         combo: readBack.combo ?? null,
+        variants: Array.isArray(readBack.variants) ? readBack.variants : [],
         categoryMeta: readBack.categoryMeta || {},
       })
       if (checksum(doc) === actual) {
