@@ -11,7 +11,7 @@
       import React from 'react'
       import { createRoot } from 'react-dom/client'
       import StoreEntryPage from '/src/components/StoreEntryPage.jsx'
-      import { loadUserData, prepareUserDataForUser, resetUserData } from '/src/utils/userData.js'
+      import { loadUserData, prepareUserDataForUser, resetUserData, seedCachedDataForTest } from '/src/utils/userData.js'
       import '/src/index.css'
 
       const json = (payload, status = 200) => new Response(JSON.stringify(payload), {
@@ -87,6 +87,14 @@
 
       resetUserData()
       prepareUserDataForUser('dev-store-integrity')
+      seedCachedDataForTest({
+        stores: [
+          { key: 'guanshe', name: '北京官舍店', active: true },
+          { key: 'xidan', name: '北京西单店', active: true },
+          { key: 'tongying', name: '北京通盈中心店', active: true },
+          { key: 'chaowai', name: '北京朝外店', active: true },
+        ],
+      })
       window.fetch = async (url, options = {}) => {
         const path = String(url)
         const method = options.method || 'GET'
@@ -170,11 +178,33 @@
           const queue = window.__participantPlans.get(key)
           return json(queue && queue.length ? queue.shift() : participants)
         }
+        if (path.startsWith('/api/v2/daily-entry/correction')) {
+          const parsed = new URL(path, location.origin)
+          const reqStore = parsed.searchParams.get('store') || 'guanshe'
+          const reqDate = parsed.searchParams.get('date') || '2026-08-01'
+          return json({
+            ok: true,
+            token: 'mock-correction-token',
+            storeKey: reqStore,
+            date: reqDate,
+            entry: null,
+            sales: { source: 'manual', incCents: '0', ord: 0 },
+            staff: [],
+            stores: [
+              { key: 'guanshe', name: '北京官舍店' },
+              { key: 'xidan', name: '北京西单店' },
+              { key: 'tongying', name: '北京通盈中心店' },
+              { key: 'chaowai', name: '北京朝外店' },
+            ],
+            employees: [],
+            audits: [],
+          })
+        }
         if (path === '/api/v2/stores') return json({ rows: [
-          { key: 'guanshe', name: '北京官舍店' },
-          { key: 'xidan', name: '北京西单店' },
-          { key: 'tongying', name: '北京通盈中心店' },
-          { key: 'chaowai', name: '北京朝外店' },
+          { key: 'guanshe', name: '北京官舍店', active: true },
+          { key: 'xidan', name: '北京西单店', active: true },
+          { key: 'tongying', name: '北京通盈中心店', active: true },
+          { key: 'chaowai', name: '北京朝外店', active: true },
         ] })
         if (path === '/api/v2/staff-list') return json({ rows: [] })
         if (path.startsWith('/api/v2/')) return json({ rows: [] })

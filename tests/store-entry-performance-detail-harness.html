@@ -85,7 +85,7 @@
           { id: 'emp-same-a', name: '王某', type: 'fulltime', storeKey: 'chaowai', employeeNo: 'BUDU-1107' },
           { id: 'emp-same-b', name: '王某', type: 'fulltime', storeKey: 'chaowai', employeeNo: 'BUDU-1108' },
         ] })
-        if (path === '/api/v2/stores') return json({ ok: true, rows: [{ key: 'chaowai', name: '北京朝外店' }] })
+        if (path === '/api/v2/stores') return json({ ok: true, rows: [{ key: 'chaowai', name: '北京朝外店', active: true }] })
         if (path.startsWith('/api/v2/daily-entry/overview')) {
           const parsed = new URL(path, location.origin)
           const store = parsed.searchParams.get('store')

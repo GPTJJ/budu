@@ -16,7 +16,8 @@ export default function DailyInventoryPage({
   const canViewOverview = Boolean(user && ['developer', 'admin', 'finance', 'manager'].includes(user.role))
   const canManageConfig = Boolean(user && ['developer', 'admin'].includes(user.role))
   const [tab, setTab] = useState('count') // 'count' | 'cash' | 'overview' | 'config'
-  const [jumpTarget, setJumpTarget] = useState({ storeKey: '', date: '' })
+  const [sharedStoreKey, setSharedStoreKey] = useState('')
+  const [jumpDate, setJumpDate] = useState('')
   const innerGuardRef = useRef(null)
 
   const handleRegisterGuard = useCallback(
@@ -40,12 +41,14 @@ export default function DailyInventoryPage({
   ]
 
   const handleJumpToStore = (storeKey, date) => {
-    setJumpTarget({ storeKey, date })
+    if (storeKey) setSharedStoreKey(storeKey)
+    if (date) setJumpDate(date)
     setTab('count')
   }
 
   const handleJumpToCash = (storeKey, date) => {
-    setJumpTarget({ storeKey, date })
+    if (storeKey) setSharedStoreKey(storeKey)
+    if (date) setJumpDate(date)
     setTab('cash')
   }
 
@@ -111,8 +114,10 @@ export default function DailyInventoryPage({
       {tab === 'count' && (
         <DailyInventoryCountTab
           user={user}
-          initialStoreKey={jumpTarget.storeKey}
-          initialDate={jumpTarget.date}
+          storeKey={sharedStoreKey}
+          onStoreChange={setSharedStoreKey}
+          initialStoreKey={sharedStoreKey}
+          initialDate={jumpDate}
           registerNavigationGuard={handleRegisterGuard}
           canCreateTransfer={canCreateTransfer}
           onCreateTransfer={onCreateTransfer}
@@ -120,8 +125,10 @@ export default function DailyInventoryPage({
       )}
       {tab === 'cash' && (
         <DailyInventoryCashTab
-          initialStoreKey={jumpTarget.storeKey}
-          initialDate={jumpTarget.date}
+          storeKey={sharedStoreKey}
+          onStoreChange={setSharedStoreKey}
+          initialStoreKey={sharedStoreKey}
+          initialDate={jumpDate}
           registerNavigationGuard={handleRegisterGuard}
         />
       )}
@@ -135,7 +142,10 @@ export default function DailyInventoryPage({
         />
       )}
       {tab === 'config' && canManageConfig && (
-        <DailyInventoryConfigTab />
+        <DailyInventoryConfigTab
+          storeKey={sharedStoreKey}
+          onStoreChange={setSharedStoreKey}
+        />
       )}
     </div>
   )

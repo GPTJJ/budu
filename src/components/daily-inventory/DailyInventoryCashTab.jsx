@@ -220,11 +220,21 @@ function DenominationCounter({
 }
 
 export default function DailyInventoryCashTab({
+  storeKey: controlledStoreKey,
+  onStoreChange,
   initialStoreKey = '',
   initialDate = '',
   registerNavigationGuard,
 }) {
-  const [storeKey, setStoreKey] = useState(initialStoreKey)
+  const [localStoreKey, setLocalStoreKey] = useState(initialStoreKey)
+  const storeKey = controlledStoreKey !== undefined && onStoreChange ? controlledStoreKey : localStoreKey
+  const setStoreKey = useCallback(
+    (next) => {
+      if (onStoreChange) onStoreChange(next)
+      else setLocalStoreKey(next)
+    },
+    [onStoreChange],
+  )
   const [date, setDate] = useState(initialDate || shanghaiTodayStr())
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(true)
@@ -251,8 +261,8 @@ export default function DailyInventoryCashTab({
   dirtyRef.current = Boolean(openingDirty || closingDirty)
 
   useEffect(() => {
-    if (initialStoreKey) setStoreKey(initialStoreKey)
-  }, [initialStoreKey])
+    if (initialStoreKey && !onStoreChange) setLocalStoreKey(initialStoreKey)
+  }, [initialStoreKey, onStoreChange])
   useEffect(() => {
     if (initialDate) setDate(initialDate)
   }, [initialDate])
@@ -294,7 +304,7 @@ export default function DailyInventoryCashTab({
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [setStoreKey])
 
   useEffect(() => {
     loadCash(storeKey, date)

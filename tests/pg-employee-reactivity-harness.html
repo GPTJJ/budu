@@ -37,8 +37,8 @@
         })
         if (path === '/api/v2/stores') {
           return json({ rows: [
-            { key: 'guanshe', name: '北京官舍店' },
-            { key: 'chaowai', name: '北京朝外店' },
+            { key: 'guanshe', name: '北京官舍店', active: true },
+            { key: 'chaowai', name: '北京朝外店', active: true },
           ] })
         }
         if (path.startsWith('/api/v2/daily-entry/overview')) {

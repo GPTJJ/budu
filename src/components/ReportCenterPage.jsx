@@ -103,7 +103,7 @@ function OperatingProfitPanel({ currentUser, range, store, allowedStores, compar
       <div className="rounded-2xl bg-slate-50 p-3"><p className="text-sm font-black text-slate-700">{month} 人工附加成本</p><input aria-label="社保分" placeholder="公司社保（分；0=确认零）" value={labor.social} onChange={(e)=>setLabor((v)=>({...v,social:e.target.value}))} className={`${inputClass} mt-3 w-full`} /><input aria-label="公积金分" placeholder="公司公积金（分；0=确认零）" value={labor.provident} onChange={(e)=>setLabor((v)=>({...v,provident:e.target.value}))} className={`${inputClass} mt-2 w-full`} /><input aria-label="其他人工成本分" placeholder="其他人工成本（分）" value={labor.other} onChange={(e)=>setLabor((v)=>({...v,other:e.target.value}))} className={`${inputClass} mt-2 w-full`} /><button type="button" disabled={busy || Boolean(settings?.labor)} onClick={saveLabor} className="mt-3 min-h-10 w-full rounded-xl bg-budu-600 text-xs font-bold text-white disabled:opacity-40">确认本月人工附加成本</button><p className="mt-2 text-[10px] text-slate-400">允许空明细确认本月为零；确认后不可覆盖。</p></div></div>
     </section>}
     <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">旧 Expense 历史与录入能力继续保留，作为“其他费用”事实；不会按自由文本自动重分类。旧 DailyEntry 收入减 Expense 结果不是新经营利润权威。</div>
-    <FinancePage currentUser={currentUser} embedded />
+    <FinancePage currentUser={currentUser} store={store} stores={allowedStores} embedded />
     {busy && <p className="text-xs font-bold text-slate-400">正在读取经营成本权威…</p>}{error && <p className="rounded-xl bg-rose-50 px-3 py-2 text-xs text-rose-700">{error}</p>}
   </div>
 }

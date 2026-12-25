@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ArrowLeft, Download, Plus, Trash2, Wallet } from 'lucide-react'
 import { allStores, storeName } from '../utils/selectors'
 import { api } from '../utils/api'
@@ -24,25 +24,46 @@ async function downloadCsv(url) {
   await downloadFile({ dataUrl, name, mimeType: 'text/csv' })
 }
 
-export default function FinancePage({ currentUser, onBack, embedded = false }) {
+export default function FinancePage({ currentUser, onBack, embedded = false, store: controlledStore, stores: controlledStores }) {
   const canManage = ['developer', 'admin', 'finance', 'manager'].includes(currentUser?.role)
+  const storeOptions = Array.isArray(controlledStores) && controlledStores.length > 0 ? controlledStores : allStores()
   const [month, setMonth] = useState(`${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`)
-  const [store, setStore] = useState('all')
+  const [localStore, setLocalStore] = useState('all')
+  const activeStore = embedded && controlledStore !== undefined ? controlledStore : localStore
   const [expenses, setExpenses] = useState([])
   const [profit, setProfit] = useState({ rows: [], monthly: [] })
-  const [form, setForm] = useState({ storeKey: allStores()[0]?.key || '', date: new Date().toISOString().slice(0, 10), category: '其他', amount: '', note: '' })
+  const [form, setForm] = useState(() => ({
+    storeKey: (embedded && controlledStore && controlledStore !== 'all') ? controlledStore : (storeOptions[0]?.key || ''),
+    date: new Date().toISOString().slice(0, 10),
+    category: '其他',
+    amount: '',
+    note: '',
+  }))
   const [error, setError] = useState('')
   const [savedTip, setSavedTip] = useState('')
+  const loadSeqRef = useRef(0)
+
+  const formDirty = Boolean(String(form.amount || '').trim() || String(form.note || '').trim())
+  const storeLockedToTop = Boolean(embedded && activeStore && activeStore !== 'all' && (!formDirty || form.storeKey === activeStore))
+
+  useEffect(() => {
+    if (!embedded || !activeStore || activeStore === 'all') return
+    if (formDirty) return
+    setForm((prev) => (prev.storeKey === activeStore ? prev : { ...prev, storeKey: activeStore }))
+  }, [embedded, activeStore, formDirty])
 
   const load = async () => {
+    const seq = ++loadSeqRef.current
     setError('')
     const qs = new URLSearchParams({ month })
-    if (store !== 'all') qs.set('store', store)
+    if (activeStore && activeStore !== 'all') qs.set('store', activeStore)
     try {
       const [ex, pf] = await Promise.all([api(`/v2/expenses?${qs}`), api(`/v2/profit?${qs}`)])
+      if (seq !== loadSeqRef.current) return
       setExpenses(ex.rows || [])
       setProfit(pf)
     } catch (err) {
+      if (seq !== loadSeqRef.current) return
       setError(t(err.message))
     }
   }
@@ -50,11 +71,16 @@ export default function FinancePage({ currentUser, onBack, embedded = false }) {
   useEffect(() => {
     load()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [month, store])
+  }, [month, activeStore])
 
   const submit = async () => {
     setError('')
+    const targetStoreKey = storeLockedToTop ? activeStore : form.storeKey
     const cents = Math.round((Number(form.amount) || 0) * 100)
+    if (!targetStoreKey) {
+      setError(t('请选择门店'))
+      return
+    }
     if (!form.date || cents <= 0) {
       setError(t('请填写日期与金额'))
       return
@@ -63,14 +89,19 @@ export default function FinancePage({ currentUser, onBack, embedded = false }) {
       await api('/v2/expenses', {
         method: 'POST',
         body: JSON.stringify({
-          storeKey: form.storeKey,
+          storeKey: targetStoreKey,
           date: form.date,
           category: form.category,
           amountCents: cents,
           note: form.note.trim(),
         }),
       })
-      setForm((s) => ({ ...s, amount: '', note: '' }))
+      setForm((s) => ({
+        ...s,
+        storeKey: embedded && activeStore && activeStore !== 'all' ? activeStore : s.storeKey,
+        amount: '',
+        note: '',
+      }))
       setSavedTip(t('费用已录入 ✓'))
       setTimeout(() => setSavedTip(''), 2000)
       await load()
@@ -107,16 +138,18 @@ export default function FinancePage({ currentUser, onBack, embedded = false }) {
         </div>
         <div className="ml-auto flex flex-wrap items-center gap-2">
           <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} className={inputCls} />
-          <select value={store} onChange={(e) => setStore(e.target.value)} className={inputCls}>
-            <option value="all">{t('全部门店')}</option>
-            {allStores().map((s) => (
-              <option key={s.key} value={s.key}>
-                {s.name}
-              </option>
-            ))}
-          </select>
+          {!embedded && (
+            <select data-testid="finance-filter-store-select" value={localStore} onChange={(e) => setLocalStore(e.target.value)} className={inputCls}>
+              <option value="all">{t('全部门店')}</option>
+              {storeOptions.map((s) => (
+                <option key={s.key} value={s.key}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+          )}
           <button
-            onClick={() => downloadCsv(`/api/v2/export/profit?month=${month}${store !== 'all' ? `&store=${store}` : ''}`)}
+            onClick={() => downloadCsv(`/api/v2/export/profit?month=${month}${activeStore && activeStore !== 'all' ? `&store=${encodeURIComponent(activeStore)}` : ''}`)}
             className="inline-flex items-center gap-1.5 rounded-xl bg-budu-50 px-3 py-2 text-xs font-semibold text-budu-600 transition hover:bg-budu-100"
           >
             <Download className="h-3.5 w-3.5" />
@@ -131,13 +164,29 @@ export default function FinancePage({ currentUser, onBack, embedded = false }) {
       {canManage && <div className="card p-5">
         <h3 className="text-[15px] font-bold text-slate-800">{t('费用录入')}</h3>
         <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-4">
-          <select value={form.storeKey} onChange={(e) => setForm((s) => ({ ...s, storeKey: e.target.value }))} className={inputCls}>
-            {allStores().map((s) => (
-              <option key={s.key} value={s.key}>
-                {s.name}
-              </option>
-            ))}
-          </select>
+          {storeLockedToTop ? (
+            <div
+              data-testid="finance-expense-store-locked"
+              className="flex min-h-11 items-center rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm font-semibold text-slate-600"
+              title={t('已跟随顶部报表门店')}
+            >
+              {storeName(activeStore)}
+            </div>
+          ) : (
+            <select
+              aria-label={t('费用门店')}
+              data-testid="finance-expense-store-select"
+              value={form.storeKey}
+              onChange={(e) => setForm((s) => ({ ...s, storeKey: e.target.value }))}
+              className={inputCls}
+            >
+              {storeOptions.map((s) => (
+                <option key={s.key} value={s.key}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+          )}
           <input type="date" value={form.date} onChange={(e) => setForm((s) => ({ ...s, date: e.target.value }))} className={inputCls} />
           <select value={form.category} onChange={(e) => setForm((s) => ({ ...s, category: e.target.value }))} className={inputCls}>
             {CATEGORIES.map((c) => (

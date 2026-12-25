@@ -90,13 +90,23 @@ function formatTimeShort(iso) {
 
 export default function DailyInventoryCountTab({
   user,
+  storeKey: controlledStoreKey,
+  onStoreChange,
   initialStoreKey = '',
   initialDate = '',
   registerNavigationGuard,
   canCreateTransfer = false,
   onCreateTransfer,
 }) {
-  const [storeKey, setStoreKey] = useState(initialStoreKey)
+  const [localStoreKey, setLocalStoreKey] = useState(initialStoreKey)
+  const storeKey = controlledStoreKey !== undefined && onStoreChange ? controlledStoreKey : localStoreKey
+  const setStoreKey = useCallback(
+    (next) => {
+      if (onStoreChange) onStoreChange(next)
+      else setLocalStoreKey(next)
+    },
+    [onStoreChange],
+  )
   const [date, setDate] = useState(initialDate || shanghaiTodayStr())
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(true)
@@ -118,10 +128,10 @@ export default function DailyInventoryCountTab({
   const dirtyRef = useRef(false)
   dirtyRef.current = dirty
 
-  // 同步外部跳转（例如从总览点击某门店进入）
+  // 同步外部跳转（例如从总览点击某门店进入；受控模式下已由父组件统一管理）
   useEffect(() => {
-    if (initialStoreKey) setStoreKey(initialStoreKey)
-  }, [initialStoreKey])
+    if (initialStoreKey && !onStoreChange) setLocalStoreKey(initialStoreKey)
+  }, [initialStoreKey, onStoreChange])
   useEffect(() => {
     if (initialDate) setDate(initialDate)
   }, [initialDate])
@@ -168,7 +178,7 @@ export default function DailyInventoryCountTab({
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [setStoreKey])
 
   useEffect(() => {
     setExpanded({})

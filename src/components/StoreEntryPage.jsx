@@ -212,8 +212,11 @@ export default function StoreEntryPage({ user, onBack, onNavigate, registerNavig
     if (user?.role === 'developer' || user?.role === 'public' || user?.role === 'finance' || user?.role === 'admin') return directory
     return directory.filter((s) => (user?.storeKeys || []).includes(s.key))
   }, [user, directory])
-  const entryStores = operating.filter((candidate) => visibleStores.some((store) => store.key === candidate.key))
-  const [store, setStore] = useState(() => entryStores[0]?.key || '')
+  const entryStores = useMemo(
+    () => operating.filter((candidate) => visibleStores.some((s) => s.key === candidate.key)),
+    [operating, visibleStores],
+  )
+  const [store, setStore] = useState(() => entryStores[0]?.key || visibleStores[0]?.key || '')
   const [date, setDate] = useState(todayStr)
   const [overview, setOverview] = useState(null)
   const [loadingOverview, setLoadingOverview] = useState(true)
@@ -234,7 +237,6 @@ export default function StoreEntryPage({ user, onBack, onNavigate, registerNavig
   const [loadedAuthorityKey, setLoadedAuthorityKey] = useState('')
   const [refreshNotice, setRefreshNotice] = useState('')
   const [ledgerMonth, setLedgerMonth] = useState(() => todayStr().slice(0, 7))
-  const [ledgerStore, setLedgerStore] = useState(() => (visibleStores[0] ? visibleStores[0].key : ''))
   const [ledgerStatus, setLedgerStatus] = useState('all')
   const [ledgerRows, setLedgerRows] = useState([])
   const [ledgerLoading, setLedgerLoading] = useState(false)
@@ -266,8 +268,7 @@ export default function StoreEntryPage({ user, onBack, onNavigate, registerNavig
     }
   }
 
-  const storeInfo = allStores().find((s) => s.key === store)
-  const ledgerStoreInfo = allStores().find((s) => s.key === ledgerStore)
+  const storeInfo = directory.find((s) => s.key === store) || allStores().find((s) => s.key === store)
   const source = overview?.salesDataSource || 'manual'
   const confirmed = overview?.entry?.status === 'confirmed'
   const salesDataStatus = overview?.salesDataStatus || 'waiting_input'
@@ -385,22 +386,27 @@ export default function StoreEntryPage({ user, onBack, onNavigate, registerNavig
   }, [])
 
   useEffect(() => {
-    if (visibleStores.some((candidate) => candidate.key === ledgerStore)) return
-    setLedgerStore(visibleStores[0]?.key || '')
-  }, [ledgerStore, visibleStores])
+    if (store && (entryStores.some((candidate) => candidate.key === store) || (entryStores.length === 0 && visibleStores.some((candidate) => candidate.key === store)))) return
+    setStore(entryStores[0]?.key || visibleStores[0]?.key || '')
+  }, [entryStores, store, visibleStores])
 
   useEffect(() => {
-    if (!ledgerStore) {
+    if (!store) {
       setLedgerRows([])
+      setLedgerError('')
+      setLedgerDetail(null)
+      setLedgerLoading(false)
       return undefined
     }
     let cancelled = false
     setLedgerLoading(true)
     setLedgerError('')
-    api(`/v2/daily-entry/ledger?month=${encodeURIComponent(ledgerMonth)}&store=${encodeURIComponent(ledgerStore)}&status=${encodeURIComponent(ledgerStatus)}`)
+    setLedgerRows([])
+    setLedgerDetail((current) => (current && current.storeKey !== store ? null : current))
+    api(`/v2/daily-entry/ledger?month=${encodeURIComponent(ledgerMonth)}&store=${encodeURIComponent(store)}&status=${encodeURIComponent(ledgerStatus)}`)
       .then((result) => {
         if (cancelled) return
-        if (result?.storeKey !== ledgerStore || result?.month !== ledgerMonth) throw new Error('每日事实账本响应权威不一致，请重试')
+        if (result?.storeKey !== store || result?.month !== ledgerMonth) throw new Error('每日事实账本响应权威不一致，请重试')
         setLedgerRows(Array.isArray(result.rows) ? result.rows : [])
       })
       .catch((ledgerLoadError) => {
@@ -413,7 +419,7 @@ export default function StoreEntryPage({ user, onBack, onNavigate, registerNavig
         if (!cancelled) setLedgerLoading(false)
       })
     return () => { cancelled = true }
-  }, [ledgerMonth, ledgerRefresh, ledgerStatus, ledgerStore])
+  }, [ledgerMonth, ledgerRefresh, ledgerStatus, store])
 
   useEffect(() => {
     const onBeforeUnload = (event) => {
@@ -848,19 +854,13 @@ export default function StoreEntryPage({ user, onBack, onNavigate, registerNavig
       <section className={`card min-w-0 p-4 sm:p-5 ${ledgerStyles.container}`} data-testid="daily-fact-ledger">
           <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2">
             <h3 className="text-[15px] font-bold text-slate-800">每日事实账本</h3>
-            {canRevise && (isOperatingStore(ledgerStore) || user?.role === "developer") && <button type="button" onClick={() => setHistoricalCorrection({ initialStore: ledgerStore, initialDate: `${ledgerMonth}-01`, supplement: true })} className="btn-secondary ml-auto min-h-11 shrink-0 whitespace-nowrap px-4 py-2">历史补录</button>}
+            {canRevise && (isOperatingStore(store) || user?.role === 'developer') && <button type="button" onClick={() => setHistoricalCorrection({ initialStore: store, initialDate: `${ledgerMonth}-01`, supplement: true })} className="btn-secondary ml-auto min-h-11 shrink-0 whitespace-nowrap px-4 py-2">历史补录</button>}
           </div>
           <p className="mt-1 text-xs leading-5 text-slate-400">仅展示已保存的营业与实际值班事实，不使用当前排班反推历史。</p>
           <div className={`mt-4 ${ledgerStyles.filters}`}>
-            <label className={`min-w-0 text-[11px] font-semibold text-slate-500 ${ledgerStyles.month}`}>
+            <label className="min-w-0 text-[11px] font-semibold text-slate-500">
               月份
               <input data-testid="ledger-month-filter" type="month" value={ledgerMonth} onChange={(event) => setLedgerMonth(event.target.value)} className={`${inputCls} mt-1 ${ledgerStyles.control}`} />
-            </label>
-            <label className="min-w-0 text-[11px] font-semibold text-slate-500">
-              门店
-              <select data-testid="ledger-store-filter" value={ledgerStore} onChange={(event) => setLedgerStore(event.target.value)} className={`${inputCls} mt-1 ${ledgerStyles.control}`}>
-                {visibleStores.map((candidate) => <option key={candidate.key} value={candidate.key}>{candidate.name}</option>)}
-              </select>
             </label>
             <label className="min-w-0 text-[11px] font-semibold text-slate-500">
               状态
@@ -873,12 +873,12 @@ export default function StoreEntryPage({ user, onBack, onNavigate, registerNavig
             </label>
           </div>
 
-        <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+        <div data-testid="ledger-summary" className="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
           <span>{ledgerMonthLabel(ledgerMonth)}</span>
           <span>·</span>
-          <span>{ledgerStoreInfo?.name || ledgerStore}</span>
+          <span>{storeInfo?.name || store}</span>
           <span>·</span>
-          <span>{ledgerRows.length} 条已保存记录</span>
+          <span>{ledgerLoading ? '加载中…' : `${ledgerRows.length} 条已保存记录`}</span>
         </div>
 
         {ledgerError && <p className="mt-4 rounded-xl border border-rose-100 bg-rose-50 px-3 py-2 text-sm text-rose-600">{ledgerError}</p>}

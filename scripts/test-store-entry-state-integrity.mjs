@@ -118,7 +118,7 @@ async function openLedgerHarness(width = 390, browserInstance = browser, height 
     window.__setLedgerPlan('2026-08', 'xidan', 'anomaly', [{ payload: { ok: true, month: '2026-08', storeKey: 'xidan', rows: rows.filter((row) => row.completeness.status !== 'COMPLETE') } }])
   }, ledgerRows)
   await page.getByTestId('ledger-month-filter').fill('2026-08')
-  await page.getByTestId('ledger-store-filter').selectOption('xidan')
+  await page.getByTestId('daily-entry-store').selectOption('xidan')
   await page.getByTestId('ledger-card-2026-08-28').waitFor()
   return page
 }
@@ -314,7 +314,6 @@ test('sales, participant and actual-hours edits stay local until one atomic conf
       ])
     }, [confirmedOverview, confirmedLedger])
     await page.getByTestId('ledger-month-filter').fill('2026-08')
-    await page.getByTestId('ledger-store-filter').selectOption('xidan')
     await page.evaluate(() => window.__releaseSharedRefresh())
     await page.getByTestId('daily-entry-confirm').click()
     await page.getByText('确认成功', { exact: true }).waitFor()
@@ -476,7 +475,6 @@ test('POS sales stay read-only while staff facts use the atomic confirmation', a
       ])
     }, [confirmedOverview, confirmedLedger])
     await page.getByTestId('ledger-month-filter').fill('2026-08')
-    await page.getByTestId('ledger-store-filter').selectOption('xidan')
     await page.evaluate(() => window.__releaseSharedRefresh())
     await page.getByTestId('daily-entry-confirm').click()
     await page.getByText('确认成功', { exact: true }).waitFor()
@@ -563,6 +561,62 @@ test('authorized confirmed revision requires reason and submits one audited comm
     assert.equal(writes[0].body.manualSales.incCents, 1234600)
     assert.equal(writes[0].body.items[0].employeeId, 'emp-chen')
     assert.equal(writes[0].body.items[0].actualHours, '11.5')
+  } finally {
+    await page.close()
+  }
+})
+
+test('Daily Fact Ledger follows top store selector as single source of truth without stale rows', async () => {
+  const page = await openLedgerHarness(390)
+  try {
+    assert.equal(await page.getByTestId('ledger-store-filter').count(), 0, 'ledger must not render an independent store selector')
+    const summary = page.getByTestId('ledger-summary')
+    await summary.getByText('北京西单店', { exact: true }).waitFor()
+    await summary.getByText(`${ledgerRows.length} 条已保存记录`, { exact: true }).waitFor()
+
+    const tongyingRow = ledgerRow('2026-08-29', {
+      id: 'de-ledger-tongying-2026-08-29',
+      storeKey: 'tongying',
+      storeName: '北京通盈中心店',
+      incCents: '66000',
+      ord: 9,
+      avgCents: '7333',
+    })
+    await page.evaluate((row) => {
+      window.__setLedgerPlan('2026-08', 'tongying', 'all', [
+        { delay: 80, payload: { ok: true, month: '2026-08', storeKey: 'tongying', rows: [row] } },
+      ])
+    }, tongyingRow)
+
+    await page.getByTestId('daily-entry-store').selectOption('tongying')
+    await page.getByTestId('ledger-card-2026-08-29').waitFor()
+    assert.equal(await page.getByTestId('ledger-card-2026-08-28').count(), 0, 'previous store ledger cards must be cleared')
+    assert.equal(await page.locator('[data-testid^="ledger-card-"]').count(), 1)
+    await summary.getByText('北京通盈中心店', { exact: true }).waitFor()
+    await summary.getByText('1 条已保存记录', { exact: true }).waitFor()
+
+    // Check 390px layout: month and status filters sit side by side cleanly without overflow
+    const filterMetrics = await page.evaluate(() => {
+      const m = document.querySelector('[data-testid="ledger-month-filter"]').getBoundingClientRect()
+      const s = document.querySelector('[data-testid="ledger-status-filter"]').getBoundingClientRect()
+      return { sameRow: Math.abs(m.top - s.top) < 2, widthDiff: Math.abs(m.width - s.width), overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth }
+    })
+    assert.equal(filterMetrics.sameRow, true, JSON.stringify(filterMetrics))
+    assert.ok(filterMetrics.widthDiff <= 2, JSON.stringify(filterMetrics))
+    assert.ok(filterMetrics.overflow <= 0, JSON.stringify(filterMetrics))
+
+    // Export modal uses the single selected store
+    await page.getByRole('button', { name: '表格导出' }).click()
+    await page.getByText('门店：北京通盈中心店 · 按所选日期范围导出').waitFor()
+    await page.getByRole('button', { name: '关闭' }).click()
+
+    // Historical supplement modal uses the single selected store
+    await page.getByRole('button', { name: '历史补录', exact: true }).click()
+    const correctionDialog = page.getByRole('dialog', { name: '历史补录' })
+    await correctionDialog.waitFor()
+    await correctionDialog.getByLabel('更正营业额').waitFor()
+    assert.equal(await correctionDialog.getByLabel('更正门店').inputValue(), 'tongying')
+    await correctionDialog.getByRole('button', { name: '关闭', exact: true }).click()
   } finally {
     await page.close()
   }

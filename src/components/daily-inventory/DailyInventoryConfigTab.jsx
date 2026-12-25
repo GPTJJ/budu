@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
   ChevronDown,
@@ -17,12 +17,22 @@ import {
 import { api } from '../../utils/api'
 import { OverlayPanel, OverlayViewport } from '../overlay/OverlayPrimitives'
 
-export default function DailyInventoryConfigTab() {
+export default function DailyInventoryConfigTab({ storeKey: controlledStoreKey, onStoreChange } = {}) {
   const [config, setConfig] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
-  const [selectedStore, setSelectedStore] = useState('')
+  const [localStore, setLocalStore] = useState('')
+  const selectedStore = controlledStoreKey !== undefined && onStoreChange ? controlledStoreKey : localStore
+  const setSelectedStore = useCallback(
+    (next) => {
+      if (onStoreChange) onStoreChange(next)
+      else setLocalStore(next)
+    },
+    [onStoreChange],
+  )
+  const selectedStoreRef = useRef(selectedStore)
+  selectedStoreRef.current = selectedStore
   const [earliestTime, setEarliestTime] = useState('21:45')
   const [storeEnabledMap, setStoreEnabledMap] = useState({})
   const [expandedCats, setExpandedCats] = useState({})
@@ -38,14 +48,17 @@ export default function DailyInventoryConfigTab() {
     try {
       const res = await api('/v2/daily-inventory/config')
       setConfig(res)
-      const firstStore = selectedStore || res.stores?.[0]?.key || ''
-      if (firstStore) setSelectedStore(firstStore)
+      const stores = Array.isArray(res.stores) ? res.stores : []
+      const current = selectedStoreRef.current
+      const valid = Boolean(current && stores.some((s) => s.key === current))
+      const nextStore = valid ? current : (stores[0]?.key || '')
+      if (nextStore && nextStore !== current) setSelectedStore(nextStore)
     } catch (e) {
       setError(e.message || '加载模板配置失败')
     } finally {
       setLoading(false)
     }
-  }, [selectedStore])
+  }, [setSelectedStore])
 
   useEffect(() => {
     load()

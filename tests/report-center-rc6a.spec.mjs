@@ -4,7 +4,7 @@ for (const width of [320, 340, 375, 390, 430]) {
   test(`RC-6A operating cost completeness is readable at ${width}px WebKit`, async ({ page }) => {
     await page.setViewportSize({ width, height: 780 })
     await page.goto('/tests/report-center-rc4-harness.html')
-    await page.getByRole('button', { name: '经营利润' }).click()
+    await page.getByRole('button', { name: '经营利润', exact: true }).click()
     const panel = page.getByTestId('operating-profit-panel')
     await expect(panel).toContainText('预估经营利润')
     await expect(panel).toContainText('使用水电预估值')

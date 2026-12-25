@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BUDU Daily Inventory Store Sync Harness</title>
+  </head>
+  <body class="m-0 bg-canvas p-3">
+    <div id="root"></div>
+    <script type="module">
+      import React from 'react'
+      import { createRoot } from 'react-dom/client'
+      import DailyInventoryPage from '/src/components/daily-inventory/DailyInventoryPage.jsx'
+      import FinancePage from '/src/components/FinancePage.jsx'
+      import { OverlayStackManager } from '/src/components/overlay/OverlayPrimitives.jsx'
+      import { seedCachedDataForTest } from '/src/utils/userData.js'
+      import '/src/index.css'
+
+      const stores = [
+        { key: 'guanshe', name: '北京官舍店', active: true },
+        { key: 'xidan', name: '北京西单店', active: true },
+        { key: 'tongying', name: '北京通盈中心店', active: true },
+      ]
+      seedCachedDataForTest({
+        stores,
+        entries: {},
+        staff: [],
+        removedStaff: [],
+        schedules: {},
+        products: [],
+        inventoryRequests: [],
+        inventory: [],
+        analysis: {},
+        productImages: {},
+        bigBonuses: [],
+        dailyPayAdjustments: [],
+      })
+
+      window.__requests = []
+      const json = (payload, status = 200) => new Response(JSON.stringify(payload), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      })
+
+      const storeName = (key) => stores.find((s) => s.key === key)?.name || stores[0].name
+
+      window.fetch = async (url, options = {}) => {
+        const parsed = new URL(String(url), location.origin)
+        window.__requests.push({ path: parsed.pathname, search: parsed.search, method: options.method || 'GET' })
+
+        if (parsed.pathname === '/api/v2/daily-inventory/sheet') {
+          const storeKey = parsed.searchParams.get('storeKey') || stores[0].key
+          const date = parsed.searchParams.get('date') || '2026-12-26'
+          return json({
+            storeKey,
+            storeName: storeName(storeKey),
+            date,
+            earliestTime: '21:45',
+            previousDate: null,
+            stores,
+            sheet: { status: 'draft', counterName: '测试员工' },
+            permissions: { canEdit: true, canSubmit: true, canRevise: true, isLockedByDate: false, lockReason: '' },
+            categories: [
+              {
+                id: 'cat-1',
+                code: 'cat-1',
+                name: '热卖甜品',
+                items: [
+                  { id: 'item-1', name: '卡皮巴拉布丁', unit: '个', inputType: 'int', lowThreshold: 2, targetStock: 10, intValue: 5, levelValue: null, note: '' },
+                ],
+              },
+            ],
+            audits: [],
+          })
+        }
+
+        if (parsed.pathname === '/api/v2/daily-inventory/cash') {
+          const storeKey = parsed.searchParams.get('storeKey') || stores[0].key
+          const date = parsed.searchParams.get('date') || '2026-12-26'
+          return json({
+            storeKey,
+            storeName: storeName(storeKey),
+            date,
+            stores,
+            cashCount: {
+              openingBreakdown: { '100': 1, '50': 0, '20': 0, '10': 0, '5': 0, '1': 0 },
+              closingBreakdown: { '100': 1, '50': 0, '20': 0, '10': 0, '5': 0, '1': 0 },
+              openingCents: 10000,
+              closingCents: 10000,
+              diffReason: '',
+            },
+            previousClosing: null,
+            permissions: { canEditOpening: true, canEditClosing: true, canRevise: true, isLockedByDate: false, isFutureDate: false, lockReason: '' },
+            audits: [],
+          })
+        }
+
+        if (parsed.pathname === '/api/v2/daily-inventory/overview') {
+          const date = parsed.searchParams.get('date') || '2026-12-26'
+          return json({
+            date,
+            stores: stores.map((s) => ({
+              storeKey: s.key,
+              storeName: s.name,
+              status: 'draft',
+              filledCount: 1,
+              totalItems: 2,
+              outCount: 0,
+              lowCount: 0,
+              transferableAlertCount: 0,
+              nonTransferableAlertCount: 0,
+              catSums: {},
+              cash: { status: 'none' },
+            })),
+            alerts: [],
+          })
+        }
+
+        if (parsed.pathname === '/api/v2/daily-inventory/history') {
+          const storeKey = parsed.searchParams.get('storeKey') || stores[0].key
+          return json({ storeKey, storeName: storeName(storeKey), dates: [], categories: [], cashRows: [] })
+        }
+
+        if (parsed.pathname === '/api/v2/daily-inventory/config') {
+          return json({
+            stores,
+            storeConfigs: stores.map((s) => ({ storeKey: s.key, earliestTime: '21:45' })),
+            categories: [{ id: 'cat-1', name: '热卖甜品', sortOrder: 1 }],
+            items: [{ id: 'item-1', categoryId: 'cat-1', name: '卡皮巴拉布丁', unit: '个', inputType: 'int', lowThreshold: 2, targetStock: 10, isActive: true }],
+            storeItems: stores.map((s) => ({ storeKey: s.key, itemId: 'item-1', enabled: true })),
+            masterItems: [],
+          })
+        }
+
+        if (parsed.pathname === '/api/v2/expenses') return json({ rows: [] })
+        if (parsed.pathname === '/api/v2/profit') return json({ rows: [], monthly: [] })
+        return json({ ok: true })
+      }
+
+      const mode = new URLSearchParams(location.search).get('mode') || 'daily-inventory'
+      const user = { id: 'dev-1', username: 'developer', displayName: '测试管理员', role: 'developer', storeKeys: [] }
+
+      const element = mode === 'finance-standalone'
+        ? React.createElement(FinancePage, { currentUser: user, onBack: () => {} })
+        : React.createElement(DailyInventoryPage, { user, onBack: () => {} })
+
+      createRoot(document.getElementById('root')).render(
+        React.createElement(React.Fragment, null, React.createElement(OverlayStackManager), element),
+      )
+    </script>
+  </body>
+</html>

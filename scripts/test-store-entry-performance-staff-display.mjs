@@ -92,7 +92,6 @@ async function openHarness(width = 375, browserInstance = browser, height = 812)
   await page.getByTestId('daily-entry-store').selectOption('chaowai')
   await page.locator('input[type=date]').fill('2026-08-24')
   await page.getByTestId('ledger-month-filter').fill('2026-08')
-  await page.getByTestId('ledger-store-filter').selectOption('chaowai')
   await page.getByTestId('ledger-card-2026-08-24').getByText(/马婧欣 ·/).waitFor()
   return page
 }
