@@ -411,8 +411,8 @@ export default function DailyInventoryHistoryPreview({
 
       {/* 自定义日期选择 */}
       {preset === 'custom' && (
-        <div className="grid grid-cols-2 gap-2">
-          <label className="space-y-1">
+        <div className="grid grid-cols-1 gap-2 min-[380px]:grid-cols-2">
+          <label className="block min-w-0 space-y-1">
             <span className="block text-[11px] font-semibold text-slate-500">开始日期</span>
             <input
               type="date"
@@ -420,10 +420,10 @@ export default function DailyInventoryHistoryPreview({
               max={today}
               value={from}
               onChange={(e) => e.target.value && setFrom(e.target.value)}
-              className="h-11 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-xs font-semibold text-slate-800 outline-none focus:border-budu-400 focus:bg-white sm:text-sm"
+              className="h-11 w-full min-w-0 rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-xs font-semibold text-slate-800 outline-none focus:border-budu-400 focus:bg-white sm:text-sm"
             />
           </label>
-          <label className="space-y-1">
+          <label className="block min-w-0 space-y-1">
             <span className="block text-[11px] font-semibold text-slate-500">结束日期</span>
             <input
               type="date"
@@ -431,7 +431,7 @@ export default function DailyInventoryHistoryPreview({
               max={today}
               value={to}
               onChange={(e) => e.target.value && setTo(e.target.value)}
-              className="h-11 w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-xs font-semibold text-slate-800 outline-none focus:border-budu-400 focus:bg-white sm:text-sm"
+              className="h-11 w-full min-w-0 rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-xs font-semibold text-slate-800 outline-none focus:border-budu-400 focus:bg-white sm:text-sm"
             />
           </label>
         </div>

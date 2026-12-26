@@ -411,14 +411,14 @@ export default function OrderRecordsPage({ user, onBack, onPay }) {
       {error && <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-600">{error}</div>}
 
       <section className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm">
-        <div className="grid grid-cols-2 gap-3 md:grid-cols-2 xl:grid-cols-6">
-          <label className="text-xs font-semibold text-slate-500">开始日期<input type="date" value={from} onChange={(e) => setFrom(e.target.value)} className={`mt-1 w-full ${inputClass}`} /></label>
-          <label className="text-xs font-semibold text-slate-500">结束日期<input type="date" value={to} onChange={(e) => setTo(e.target.value)} className={`mt-1 w-full ${inputClass}`} /></label>
-          <label className="text-xs font-semibold text-slate-500">门店<select value={store} onChange={(e) => setStore(e.target.value)} className={`mt-1 w-full ${inputClass}`}><option value="all">全部门店</option>{stores.map((s) => <option key={s.key} value={s.key}>{s.name}</option>)}</select></label>
-          <label className="text-xs font-semibold text-slate-500">支付方式<select value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value)} className={`mt-1 w-full ${inputClass}`}><option value="">全部</option><option value="cash">现金</option><option value="wechat">微信</option><option value="alipay">支付宝</option></select></label>
-          <label className="text-xs font-semibold text-slate-500">状态<select value={status} onChange={(e) => setStatus(e.target.value)} className={`mt-1 w-full ${inputClass}`}><option value="">默认（不含已作废）</option>{Object.entries(statusLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>
-          <div className="col-span-2 flex items-end gap-2 xl:col-span-1">
-            <label className="relative flex-1 text-xs font-semibold text-slate-500">订单号<Search className="pointer-events-none absolute bottom-3 left-3 h-4 w-4 text-slate-400" /><input value={q} onChange={(e) => setQ(e.target.value)} placeholder="搜索订单号" className={`mt-1 w-full pl-9 ${inputClass}`} /></label>
+        <div className="grid grid-cols-1 gap-3 min-[380px]:grid-cols-2 md:grid-cols-2 xl:grid-cols-6">
+          <label className="block min-w-0 text-xs font-semibold text-slate-500">开始日期<input type="date" value={from} onChange={(e) => setFrom(e.target.value)} className={`mt-1 w-full min-w-0 ${inputClass}`} /></label>
+          <label className="block min-w-0 text-xs font-semibold text-slate-500">结束日期<input type="date" value={to} onChange={(e) => setTo(e.target.value)} className={`mt-1 w-full min-w-0 ${inputClass}`} /></label>
+          <label className="block min-w-0 text-xs font-semibold text-slate-500">门店<select value={store} onChange={(e) => setStore(e.target.value)} className={`mt-1 w-full min-w-0 ${inputClass}`}><option value="all">全部门店</option>{stores.map((s) => <option key={s.key} value={s.key}>{s.name}</option>)}</select></label>
+          <label className="block min-w-0 text-xs font-semibold text-slate-500">支付方式<select value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value)} className={`mt-1 w-full min-w-0 ${inputClass}`}><option value="">全部</option><option value="cash">现金</option><option value="wechat">微信</option><option value="alipay">支付宝</option></select></label>
+          <label className="block min-w-0 text-xs font-semibold text-slate-500">状态<select value={status} onChange={(e) => setStatus(e.target.value)} className={`mt-1 w-full min-w-0 ${inputClass}`}><option value="">默认（不含已作废）</option>{Object.entries(statusLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>
+          <div className="flex items-end gap-2 min-[380px]:col-span-2 xl:col-span-1">
+            <label className="relative block min-w-0 flex-1 text-xs font-semibold text-slate-500">订单号<Search className="pointer-events-none absolute bottom-3 left-3 h-4 w-4 text-slate-400" /><input value={q} onChange={(e) => setQ(e.target.value)} placeholder="搜索订单号" className={`mt-1 w-full min-w-0 pl-9 ${inputClass}`} /></label>
             <button onClick={load} disabled={loading} className="h-11 shrink-0 rounded-xl bg-budu-500 px-5 text-sm font-semibold text-white transition active:scale-[0.98] disabled:opacity-50">{loading ? '查询中…' : '查询'}</button>
           </div>
         </div>

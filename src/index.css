@@ -106,6 +106,60 @@
   select {
     touch-action: manipulation;
   }
+
+  /* iOS Safari / WebKit 原生日期、月份与下拉框统一归一化 */
+  input[type='date'],
+  input[type='month'],
+  input[type='datetime-local'],
+  input[type='time'] {
+    display: flex;
+    align-items: center;
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    height: var(--control-height);
+    min-height: var(--control-height);
+    -webkit-appearance: none;
+    appearance: none;
+    line-height: 1.25;
+    overflow: hidden;
+  }
+
+  input[type='date']::-webkit-date-and-time-value,
+  input[type='month']::-webkit-date-and-time-value,
+  input[type='datetime-local']::-webkit-date-and-time-value,
+  input[type='time']::-webkit-date-and-time-value {
+    text-align: left;
+    min-height: 1.25em;
+  }
+
+  input[type='date']::-webkit-datetime-edit,
+  input[type='month']::-webkit-datetime-edit,
+  input[type='datetime-local']::-webkit-datetime-edit,
+  input[type='time']::-webkit-datetime-edit {
+    display: flex;
+    align-items: center;
+    height: 100%;
+    min-width: 0;
+    padding: 0;
+  }
+
+  select:not([multiple]):not([size]) {
+    box-sizing: border-box;
+    min-width: 0;
+    max-width: 100%;
+    -webkit-appearance: none;
+    appearance: none;
+  }
+
+  select:not([multiple]):not([size]):not(.appearance-none) {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23595959' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-position: right 0.75rem center;
+    background-repeat: no-repeat;
+    background-size: 1rem 1rem;
+    padding-right: 2.25rem;
+  }
   ::-webkit-scrollbar {
     width: 6px;
     height: 6px;
@@ -274,8 +328,24 @@
     @apply inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold;
   }
   .input {
+    min-width: 0;
+    max-width: 100%;
     min-height: var(--control-height);
     @apply w-full rounded-xl border border-slate-200 bg-surface px-3 py-2 text-sm text-ink outline-none focus:border-budu-500 focus:ring-2 focus:ring-budu-100;
+  }
+  select.input {
+    height: var(--control-height);
+    min-height: var(--control-height);
+    padding-right: 2.25rem;
+    line-height: 1.25;
+  }
+  input[type='date'].input,
+  input[type='month'].input,
+  input[type='datetime-local'].input,
+  input[type='time'].input {
+    height: var(--control-height);
+    min-height: var(--control-height);
+    line-height: normal;
   }
   .skeleton {
     @apply animate-pulse rounded-xl;
@@ -416,6 +486,14 @@
   select,
   textarea {
     font-size: 16px !important;
+  }
+
+  input[type='date'],
+  input[type='month'],
+  input[type='datetime-local'],
+  input[type='time'] {
+    padding-left: 0.625rem;
+    padding-right: 0.625rem;
   }
 }
 

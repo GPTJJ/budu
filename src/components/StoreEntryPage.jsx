@@ -858,11 +858,11 @@ export default function StoreEntryPage({ user, onBack, onNavigate, registerNavig
           </div>
           <p className="mt-1 text-xs leading-5 text-slate-400">仅展示已保存的营业与实际值班事实，不使用当前排班反推历史。</p>
           <div className={`mt-4 ${ledgerStyles.filters}`}>
-            <label className="min-w-0 text-[11px] font-semibold text-slate-500">
+            <label className="block min-w-0 text-[11px] font-semibold text-slate-500">
               月份
               <input data-testid="ledger-month-filter" type="month" value={ledgerMonth} onChange={(event) => setLedgerMonth(event.target.value)} className={`${inputCls} mt-1 ${ledgerStyles.control}`} />
             </label>
-            <label className="min-w-0 text-[11px] font-semibold text-slate-500">
+            <label className="block min-w-0 text-[11px] font-semibold text-slate-500">
               状态
               <select data-testid="ledger-status-filter" value={ledgerStatus} onChange={(event) => setLedgerStatus(event.target.value)} className={`${inputCls} mt-1 ${ledgerStyles.control}`}>
                 <option value="all">全部</option>

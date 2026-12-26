@@ -570,7 +570,7 @@ export default function DailyInventoryCashTab({
             )}
           </div>
 
-          <label className="flex shrink-0 items-center gap-1.5">
+          <label className="flex min-w-0 flex-1 items-center gap-1.5 sm:flex-none sm:shrink-0">
             <CalendarDays className="h-4 w-4 shrink-0 text-slate-400" />
             <input
               type="date"
@@ -583,7 +583,7 @@ export default function DailyInventoryCashTab({
                 if (!next) return
                 requestChange(() => setDate(next))
               }}
-              className="h-11 rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-sm font-semibold text-slate-800 outline-none focus:border-budu-400 focus:bg-white"
+              className="h-11 min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-sm font-semibold text-slate-800 outline-none focus:border-budu-400 focus:bg-white sm:w-auto"
             />
           </label>
 

@@ -128,13 +128,13 @@ export default function StoreEntryExportModal({ storeKey, storeName, onClose }) 
         </div>
 
         <div className="flex flex-wrap items-center gap-3 border-b border-slate-50 px-5 py-3">
-          <label className="flex items-center gap-2 text-[13px] font-medium text-slate-500">
-            {t('开始日期')}
-            <input type="date" value={startDate} onChange={(e) => { setStartDate(e.target.value); setError('') }} className="input w-auto" />
+          <label className="flex w-full min-w-0 items-center gap-2 text-[13px] font-medium text-slate-500 sm:w-auto">
+            <span className="shrink-0">{t('开始日期')}</span>
+            <input type="date" value={startDate} onChange={(e) => { setStartDate(e.target.value); setError('') }} className="input min-w-0 flex-1 sm:w-auto sm:flex-none" />
           </label>
-          <label className="flex items-center gap-2 text-[13px] font-medium text-slate-500">
-            {t('结束日期')}
-            <input type="date" value={endDate} onChange={(e) => { setEndDate(e.target.value); setError('') }} className="input w-auto" />
+          <label className="flex w-full min-w-0 items-center gap-2 text-[13px] font-medium text-slate-500 sm:w-auto">
+            <span className="shrink-0">{t('结束日期')}</span>
+            <input type="date" value={endDate} onChange={(e) => { setEndDate(e.target.value); setError('') }} className="input min-w-0 flex-1 sm:w-auto sm:flex-none" />
           </label>
           <span className="rounded-lg bg-budu-50 px-2 py-1 text-xs font-semibold text-budu-600">
             {t('{count} 条记录', { count: rows.length })}

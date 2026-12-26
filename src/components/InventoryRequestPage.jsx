@@ -1045,22 +1045,22 @@ function LegacyInventoryRequestPage({ type, currentUser, onBack }) {
           </div>
 
           {/* 日期查询 */}
-          <div className="grid w-full grid-cols-[1fr_auto_1fr] items-center gap-1.5 sm:ml-auto sm:flex sm:w-auto">
-            <span className="col-span-3 text-[11px] font-medium text-slate-400 sm:col-span-1">{t('按提交日期查询')}</span>
+          <div className="grid w-full grid-cols-1 items-center gap-1.5 sm:ml-auto sm:flex sm:w-auto">
+            <span className="text-[11px] font-medium text-slate-400">{t('按提交日期查询')}</span>
             <input
               aria-label={t('提交开始日期')}
               type="date"
               value={dateFrom}
               onChange={(e) => setDateFrom(e.target.value)}
-              className="min-w-0 rounded-xl border border-slate-200 bg-white px-2 py-2 text-xs text-slate-600 outline-none focus:border-budu-400"
+              className="w-full min-w-0 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-600 outline-none focus:border-budu-400 sm:w-auto"
             />
-            <span className="text-[11px] text-slate-300">~</span>
+            <span className="hidden text-[11px] text-slate-300 sm:inline">~</span>
             <input
               aria-label={t('提交结束日期')}
               type="date"
               value={dateTo}
               onChange={(e) => setDateTo(e.target.value)}
-              className="min-w-0 rounded-xl border border-slate-200 bg-white px-2 py-2 text-xs text-slate-600 outline-none focus:border-budu-400"
+              className="w-full min-w-0 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-600 outline-none focus:border-budu-400 sm:w-auto"
             />
             {(dateFrom || dateTo) && (
               <button
@@ -1068,7 +1068,7 @@ function LegacyInventoryRequestPage({ type, currentUser, onBack }) {
                   setDateFrom('')
                   setDateTo('')
                 }}
-                className="col-span-3 justify-self-end rounded-lg px-2 py-1 text-xs font-medium text-slate-400 transition hover:bg-slate-50 hover:text-slate-600 sm:col-span-1"
+                className="justify-self-end rounded-lg px-2 py-1 text-xs font-medium text-slate-400 transition hover:bg-slate-50 hover:text-slate-600"
               >
                 {t('清空日期')}
               </button>
