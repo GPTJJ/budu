@@ -60,13 +60,19 @@ function requirePosUser(user) {
 }
 
 function canStore(user, storeId) {
-  if (!user || user.role === 'public') return false
+  if (!user || user.status === 'disabled' || user.role === 'public') return false
   if (isSuperUser(user)) return true
   return Array.isArray(user.storeKeys) && user.storeKeys.includes(storeId)
 }
 
-function canReadOrder(user, order) {
-  if (!canStore(user, order.storeId)) return false
+export function canReadOrder(user, order) {
+  if (!order) return false
+  return canStore(user, order.storeId)
+}
+
+// 支付发起/查单同步/关单/完单等敏感写操作仍严格限定：超管或订单创建人本人（且需具备门店权限）。
+export function canOperateOrderPayment(user, order) {
+  if (!order || !canStore(user, order.storeId)) return false
   return isSuperUser(user) || order.cashierId === user.id
 }
 
@@ -199,16 +205,20 @@ function replayOrder(existing, user, storeId, cartHash) {
 
 export function buildOrderWhere(user, query = {}) {
   const where = {}
-  const allowed = Array.isArray(user.storeKeys) ? user.storeKeys : []
-  if (!isSuperUser(user)) {
-    where.storeId = { in: allowed }
-    // 门店收银：查看本店全部订单（收银数据），不按收银员过滤
-    if (user.role !== 'cashier') {
-      where.cashierId = user.id
-    }
-  }
+  const allowed = Array.isArray(user?.storeKeys) ? user.storeKeys : []
   const storeId = String(query.store || '').trim()
-  if (storeId && (isSuperUser(user) || allowed.includes(storeId))) where.storeId = storeId
+  if (!user || user.status === 'disabled' || user.role === 'public') {
+    where.storeId = { in: [] }
+  } else if (!isSuperUser(user)) {
+    // 门店绑定角色（manager / staff / cashier）均可查看本人绑定门店的全部订单，严禁跨店查看未绑定门店
+    if (storeId && storeId !== 'all') {
+      where.storeId = allowed.includes(storeId) ? storeId : { in: [] }
+    } else {
+      where.storeId = { in: allowed }
+    }
+  } else if (storeId && storeId !== 'all') {
+    where.storeId = storeId
+  }
   const from = String(query.from || '').trim()
   const to = String(query.to || '').trim()
   const range = {}
@@ -568,7 +578,7 @@ posRouter.post('/pos/orders/:id/payments', wrap(async (req, res) => {
   requirePosUser(req.user)
   const current = await prisma.order.findUnique({ where: { id: req.params.id } })
   if (!current) throw httpError('订单不存在', 404)
-  if (!canReadOrder(req.user, current)) throw httpError('无权限', 403)
+  if (!canOperateOrderPayment(req.user, current)) throw httpError('无权限', 403)
   await requireSweetCardOrderAccess(req.user, current)
   const channel = String(req.body?.channel || '')
   const result = await paymentService.createPayment({
@@ -601,7 +611,7 @@ posRouter.post('/pos/payments/:id/query', wrap(async (req, res) => {
   if (!dbReady()) throw httpError('数据库未配置', 503)
   requirePosUser(req.user)
   const before = await paymentService.result(req.params.id)
-  if (!canReadOrder(req.user, before.order)) throw httpError('无权限', 403)
+  if (!canOperateOrderPayment(req.user, before.order)) throw httpError('无权限', 403)
   await requireSweetCardOrderAccess(req.user, before.order)
   const result = await paymentService.queryPayment(req.params.id)
   res.json({ payment: serializePayment(result.payment), order: serializeOrder(result.order) })
@@ -611,7 +621,7 @@ posRouter.post('/pos/payments/:id/close', wrap(async (req, res) => {
   if (!dbReady()) throw httpError('数据库未配置', 503)
   requirePosUser(req.user)
   const before = await paymentService.result(req.params.id)
-  if (!canReadOrder(req.user, before.order)) throw httpError('无权限', 403)
+  if (!canOperateOrderPayment(req.user, before.order)) throw httpError('无权限', 403)
   await requireSweetCardOrderAccess(req.user, before.order)
   if (before.payment.status === 'success') throw httpError('已支付成功的支付单不能关闭', 409)
   if (before.payment.status === 'closed') {
@@ -673,7 +683,7 @@ posRouter.post('/pos/orders/:id/complete', wrap(async (req, res) => {
   if (!['wechat', 'alipay', 'cash'].includes(paymentMethod)) throw httpError('支付方式不正确')
   const current = await prisma.order.findUnique({ where: { id: req.params.id } })
   if (!current) throw httpError('订单不存在', 404)
-  if (!canReadOrder(req.user, current)) throw httpError('无权限', 403)
+  if (!canOperateOrderPayment(req.user, current)) throw httpError('无权限', 403)
   await requireSweetCardOrderAccess(req.user, current)
   if (current.status === 'completed' && current.paymentStatus === 'paid') {
     const order = await prisma.order.findUnique({ where: { id: current.id }, include: orderInclude() })
