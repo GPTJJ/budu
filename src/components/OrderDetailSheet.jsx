@@ -31,8 +31,8 @@ export default function OrderDetailSheet({ order, onClose, actions = null, onQue
   const settlementType = order.settlementType || (isExternalOrder(order) ? 'PLATFORM' : String(order.paymentMethod || order.payments?.[0]?.channel || '').toUpperCase())
 
   return (
-    <OverlayViewport className="fixed inset-0 z-[90] grid place-items-center bg-slate-900/45 p-0 backdrop-blur-sm sm:p-4" role="dialog" aria-modal="true" aria-label="订单明细">
-      <OverlayPanel className="flex h-full min-h-0 w-full max-w-3xl flex-col overflow-hidden bg-white shadow-2xl sm:my-6 sm:h-auto sm:max-h-[calc(100dvh-3rem)] sm:rounded-3xl">
+    <OverlayViewport className="budu-backdrop-enter fixed inset-0 z-[90] grid place-items-center bg-slate-900/45 p-0 backdrop-blur-sm sm:p-4" role="dialog" aria-modal="true" aria-label="订单明细">
+      <OverlayPanel className="budu-modal-enter flex h-full min-h-0 w-full max-w-3xl flex-col overflow-hidden bg-surface shadow-modal sm:my-6 sm:h-auto sm:max-h-[calc(100dvh-3rem)] sm:rounded-[28px]">
         <OverlayHeader className="flex items-center border-b border-slate-100 bg-white px-4 py-4 sm:px-6">
           <div className="min-w-0">
             <h3 className="text-lg font-bold text-slate-900">订单明细</h3>
@@ -76,7 +76,7 @@ export default function OrderDetailSheet({ order, onClose, actions = null, onQue
                 <tbody className="block divide-y divide-slate-100 sm:table-row-group">
                   {(order.items || []).map((item) => (
                     <tr key={item.id} className="grid grid-cols-[1fr_auto] gap-x-3 px-4 py-3 sm:table-row sm:p-0">
-                      <td className="font-semibold text-slate-700 sm:table-cell sm:px-4 sm:py-2.5">{item.productNameSnapshot}{item.isGift && <span className="ml-1.5 rounded-full bg-rose-50 px-1.5 py-0.5 text-[10px] font-bold text-rose-500">赠送</span>}</td>
+                      <td className="font-semibold text-ink sm:table-cell sm:px-4 sm:py-2.5">{item.productNameSnapshot}{item.isGift && <span className="ml-1.5 rounded-full bg-budu-50 px-1.5 py-0.5 text-[11px] font-bold text-budu-700">赠送</span>}</td>
                       <td className="row-start-2 font-mono text-[11px] text-slate-400 sm:table-cell sm:px-4 sm:py-2.5 sm:text-xs">{item.skuSnapshot || '—'}</td>
                       <td className="hidden text-right tabular-nums text-slate-600 sm:table-cell sm:px-4 sm:py-2.5">{item.isGift ? '¥0.00' : formatReportCents(valueOf(item, 'unitPriceCents', 'unitPrice'))}</td>
                       <td className="row-start-2 text-right text-xs tabular-nums text-slate-500 sm:table-cell sm:px-4 sm:py-2.5 sm:text-sm">× {item.quantity}</td>

@@ -1014,7 +1014,7 @@ export default function DailyInventoryCountTab({
       {data && editable && (
         <div
           data-testid="daily-inv-action-bar"
-          className="fixed inset-x-0 bottom-[calc(5.15rem+env(safe-area-inset-bottom))] z-30 border-t border-slate-200/80 bg-white/95 px-3 py-2.5 shadow-[0_-4px_16px_rgba(15,23,42,0.06)] backdrop-blur lg:bottom-0 lg:left-64 lg:px-6 lg:pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+          className="glass-bar-bottom fixed inset-x-0 bottom-[calc(5.15rem+env(safe-area-inset-bottom))] z-30 px-3 py-2.5 lg:bottom-0 lg:left-64 lg:px-6 lg:pb-[max(0.75rem,env(safe-area-inset-bottom))]"
         >
           <div className="mx-auto max-w-2xl">
             {reviseMode ? (

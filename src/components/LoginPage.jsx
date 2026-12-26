@@ -42,14 +42,14 @@ export default function LoginPage({ onLogin }) {
       <div className="w-full max-w-sm">
         <div className="card p-6 sm:p-8">
           <div className="flex flex-col items-center text-center">
-            <img src={wordmarkUrl} alt="budu" className="h-auto w-28" />
-            <h1 className="mt-4 text-xl font-bold text-slate-800">{t('Operating System 运营系统')}</h1>
-            <p className="mt-1 text-xs text-slate-400">{t('登录后查看门店经营数据（多设备共享）')}</p>
+            <img src={wordmarkUrl} alt="budu" className="h-auto w-28" style={{ border: 0, outline: 0, boxShadow: 'none' }} />
+            <h1 className="mt-4 text-lg font-semibold tracking-apple-snug text-ink">{t('Operating System 运营系统')}</h1>
+            <p className="mt-1 text-xs text-ink-secondary">{t('登录后查看门店经营数据（多设备共享）')}</p>
           </div>
 
           <form onSubmit={submit} className="mt-6 space-y-4">
             <div className="relative">
-              <User className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-300" />
+              <User className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-tertiary" />
               <input
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
@@ -60,7 +60,7 @@ export default function LoginPage({ onLogin }) {
               />
             </div>
             <div className="relative">
-              <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-300" />
+              <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-tertiary" />
               <input
                 type={showPwd ? 'text' : 'password'}
                 value={password}
@@ -72,14 +72,14 @@ export default function LoginPage({ onLogin }) {
               <button
                 type="button"
                 onClick={() => setShowPwd((v) => !v)}
-                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-300 transition hover:text-slate-500"
+                className="absolute right-0.5 top-1/2 grid h-11 w-11 -translate-y-1/2 place-items-center rounded-xl text-ink-tertiary transition hover:text-ink"
                 aria-label={t('显示或隐藏密码')}
               >
                 {showPwd ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
               </button>
             </div>
 
-            {error && <p className="text-xs font-medium text-rose-500">{error}</p>}
+            {error && <p className="text-xs font-medium text-budu-600">{error}</p>}
 
             <button
               type="submit"
@@ -95,7 +95,7 @@ export default function LoginPage({ onLogin }) {
             </button>
           </form>
 
-          <p className="mt-5 text-center text-xs text-slate-400">
+          <p className="mt-5 text-center text-xs text-ink-tertiary">
             {t('新账号由开发者创建，如需开通请联系管理员')}
           </p>
         </div>

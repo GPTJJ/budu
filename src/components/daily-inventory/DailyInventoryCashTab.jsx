@@ -829,7 +829,7 @@ export default function DailyInventoryCashTab({
 
               <div className="flex items-center gap-1.5">
                 {reviseMode ? (
-                  <label className="inline-flex min-h-9 items-center gap-1.5 rounded-xl bg-violet-50 px-2.5 text-xs font-semibold text-violet-700">
+                  <label className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-violet-50 px-3 text-xs font-semibold text-violet-700">
                     <input
                       type="checkbox"
                       checked={reviseClosingEnabled}
@@ -1039,7 +1039,7 @@ export default function DailyInventoryCashTab({
       {data && reviseMode && perms.canRevise && (
         <div
           data-testid="cash-revise-bar"
-          className="fixed inset-x-0 bottom-[calc(5.15rem+env(safe-area-inset-bottom))] z-30 border-t border-slate-200/80 bg-white/95 px-3 py-2.5 shadow-[0_-4px_16px_rgba(15,23,42,0.06)] backdrop-blur lg:bottom-0 lg:left-64 lg:px-6 lg:pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+          className="glass-bar-bottom fixed inset-x-0 bottom-[calc(5.15rem+env(safe-area-inset-bottom))] z-30 px-3 py-2.5 lg:bottom-0 lg:left-64 lg:px-6 lg:pb-[max(0.75rem,env(safe-area-inset-bottom))]"
         >
           <div className="mx-auto max-w-2xl space-y-2">
             <input

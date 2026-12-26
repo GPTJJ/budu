@@ -86,26 +86,359 @@ function OperatingProfitPanel({ currentUser, range, store, allowedStores, compar
   const profit = data?.exactOperatingProfitCents ?? data?.estimatedOperatingProfitCents
   const margin = data?.profitMarginBps ?? data?.estimatedProfitMarginBps
   const selectedDetail = selectedStore ? data?.stores?.find((row) => row.storeKey === selectedStore) : null
-  return <div className="space-y-4" data-testid="operating-profit-panel">
-    <section className="rounded-3xl border border-slate-100 bg-white p-4 shadow-sm sm:p-5"><div className="flex flex-wrap items-start justify-between gap-3"><div><p className="text-xs font-bold text-slate-400">管理口径 · 不等同于财务会计利润</p><h3 className="mt-1 text-lg font-black text-slate-900">{profitStateText[data?.state] || '经营利润'}</h3><p className="mt-2 text-3xl font-black text-slate-900">{profit == null ? '—' : formatReportCents(profit)}</p>{margin != null && <p className="mt-1 text-xs font-bold text-slate-400">{data?.state === 'ESTIMATED' ? '预估经营利润率' : '经营利润率'} {formatReportBps(margin)}</p>}</div><div className="flex items-center gap-2"><button type="button" onClick={download} disabled={busy || !data} className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-[11px] font-bold text-slate-600 disabled:opacity-40"><FileSpreadsheet className="h-3.5 w-3.5" />导出</button>{data?.state && <span className={`rounded-full px-2.5 py-1 text-[11px] font-bold ${data.state === 'EXACT' ? 'bg-emerald-50 text-emerald-700' : data.state === 'ESTIMATED' ? 'bg-sky-50 text-sky-700' : 'bg-amber-50 text-amber-700'}`}>{profitStateBadge[data.state]}</span>}</div></div>
-      <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3">{[['revenueCents','营业收入'],['cogsCents','商品成本'],['laborCents','人工成本'],['rentCents','房租'],['utilityCents','水电'],['otherCents','其他费用']].map(([key,label]) => <div key={key} className="rounded-xl bg-slate-50 p-3"><p className="text-[11px] font-bold text-slate-400">{label}</p><p className="mt-1 text-sm font-black text-slate-800">{data?.totals?.[key] == null ? '—' : formatReportCents(data.totals[key])}</p></div>)}</div>
-      <div className="mt-4 rounded-2xl border border-slate-100 p-3"><p className="text-xs font-black text-slate-700">数据完整性</p><div className="mt-2 grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-3">{[['revenueCents','营业收入','PARTIAL_SOURCE_COVERAGE'],['cogsCents','商品成本','INCOMPLETE_COGS'],['laborCents','人工','INCOMPLETE_LABOR'],['rentCents','房租','INCOMPLETE_RENT'],['utilityCents','水电','INCOMPLETE_UTILITY'],['otherCents','其他费用','INCOMPLETE_OTHER']].map(([key,label,code]) => { const missing = data?.totals?.[key] == null; const estimated = (data?.estimateCodes || []).some((item) => key === 'utilityCents' ? item === 'ESTIMATED_UTILITY' : item === 'ESTIMATED_CURRENT_PERIOD'); return <div key={key} className={`rounded-xl px-2.5 py-2 font-bold ${missing ? 'bg-rose-50 text-rose-700' : estimated ? 'bg-sky-50 text-sky-700' : 'bg-emerald-50 text-emerald-700'}`}>{missing ? '✕' : estimated ? '△' : '✓'} {label}{missing && <span className="sr-only"> {code}</span>}</div> })}</div></div>
-      {[...(data?.completenessCodes || []), ...(data?.estimateCodes || [])].length > 0 && <div className="mt-4 space-y-1 rounded-xl bg-amber-50 px-3 py-2.5 text-xs text-amber-800">{[...(data?.completenessCodes || []), ...(data?.estimateCodes || [])].map((code) => <p key={code}>• {completenessText[code] || code}</p>)}</div>}
-      {data?.state === 'INCOMPLETE' && <p className="mt-3 text-xs font-bold text-amber-700">已知成本仍按事实展示；关键成本缺失时不会猜算经营利润。</p>}
-      {data?.comparison && <div className="mt-3 rounded-xl bg-slate-50 px-3 py-2.5 text-xs text-slate-600">{data.comparison.state === 'COMPARABLE' ? <><strong>{comparisonMode === 'year' ? '同比' : '环比'}：</strong>{data.comparison.changeBps == null ? '基期为 0，无法计算百分比' : formatComparisonBps(data.comparison.changeBps)}</> : <><strong>{comparisonMode === 'year' ? '同比' : '环比'}：</strong>— 数据口径不可比（仅比较两个 EXACT 且门店覆盖一致的期间）</>}</div>}
-      {(data?.warningCodes || []).length > 0 && <p className="mt-3 text-xs text-rose-600">检测到 Expense 中可能存在房租/水电/人工类文本，请人工核对重复风险；系统不会自动删除或去重。</p>}
-    </section>
-    {(data?.stores || []).length > 1 && <section className="rounded-3xl border border-slate-100 bg-white p-4 shadow-sm sm:p-5"><h3 className="text-sm font-black text-slate-800">门店利润状态</h3><p className="mt-1 text-xs text-slate-400">仅 EXACT 门店参与利润排名；预估与不完整门店分区展示。</p>{[['exact','精确利润排名'],['estimated','预估'],['incomplete','数据不完整']].map(([key,label]) => (data?.storeGroups?.[key] || []).length > 0 && <div key={key} className="mt-4"><p className="text-[11px] font-bold text-slate-400">{label}</p><div className="mt-2 space-y-2">{data.storeGroups[key].map((row,index) => <div key={row.storeKey} className="flex items-center justify-between gap-3 rounded-xl bg-slate-50 px-3 py-2.5 text-xs"><span className="truncate font-bold text-slate-700">{key === 'exact' ? `${index + 1}. ` : ''}{row.storeName}</span><span className="shrink-0 font-black text-slate-800">{key === 'incomplete' ? '—' : formatReportCents(row.exactOperatingProfitCents ?? row.estimatedOperatingProfitCents)}</span></div>)}</div></div>)}</section>}
-    {selectedDetail && <section className="rounded-3xl border border-slate-100 bg-white p-4 shadow-sm sm:p-5"><h3 className="text-sm font-black text-slate-800">成本来源与明细</h3><div className="mt-3 grid gap-3 sm:grid-cols-2">{Object.entries(selectedDetail.components || {}).map(([key, component]) => { const labels = { revenue:'营业收入',cogs:'商品销售成本',labor:'人工成本',rent:'房租',utility:'水电',other:'其他经营费用' }; return <div key={key} className="rounded-2xl bg-slate-50 p-3"><div className="flex items-start justify-between gap-2"><p className="text-xs font-black text-slate-700">{labels[key]}</p><span className="text-[10px] font-bold text-slate-400">{component.status}</span></div><p className="mt-2 text-base font-black text-slate-800">{formatReportCents(component.amountCents)}</p><p className="mt-1 text-[10px] text-slate-400">{component.source}</p>{key === 'labor' && <div className="mt-2 text-[10px] leading-5 text-slate-500">工资 {formatReportCents(component.breakdown?.wagesCents)} · 公司社保 {formatReportCents(component.breakdown?.socialSecurityCents)} · 公积金 {formatReportCents(component.breakdown?.providentFundCents)} · 其他 {formatReportCents(component.breakdown?.otherCents)}{component.confirmedZero && '（已确认 0）'}</div>}{key === 'rent' && component.months?.[0] && <p className="mt-2 text-[10px] text-slate-500">{rentModeText[component.months[0].mode] || '未配置'}{component.months[0].percentageBasis && ` · ${component.months[0].percentageBasis === 'GROSS_SALES' ? '营业额' : '营业收入'}为抽成基数`}</p>}{key === 'utility' && component.months?.[0] && <p className="mt-2 text-[10px] text-slate-500">预计 {formatReportCents(component.months[0].estimatedCents)}{component.months[0].actualCents != null ? ` · 实际 ${formatReportCents(component.months[0].actualCents)} · 差异 ${formatReportCents(component.months[0].differenceCents)}` : ' · 尚无实际值'}</p>}</div> })}</div></section>}
-    {selectedStore && canManage && <section className="rounded-3xl border border-slate-100 bg-white p-4 shadow-sm sm:p-5"><h3 className="text-base font-black text-slate-900">成本设置 · {allowedStores.find((item) => item.key === selectedStore)?.name}</h3><p className="mt-1 text-xs text-slate-400">按月份追加事实；历史配置不可无痕覆盖。金额均输入整数分。</p>
-      <div className="mt-4 grid gap-4 lg:grid-cols-3"><div className="rounded-2xl bg-slate-50 p-3"><p className="text-sm font-black text-slate-700">房租版本</p><select value={rent.mode} onChange={(e) => setRent((v) => ({...v,mode:e.target.value}))} className={`${inputClass} mt-3 w-full`}><option value="FIXED">固定月租</option><option value="PERCENT">营业抽成</option><option value="FIXED_PLUS_PERCENT">固定 + 抽成</option><option value="MAX_FIXED_PERCENT">固定与抽成取高</option></select><input aria-label="固定租金分" placeholder="固定金额（分）" value={rent.fixedAmountCents} onChange={(e)=>setRent((v)=>({...v,fixedAmountCents:e.target.value}))} className={`${inputClass} mt-2 w-full`} /><input aria-label="租金基点" placeholder="抽成基点，如1200=12%" value={rent.percentageBps} onChange={(e)=>setRent((v)=>({...v,percentageBps:e.target.value}))} className={`${inputClass} mt-2 w-full`} /><select value={rent.percentageBasis} onChange={(e)=>setRent((v)=>({...v,percentageBasis:e.target.value}))} className={`${inputClass} mt-2 w-full`}><option value="NET_REVENUE">营业收入</option><option value="GROSS_SALES">营业额</option></select><input type="date" value={rent.effectiveFrom} onChange={(e)=>setRent((v)=>({...v,effectiveFrom:e.target.value}))} className={`${inputClass} mt-2 w-full`} /><button type="button" disabled={busy} onClick={saveRent} className="mt-3 min-h-10 w-full rounded-xl bg-budu-600 text-xs font-bold text-white disabled:opacity-40">追加房租版本</button></div>
-      <div className="rounded-2xl bg-slate-50 p-3"><p className="text-sm font-black text-slate-700">{month} 水电</p><input aria-label="水电预估分" placeholder="预估（分）" value={utility.estimatedCents} onChange={(e)=>setUtility((v)=>({...v,estimatedCents:e.target.value}))} className={`${inputClass} mt-3 w-full`} /><input aria-label="水电实际分" placeholder="实际（分，可稍后补充）" value={utility.actualCents} onChange={(e)=>setUtility((v)=>({...v,actualCents:e.target.value}))} className={`${inputClass} mt-2 w-full`} /><button type="button" disabled={busy || settings?.utility?.actualCents != null} onClick={saveUtility} className="mt-3 min-h-10 w-full rounded-xl bg-budu-600 text-xs font-bold text-white disabled:opacity-40">保存水电事实</button></div>
-      <div className="rounded-2xl bg-slate-50 p-3"><p className="text-sm font-black text-slate-700">{month} 人工附加成本</p><input aria-label="社保分" placeholder="公司社保（分；0=确认零）" value={labor.social} onChange={(e)=>setLabor((v)=>({...v,social:e.target.value}))} className={`${inputClass} mt-3 w-full`} /><input aria-label="公积金分" placeholder="公司公积金（分；0=确认零）" value={labor.provident} onChange={(e)=>setLabor((v)=>({...v,provident:e.target.value}))} className={`${inputClass} mt-2 w-full`} /><input aria-label="其他人工成本分" placeholder="其他人工成本（分）" value={labor.other} onChange={(e)=>setLabor((v)=>({...v,other:e.target.value}))} className={`${inputClass} mt-2 w-full`} /><button type="button" disabled={busy || Boolean(settings?.labor)} onClick={saveLabor} className="mt-3 min-h-10 w-full rounded-xl bg-budu-600 text-xs font-bold text-white disabled:opacity-40">确认本月人工附加成本</button><p className="mt-2 text-[10px] text-slate-400">允许空明细确认本月为零；确认后不可覆盖。</p></div></div>
-    </section>}
-    <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">旧 Expense 历史与录入能力继续保留，作为“其他费用”事实；不会按自由文本自动重分类。旧 DailyEntry 收入减 Expense 结果不是新经营利润权威。</div>
-    <FinancePage currentUser={currentUser} store={store} stores={allowedStores} embedded />
-    {busy && <p className="text-xs font-bold text-slate-400">正在读取经营成本权威…</p>}{error && <p className="rounded-xl bg-rose-50 px-3 py-2 text-xs text-rose-700">{error}</p>}
-  </div>
+  return (
+    <div className="space-y-4 sm:space-y-5" data-testid="operating-profit-panel">
+      <section className="card p-4 sm:p-6">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <p className="text-xs font-semibold text-ink-secondary">管理口径 · 不等同于财务会计利润</p>
+            <h3 className="mt-1 text-lg font-bold tracking-apple-snug text-ink">{profitStateText[data?.state] || '经营利润'}</h3>
+            <p className="mt-2 text-3xl font-bold tabular-nums tracking-apple-tight text-ink sm:text-4xl">
+              {profit == null ? '—' : formatReportCents(profit)}
+            </p>
+            {margin != null && (
+              <p className="mt-1 text-xs font-semibold tabular-nums text-ink-secondary">
+                {data?.state === 'ESTIMATED' ? '预估经营利润率' : '经营利润率'} {formatReportBps(margin)}
+              </p>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={download}
+              disabled={busy || !data}
+              className="btn-secondary min-h-11 px-3.5 text-xs"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5 text-budu-600" />
+              导出
+            </button>
+            {data?.state && (
+              <span
+                className={`rounded-full px-3 py-1.5 text-[11px] font-bold ${
+                  data.state === 'EXACT'
+                    ? 'bg-emerald-50 text-emerald-700'
+                    : data.state === 'ESTIMATED'
+                      ? 'bg-budusky-50 text-budusky-700'
+                      : 'bg-amber-50 text-amber-700'
+                }`}
+              >
+                {profitStateBadge[data.state]}
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="mt-5 grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+          {[
+            ['revenueCents', '营业收入'],
+            ['cogsCents', '商品成本'],
+            ['laborCents', '人工成本'],
+            ['rentCents', '房租'],
+            ['utilityCents', '水电'],
+            ['otherCents', '其他费用'],
+          ].map(([key, label]) => (
+            <div key={key} className="rounded-xl border border-slate-100 bg-canvas/70 p-3">
+              <p className="text-[11px] font-semibold text-ink-secondary">{label}</p>
+              <p className="mt-1.5 truncate text-sm font-bold tabular-nums text-ink sm:text-base">
+                {data?.totals?.[key] == null ? '—' : formatReportCents(data.totals[key])}
+              </p>
+            </div>
+          ))}
+        </div>
+
+        <div className="mt-4 rounded-2xl border border-slate-100 bg-canvas/40 p-3.5">
+          <p className="text-xs font-bold text-ink">数据完整性</p>
+          <div className="mt-2.5 grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-3">
+            {[
+              ['revenueCents', '营业收入', 'PARTIAL_SOURCE_COVERAGE'],
+              ['cogsCents', '商品成本', 'INCOMPLETE_COGS'],
+              ['laborCents', '人工', 'INCOMPLETE_LABOR'],
+              ['rentCents', '房租', 'INCOMPLETE_RENT'],
+              ['utilityCents', '水电', 'INCOMPLETE_UTILITY'],
+              ['otherCents', '其他费用', 'INCOMPLETE_OTHER'],
+            ].map(([key, label, code]) => {
+              const missing = data?.totals?.[key] == null
+              const estimated = (data?.estimateCodes || []).some((item) =>
+                key === 'utilityCents' ? item === 'ESTIMATED_UTILITY' : item === 'ESTIMATED_CURRENT_PERIOD',
+              )
+              return (
+                <div
+                  key={key}
+                  className={`rounded-xl px-3 py-2 font-semibold ${
+                    missing
+                      ? 'bg-budu-50 text-budu-700'
+                      : estimated
+                        ? 'bg-budusky-50 text-budusky-700'
+                        : 'bg-emerald-50 text-emerald-700'
+                  }`}
+                >
+                  {missing ? '✕' : estimated ? '△' : '✓'} {label}
+                  {missing && <span className="sr-only"> {code}</span>}
+                </div>
+              )
+            })}
+          </div>
+        </div>
+
+        {[...(data?.completenessCodes || []), ...(data?.estimateCodes || [])].length > 0 && (
+          <div className="mt-4 space-y-1 rounded-xl border border-amber-100 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800">
+            {[...(data?.completenessCodes || []), ...(data?.estimateCodes || [])].map((code) => (
+              <p key={code}>• {completenessText[code] || code}</p>
+            ))}
+          </div>
+        )}
+
+        {data?.state === 'INCOMPLETE' && (
+          <p className="mt-3 text-xs font-semibold text-amber-700">
+            已知成本仍按事实展示；关键成本缺失时不会猜算经营利润。
+          </p>
+        )}
+
+        {data?.comparison && (
+          <div className="mt-3 rounded-xl bg-canvas px-3.5 py-2.5 text-xs text-ink-secondary">
+            {data.comparison.state === 'COMPARABLE' ? (
+              <>
+                <strong className="text-ink">{comparisonMode === 'year' ? '同比' : '环比'}：</strong>
+                <span className="tabular-nums">
+                  {data.comparison.changeBps == null ? '基期为 0，无法计算百分比' : formatComparisonBps(data.comparison.changeBps)}
+                </span>
+              </>
+            ) : (
+              <>
+                <strong className="text-ink">{comparisonMode === 'year' ? '同比' : '环比'}：</strong>
+                — 数据口径不可比（仅比较两个 EXACT 且门店覆盖一致的期间）
+              </>
+            )}
+          </div>
+        )}
+
+        {(data?.warningCodes || []).length > 0 && (
+          <p className="mt-3 text-xs text-budu-600">
+            检测到 Expense 中可能存在房租/水电/人工类文本，请人工核对重复风险；系统不会自动删除或去重。
+          </p>
+        )}
+      </section>
+
+      {(data?.stores || []).length > 1 && (
+        <section className="card p-4 sm:p-5">
+          <h3 className="text-sm font-bold text-ink">门店利润状态</h3>
+          <p className="mt-1 text-xs text-ink-secondary">仅 EXACT 门店参与利润排名；预估与不完整门店分区展示。</p>
+          {[
+            ['exact', '精确利润排名'],
+            ['estimated', '预估'],
+            ['incomplete', '数据不完整'],
+          ].map(([key, label]) =>
+            (data?.storeGroups?.[key] || []).length > 0 ? (
+              <div key={key} className="mt-4">
+                <p className="text-[11px] font-semibold text-ink-secondary">{label}</p>
+                <div className="mt-2 space-y-2">
+                  {data.storeGroups[key].map((row, index) => (
+                    <div
+                      key={row.storeKey}
+                      className="flex items-center justify-between gap-3 rounded-xl bg-canvas px-3.5 py-2.5 text-xs"
+                    >
+                      <span className="truncate font-semibold text-ink">
+                        {key === 'exact' ? `${index + 1}. ` : ''}
+                        {row.storeName}
+                      </span>
+                      <span className="shrink-0 font-bold tabular-nums text-ink">
+                        {key === 'incomplete'
+                          ? '—'
+                          : formatReportCents(row.exactOperatingProfitCents ?? row.estimatedOperatingProfitCents)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null,
+          )}
+        </section>
+      )}
+
+      {selectedDetail && (
+        <section className="card p-4 sm:p-5">
+          <h3 className="text-sm font-bold text-ink">成本来源与明细</h3>
+          <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {Object.entries(selectedDetail.components || {}).map(([key, component]) => {
+              const labels = {
+                revenue: '营业收入',
+                cogs: '商品销售成本',
+                labor: '人工成本',
+                rent: '房租',
+                utility: '水电',
+                other: '其他经营费用',
+              }
+              return (
+                <div key={key} className="rounded-2xl border border-slate-100 bg-canvas/60 p-3.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <p className="text-xs font-bold text-ink">{labels[key]}</p>
+                    <span className="text-[11px] font-semibold text-ink-tertiary">{component.status}</span>
+                  </div>
+                  <p className="mt-2 text-base font-bold tabular-nums text-ink">
+                    {formatReportCents(component.amountCents)}
+                  </p>
+                  <p className="mt-1 text-[11px] text-ink-secondary">{component.source}</p>
+                  {key === 'labor' && (
+                    <div className="mt-2 text-[11px] leading-5 tabular-nums text-ink-secondary">
+                      工资 {formatReportCents(component.breakdown?.wagesCents)} · 公司社保{' '}
+                      {formatReportCents(component.breakdown?.socialSecurityCents)} · 公积金{' '}
+                      {formatReportCents(component.breakdown?.providentFundCents)} · 其他{' '}
+                      {formatReportCents(component.breakdown?.otherCents)}
+                      {component.confirmedZero && '（已确认 0）'}
+                    </div>
+                  )}
+                  {key === 'rent' && component.months?.[0] && (
+                    <p className="mt-2 text-[11px] text-ink-secondary">
+                      {rentModeText[component.months[0].mode] || '未配置'}
+                      {component.months[0].percentageBasis &&
+                        ` · ${component.months[0].percentageBasis === 'GROSS_SALES' ? '营业额' : '营业收入'}为抽成基数`}
+                    </p>
+                  )}
+                  {key === 'utility' && component.months?.[0] && (
+                    <p className="mt-2 text-[11px] tabular-nums text-ink-secondary">
+                      预计 {formatReportCents(component.months[0].estimatedCents)}
+                      {component.months[0].actualCents != null
+                        ? ` · 实际 ${formatReportCents(component.months[0].actualCents)} · 差异 ${formatReportCents(component.months[0].differenceCents)}`
+                        : ' · 尚无实际值'}
+                    </p>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        </section>
+      )}
+
+      {selectedStore && canManage && (
+        <section className="card p-4 sm:p-5">
+          <h3 className="text-base font-bold text-ink">
+            成本设置 · {allowedStores.find((item) => item.key === selectedStore)?.name}
+          </h3>
+          <p className="mt-1 text-xs text-ink-secondary">按月份追加事实；历史配置不可无痕覆盖。金额均输入整数分。</p>
+          <div className="mt-4 grid gap-4 lg:grid-cols-3">
+            <div className="rounded-2xl border border-slate-100 bg-canvas/60 p-3.5">
+              <p className="text-sm font-bold text-ink">房租版本</p>
+              <select
+                value={rent.mode}
+                onChange={(e) => setRent((v) => ({ ...v, mode: e.target.value }))}
+                className={`${inputClass} mt-3 w-full`}
+              >
+                <option value="FIXED">固定月租</option>
+                <option value="PERCENT">营业抽成</option>
+                <option value="FIXED_PLUS_PERCENT">固定 + 抽成</option>
+                <option value="MAX_FIXED_PERCENT">固定与抽成取高</option>
+              </select>
+              <input
+                aria-label="固定租金分"
+                placeholder="固定金额（分）"
+                value={rent.fixedAmountCents}
+                onChange={(e) => setRent((v) => ({ ...v, fixedAmountCents: e.target.value }))}
+                className={`${inputClass} mt-2 w-full`}
+              />
+              <input
+                aria-label="租金基点"
+                placeholder="抽成基点，如1200=12%"
+                value={rent.percentageBps}
+                onChange={(e) => setRent((v) => ({ ...v, percentageBps: e.target.value }))}
+                className={`${inputClass} mt-2 w-full`}
+              />
+              <select
+                value={rent.percentageBasis}
+                onChange={(e) => setRent((v) => ({ ...v, percentageBasis: e.target.value }))}
+                className={`${inputClass} mt-2 w-full`}
+              >
+                <option value="NET_REVENUE">营业收入</option>
+                <option value="GROSS_SALES">营业额</option>
+              </select>
+              <input
+                type="date"
+                value={rent.effectiveFrom}
+                onChange={(e) => setRent((v) => ({ ...v, effectiveFrom: e.target.value }))}
+                className={`${inputClass} mt-2 w-full`}
+              />
+              <button
+                type="button"
+                disabled={busy}
+                onClick={saveRent}
+                className="btn-primary mt-3 min-h-11 w-full text-xs"
+              >
+                追加房租版本
+              </button>
+            </div>
+
+            <div className="rounded-2xl border border-slate-100 bg-canvas/60 p-3.5">
+              <p className="text-sm font-bold text-ink">{month} 水电</p>
+              <input
+                aria-label="水电预估分"
+                placeholder="预估（分）"
+                value={utility.estimatedCents}
+                onChange={(e) => setUtility((v) => ({ ...v, estimatedCents: e.target.value }))}
+                className={`${inputClass} mt-3 w-full`}
+              />
+              <input
+                aria-label="水电实际分"
+                placeholder="实际（分，可稍后补充）"
+                value={utility.actualCents}
+                onChange={(e) => setUtility((v) => ({ ...v, actualCents: e.target.value }))}
+                className={`${inputClass} mt-2 w-full`}
+              />
+              <button
+                type="button"
+                disabled={busy || settings?.utility?.actualCents != null}
+                onClick={saveUtility}
+                className="btn-primary mt-3 min-h-11 w-full text-xs"
+              >
+                保存水电事实
+              </button>
+            </div>
+
+            <div className="rounded-2xl border border-slate-100 bg-canvas/60 p-3.5">
+              <p className="text-sm font-bold text-ink">{month} 人工附加成本</p>
+              <input
+                aria-label="社保分"
+                placeholder="公司社保（分；0=确认零）"
+                value={labor.social}
+                onChange={(e) => setLabor((v) => ({ ...v, social: e.target.value }))}
+                className={`${inputClass} mt-3 w-full`}
+              />
+              <input
+                aria-label="公积金分"
+                placeholder="公司公积金（分；0=确认零）"
+                value={labor.provident}
+                onChange={(e) => setLabor((v) => ({ ...v, provident: e.target.value }))}
+                className={`${inputClass} mt-2 w-full`}
+              />
+              <input
+                aria-label="其他人工成本分"
+                placeholder="其他人工成本（分）"
+                value={labor.other}
+                onChange={(e) => setLabor((v) => ({ ...v, other: e.target.value }))}
+                className={`${inputClass} mt-2 w-full`}
+              />
+              <button
+                type="button"
+                disabled={busy || Boolean(settings?.labor)}
+                onClick={saveLabor}
+                className="btn-primary mt-3 min-h-11 w-full text-xs"
+              >
+                确认本月人工附加成本
+              </button>
+              <p className="mt-2 text-[11px] text-ink-tertiary">允许空明细确认本月为零；确认后不可覆盖。</p>
+            </div>
+          </div>
+        </section>
+      )}
+
+      <div className="rounded-2xl border border-slate-200/70 bg-canvas px-4 py-3 text-xs text-ink-secondary">
+        旧 Expense 历史与录入能力继续保留，作为“其他费用”事实；不会按自由文本自动重分类。旧 DailyEntry 收入减 Expense 结果不是新经营利润权威。
+      </div>
+
+      <FinancePage currentUser={currentUser} store={store} stores={allowedStores} embedded />
+
+      {busy && <p className="text-xs font-semibold text-ink-tertiary">正在读取经营成本权威…</p>}
+      {error && <p className="rounded-xl bg-budu-50 px-3.5 py-2.5 text-xs font-medium text-budu-700">{error}</p>}
+    </div>
+  )
 }
 
 const metricDefinitions = [
@@ -137,7 +470,7 @@ function coverageStateClass(state) {
 function CoverageBadge({ coverage, onOpen }) {
   if (!coverage || coverage.state === 'COMPLETE') return null
   return (
-    <button type="button" onClick={() => onOpen(coverage)} className={`inline-flex min-h-7 items-center rounded-full border px-2.5 text-[11px] font-bold ${coverageStateClass(coverage.state)}`}>
+    <button type="button" onClick={() => onOpen(coverage)} className={`inline-flex min-h-11 items-center rounded-full border px-3 text-[11px] font-bold ${coverageStateClass(coverage.state)}`}>
       {coverageText(coverage)}
     </button>
   )
@@ -158,7 +491,7 @@ function CoverageSheet({ coverage, storeMap, onClose }) {
         <div className="mx-auto mt-2 h-1 w-10 rounded-full bg-slate-200 sm:hidden" />
         <OverlayHeader className="flex items-center border-b border-slate-100 px-5 py-4">
           <div><h3 className="font-bold text-slate-900">数据覆盖说明</h3><p className="mt-0.5 text-xs text-slate-400">缺少事实不会按 0 计入</p></div>
-          <button type="button" onClick={onClose} className="ml-auto grid h-10 w-10 place-items-center rounded-xl bg-slate-50 text-slate-400" aria-label="关闭"><X className="h-4 w-4" /></button>
+          <button type="button" onClick={onClose} className="ml-auto grid h-11 w-11 place-items-center rounded-xl bg-slate-50 text-ink-secondary" aria-label="关闭"><X className="h-4 w-4" /></button>
         </OverlayHeader>
         <OverlayScrollRegion className="space-y-5 px-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] pt-4">
           <div className={`rounded-2xl border p-4 text-sm font-semibold ${coverageStateClass(coverage.state)}`}>
@@ -353,7 +686,7 @@ function SummaryReport({ data, loading, error, reload, onCoverage }) {
 
 function Pagination({ page, pageSize, total, onChange }) {
   const pages = Math.max(1, Math.ceil(total / pageSize))
-  return <div className="flex items-center justify-between rounded-2xl border border-slate-100 bg-white px-3 py-2 text-xs text-slate-500"><span>共 {total} 条</span><div className="flex items-center gap-2"><button type="button" disabled={page <= 1} onClick={() => onChange(page - 1)} className="grid h-10 w-10 place-items-center rounded-xl border border-slate-200 disabled:opacity-30" aria-label="上一页"><ChevronLeft className="h-4 w-4" /></button><span className="min-w-14 text-center font-bold">{page} / {pages}</span><button type="button" disabled={page >= pages} onClick={() => onChange(page + 1)} className="grid h-10 w-10 place-items-center rounded-xl border border-slate-200 disabled:opacity-30" aria-label="下一页"><ChevronRight className="h-4 w-4" /></button></div></div>
+  return <div className="flex items-center justify-between rounded-2xl border border-slate-100 bg-surface px-3 py-2 text-xs text-ink-secondary"><span>共 {total} 条</span><div className="flex items-center gap-2"><button type="button" disabled={page <= 1} onClick={() => onChange(page - 1)} className="grid h-11 w-11 place-items-center rounded-xl border border-slate-200 disabled:opacity-30" aria-label="上一页"><ChevronLeft className="h-4 w-4" /></button><span className="min-w-14 text-center font-bold tabular-nums">{page} / {pages}</span><button type="button" disabled={page >= pages} onClick={() => onChange(page + 1)} className="grid h-11 w-11 place-items-center rounded-xl border border-slate-200 disabled:opacity-30" aria-label="下一页"><ChevronRight className="h-4 w-4" /></button></div></div>
 }
 
 function OrdersReport({ data, loading, error, reload, storeMap, page, onPage, onCoverage, onDetail }) {
@@ -376,7 +709,7 @@ function ProductDetailSheet({ product, onClose }) {
         <div className="mx-auto mt-2 h-1 w-10 rounded-full bg-slate-200 sm:hidden" />
         <OverlayHeader className="flex items-center border-b border-slate-100 px-5 py-4">
           <div className="min-w-0"><h3 className="truncate font-bold text-slate-900">{product.productName}</h3><p className="mt-0.5 font-mono text-[11px] text-slate-400">{product.sku || '无 SKU'}</p></div>
-          <button type="button" onClick={onClose} className="ml-auto grid h-10 w-10 place-items-center rounded-xl bg-slate-50 text-slate-400" aria-label="关闭"><X className="h-4 w-4" /></button>
+          <button type="button" onClick={onClose} className="ml-auto grid h-11 w-11 place-items-center rounded-xl bg-slate-50 text-ink-secondary" aria-label="关闭"><X className="h-4 w-4" /></button>
         </OverlayHeader>
         <OverlayScrollRegion className="grid grid-cols-2 gap-3 px-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] pt-4 sm:px-5">
           {productFields.map(([label, valueKey, shareKey, money]) => <div key={valueKey} className="rounded-2xl bg-slate-50 p-3"><p className="text-[11px] font-semibold text-slate-400">{label}</p><p className="mt-1 text-sm font-black tabular-nums text-slate-800">{money ? formatReportCents(product[valueKey]) : formatReportInteger(product[valueKey])}</p><p className="mt-1 text-[10px] text-slate-400">占比 {formatReportBps(product[shareKey])}</p></div>)}
@@ -474,14 +807,14 @@ export default function ReportCenterPage({ currentUser, onBack, onNavigate }) {
   return (
     <div className="space-y-4 sm:space-y-5" data-testid="report-center-page">
       <header className="flex flex-wrap items-center gap-3">
-        <button type="button" onClick={onBack} className="grid h-11 w-11 place-items-center rounded-xl border border-slate-200 bg-white text-slate-500 shadow-sm" aria-label="返回首页"><ArrowLeft className="h-5 w-5" /></button>
-        <div><h2 className="text-xl font-black text-slate-900">报表中心</h2><p className="mt-0.5 text-xs text-slate-400">经营事实、订单与商品数据统一查看</p></div>
-        <button type="button" disabled className="ml-auto hidden min-h-10 items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-400 sm:flex" title="完整筛选导出将在后续 Gate 开放"><FileSpreadsheet className="h-4 w-4" />导出待开放</button>
+        <button type="button" onClick={onBack} className="grid h-11 w-11 place-items-center rounded-xl border border-slate-200/80 bg-surface text-ink-secondary shadow-subtle hover:border-slate-300 hover:text-ink" aria-label="返回首页"><ArrowLeft className="h-5 w-5" /></button>
+        <div><h2 className="text-xl font-bold tracking-apple-snug text-ink">报表中心</h2><p className="mt-0.5 text-xs text-ink-secondary">经营事实、订单与商品数据统一查看</p></div>
+        <button type="button" disabled className="ml-auto hidden min-h-11 items-center gap-2 rounded-xl border border-slate-200/80 bg-surface px-3.5 text-xs font-semibold text-ink-tertiary sm:flex" title="完整筛选导出将在后续 Gate 开放"><FileSpreadsheet className="h-4 w-4" />导出待开放</button>
       </header>
 
-      <nav className="flex gap-2 overflow-x-auto pb-1" aria-label="核心报表">{REPORT_TABS.map((item) => <button type="button" key={item.key} disabled={!canSales} onClick={() => setTab(item.key)} className={`min-h-11 shrink-0 rounded-xl px-4 text-sm font-bold transition ${tab === item.key ? 'bg-budu-600 text-white shadow-sm' : 'border border-slate-200 bg-white text-slate-600'} disabled:opacity-40`}>{item.label}</button>)}</nav>
+      <nav className="no-scrollbar flex gap-2 overflow-x-auto pb-1" aria-label="核心报表">{REPORT_TABS.map((item) => <button type="button" key={item.key} disabled={!canSales} onClick={() => setTab(item.key)} className={`min-h-11 shrink-0 rounded-full px-4 text-sm font-semibold transition ${tab === item.key ? 'bg-budu-500 text-white shadow-sm' : 'border border-slate-200/80 bg-surface text-ink-secondary hover:border-slate-300 hover:text-ink'} disabled:opacity-40`}>{item.label}</button>)}</nav>
 
-      <section className="rounded-2xl border border-slate-100 bg-white p-3 shadow-sm"><p className="px-1 text-[11px] font-bold text-slate-400">现有经营报表</p><div className="mt-2 flex gap-2 overflow-x-auto">{legacy.map((item) => { const Icon = item.icon; return <button type="button" key={item.key} onClick={() => item.key === 'profit' ? setTab('profit') : onNavigate(item.key)} className={`flex min-h-10 shrink-0 items-center gap-2 rounded-xl px-3 text-xs font-bold ${tab === item.key ? 'bg-slate-800 text-white' : 'bg-slate-50 text-slate-600'}`}><Icon className="h-3.5 w-3.5" />{item.label}</button> })}</div></section>
+      <section className="card p-3 sm:p-3.5"><p className="px-1 text-[11px] font-semibold text-ink-secondary">现有经营报表</p><div className="no-scrollbar mt-2 flex gap-2 overflow-x-auto">{legacy.map((item) => { const Icon = item.icon; return <button type="button" key={item.key} onClick={() => item.key === 'profit' ? setTab('profit') : onNavigate(item.key)} className={`flex min-h-11 shrink-0 items-center gap-2 rounded-xl px-3.5 text-xs font-semibold transition ${tab === item.key ? 'bg-ink text-white shadow-sm' : 'bg-canvas text-ink-secondary hover:bg-slate-200/60 hover:text-ink'}`}><Icon className="h-3.5 w-3.5" />{item.label}</button> })}</div></section>
 
       {!canSales && tab !== 'profit' && <div className="rounded-2xl border border-amber-200 bg-amber-50 p-5 text-sm text-amber-800">当前账号未开通销售报表查看权限。</div>}
 

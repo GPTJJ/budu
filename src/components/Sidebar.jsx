@@ -17,6 +17,7 @@ import {
 import { t } from '../utils/text'
 import AccountMenu from './AccountMenu'
 import BrandSlot from './BrandSlot'
+import BuduWordmark, { BuduBrandText } from './brand/BuduWordmark'
 import { APP_VERSION } from '../version'
 import { MODULE_KEYS, SWEET_CARD_CAPABILITIES, hasModuleAccess, hasPageAccess, hasSweetCardCapability, isSuperUser } from '../../shared/accountPermissions'
 
@@ -94,7 +95,7 @@ export default function Sidebar({ open, onClose, view, onNavigate, user, onUserC
   return (
     <aside
       data-pull-to-refresh-ignore="true"
-      className={`fixed inset-y-0 left-0 z-50 flex w-64 shrink-0 flex-col border-r border-slate-200/70 bg-white/95 backdrop-blur transition-transform duration-300 lg:sticky lg:top-0 lg:z-30 lg:h-screen lg:translate-x-0 lg:bg-white ${
+      className={`fixed inset-y-0 left-0 z-50 flex w-64 shrink-0 flex-col border-r border-slate-200/70 bg-surface/95 backdrop-blur-xl transition-transform duration-300 lg:sticky lg:top-0 lg:z-30 lg:h-screen lg:translate-x-0 lg:bg-surface ${
         open ? 'translate-x-0' : '-translate-x-full'
       }`}
       style={{ paddingTop: 'env(safe-area-inset-top)', paddingBottom: 'env(safe-area-inset-bottom)' }}
@@ -106,7 +107,7 @@ export default function Sidebar({ open, onClose, view, onNavigate, user, onUserC
 
       {/* 菜单（移动端内容超出时可滚动，底部渐变提示可继续滑动） */}
       <nav className="relative flex-1 space-y-1.5 overflow-y-auto overscroll-y-contain px-4">
-        <p className="px-3 pb-2 text-[11px] font-semibold uppercase tracking-widest text-slate-400">
+        <p className="px-3 pb-2 text-[11px] font-semibold uppercase tracking-widest text-ink-tertiary">
           {t('运营管理')}
         </p>
         {visibleMenus.map((item) => {
@@ -121,17 +122,17 @@ export default function Sidebar({ open, onClose, view, onNavigate, user, onUserC
               <div key={item.key}>
                 <button
                   onClick={() => toggleExpand(item.key)}
-                  className={`group flex min-h-10 w-full items-center gap-3 rounded-2xl px-3.5 py-2 text-sm font-medium transition lg:min-h-11 lg:py-2.5 ${
+                  className={`group flex min-h-11 w-full items-center gap-3 rounded-2xl px-3.5 py-2.5 text-sm font-medium transition ${
                     active
                       ? 'bg-budu-50 text-budu-700'
-                      : 'text-slate-500 hover:bg-slate-100 hover:text-slate-900'
+                      : 'text-ink-secondary hover:bg-slate-100 hover:text-ink'
                   }`}
                 >
-                  <Icon className={`h-[18px] w-[18px] ${active ? 'text-budu-600' : 'text-slate-400 group-hover:text-budu-500'}`} />
-                  {t(item.label)}
+                  <Icon className={`h-[18px] w-[18px] ${active ? 'text-budu-600' : 'text-ink-tertiary group-hover:text-budu-600'}`} />
+                  <BuduBrandText text={t(item.label)} height={11} wordmarkClassName={active ? 'text-budu-700' : 'text-ink'} />
                   <ChevronDown
                     className={`ml-auto h-4 w-4 transition-transform duration-200 ${
-                      active ? 'text-budu-600' : 'text-slate-300'
+                      active ? 'text-budu-600' : 'text-ink-tertiary'
                     } ${openSub ? 'rotate-180' : ''}`}
                   />
                 </button>
@@ -147,9 +148,9 @@ export default function Sidebar({ open, onClose, view, onNavigate, user, onUserC
                             key={sub.key}
                             href={sub.href}
                             onClick={() => onClose()}
-                            className="flex min-h-10 w-full items-center gap-2.5 rounded-xl px-3 py-1.5 text-[13px] font-medium text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 lg:min-h-11 lg:py-2"
+                            className="flex min-h-11 w-full items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] font-medium text-ink-secondary transition hover:bg-slate-100 hover:text-ink"
                           >
-                            <span className="text-[9px] text-slate-300">●</span>
+                            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-slate-300" aria-hidden="true" />
                             {t(sub.label)}
                           </a>
                         )
@@ -158,13 +159,13 @@ export default function Sidebar({ open, onClose, view, onNavigate, user, onUserC
                         <button
                           key={sub.key}
                           onClick={() => handleNavigate(sub.key)}
-                          className={`flex min-h-10 w-full items-center gap-2.5 rounded-xl px-3 py-1.5 text-[13px] font-medium transition lg:min-h-11 lg:py-2 ${
+                          className={`flex min-h-11 w-full items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] font-medium transition ${
                             subActive
                               ? 'bg-budu-50 text-budu-700'
-                              : 'text-slate-500 hover:bg-slate-100 hover:text-slate-900'
+                              : 'text-ink-secondary hover:bg-slate-100 hover:text-ink'
                           }`}
                         >
-                          <span className={`text-[9px] ${subActive ? 'text-budu-500' : 'text-slate-300'}`}>●</span>
+                          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${subActive ? 'bg-budu-500' : 'bg-slate-300'}`} aria-hidden="true" />
                           {t(sub.label)}
                           {subActive && <span className="ml-auto h-1.5 w-1.5 rounded-full bg-budu-500" />}
                         </button>
@@ -180,14 +181,14 @@ export default function Sidebar({ open, onClose, view, onNavigate, user, onUserC
             <button
               key={item.key}
               onClick={() => handleNavigate(item.key)}
-              className={`group flex min-h-10 w-full items-center gap-3 rounded-2xl px-3.5 py-2 text-sm font-medium transition lg:min-h-11 lg:py-2.5 ${
+              className={`group flex min-h-11 w-full items-center gap-3 rounded-2xl px-3.5 py-2.5 text-sm font-medium transition ${
                 active
-                      ? 'bg-budu-50 text-budu-700'
-                      : 'text-slate-500 hover:bg-slate-100 hover:text-slate-900'
+                  ? 'bg-budu-50 text-budu-700'
+                  : 'text-ink-secondary hover:bg-slate-100 hover:text-ink'
               }`}
             >
-              <Icon className={`h-[18px] w-[18px] ${active ? 'text-budu-600' : 'text-slate-400 group-hover:text-budu-500'}`} />
-              {t(item.label)}
+              <Icon className={`h-[18px] w-[18px] ${active ? 'text-budu-600' : 'text-ink-tertiary group-hover:text-budu-600'}`} />
+              <BuduBrandText text={t(item.label)} height={11} wordmarkClassName={active ? 'text-budu-700' : 'text-ink'} />
               {active && <span className="ml-auto h-1.5 w-1.5 rounded-full bg-budu-500" />}
             </button>
           )
@@ -205,8 +206,9 @@ export default function Sidebar({ open, onClose, view, onNavigate, user, onUserC
             variant="sidebar"
           />
         </div>
-        <p className="mt-3 text-center text-[10px] font-medium tracking-[0.18em] text-slate-300">
-          budu Operating System {APP_VERSION}
+        <p className="mt-3 flex items-baseline justify-center gap-1 text-[11px] font-medium tracking-wide text-ink-tertiary">
+          <BuduWordmark height={9} className="inline-block text-ink-secondary" />
+          <span>Operating System {APP_VERSION}</span>
         </p>
       </div>
     </aside>

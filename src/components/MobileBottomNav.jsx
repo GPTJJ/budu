@@ -34,8 +34,8 @@ export default function MobileBottomNav({ view, user, onNavigate, onMore }) {
               key={item.key}
               type="button"
               onClick={() => onNavigate(item.key)}
-              className={`mobile-liquid-nav__item relative flex min-h-14 flex-col items-center justify-center gap-0.5 rounded-[1.2rem] text-[10px] font-semibold transition active:scale-95 ${
-                active ? 'text-budu-700' : 'text-slate-500'
+              className={`budu-press mobile-liquid-nav__item relative flex min-h-14 flex-col items-center justify-center gap-0.5 rounded-[1.2rem] text-[11px] font-semibold ${
+                active ? 'text-budu-700' : 'text-ink-secondary'
               }`}
               aria-current={active ? 'page' : undefined}
             >
@@ -48,8 +48,8 @@ export default function MobileBottomNav({ view, user, onNavigate, onMore }) {
         <button
           type="button"
           onClick={onMore}
-          className={`mobile-liquid-nav__item relative flex min-h-14 flex-col items-center justify-center gap-0.5 rounded-[1.2rem] text-[10px] font-semibold transition active:scale-95 ${
-            quickKeys.has(view) ? 'text-slate-500' : 'text-budu-700'
+          className={`budu-press mobile-liquid-nav__item relative flex min-h-14 flex-col items-center justify-center gap-0.5 rounded-[1.2rem] text-[11px] font-semibold ${
+            quickKeys.has(view) ? 'text-ink-secondary' : 'text-budu-700'
           }`}
           aria-label={t('打开全部功能')}
         >

@@ -669,7 +669,7 @@ export default function StoreEntryPage({ user, onBack, onNavigate, registerNavig
           {dirty && <span data-testid="daily-entry-dirty" className="rounded-lg bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-600">有未确认修改</span>}
           {confirmed && <span className="rounded-lg bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-600">已确认{overview?.entry?.confirmedBy ? ` · ${overview.entry.confirmedBy}` : ''}</span>}
           {onNavigate && hasModuleAccess(user, MODULE_KEYS.INVENTORY_DAILY_COUNT) && (
-            <button type="button" onClick={() => onNavigate('inventory-daily-count')} className="inline-flex min-h-10 items-center gap-1.5 rounded-xl border border-budu-200 bg-budu-50 px-3 py-2 text-xs font-semibold text-budu-700 transition hover:bg-budu-100">
+            <button type="button" onClick={() => onNavigate('inventory-daily-count')} className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-budu-200 bg-budu-50 px-3 py-2 text-xs font-semibold text-budu-700 transition hover:bg-budu-100">
               <ClipboardCheck className="h-4 w-4" />{t('去每日盘点')}
             </button>
           )}
@@ -806,7 +806,7 @@ export default function StoreEntryPage({ user, onBack, onNavigate, registerNavig
                       onChange={(event) => updateActualHours(row.staffId, event.target.value)}
                       disabled={!canEditStaff || row.payableHoursSource === 'LEGACY_PAYROLL_HOURS'}
                       placeholder="待填写"
-                      className={`${inputCls} mt-1 h-10 min-w-0`}
+                      className={`${inputCls} mt-1 h-11 min-w-0`}
                     />
                   </label>
                 </div>
@@ -892,7 +892,7 @@ export default function StoreEntryPage({ user, onBack, onNavigate, registerNavig
               const status = LEDGER_STATUS[row.status] || LEDGER_STATUS.draft
               const complete = row.completeness?.status === 'COMPLETE'
               return (
-                <article key={row.id} data-testid={`ledger-card-${row.date}`} className="min-w-0 rounded-2xl border border-slate-100 bg-white p-4 shadow-[0_8px_30px_rgba(15,23,42,0.04)]">
+                <article key={row.id} data-testid={`ledger-card-${row.date}`} className="min-w-0 rounded-2xl border border-slate-100 bg-surface p-4 shadow-card">
                   <div className="flex min-w-0 items-start justify-between gap-3">
                     <div className="min-w-0">
                       <p className="truncate text-sm font-black text-slate-800">{row.date}</p>
@@ -935,7 +935,7 @@ export default function StoreEntryPage({ user, onBack, onNavigate, registerNavig
         )}
       </section>
 
-      <p className="text-center text-[11px] text-slate-300">
+      <p className="text-center text-[11px] text-ink-tertiary">
         {t('营业数据以门店来源为准（POS 自动同步 / 人工录入）；值班与工时以每日实际确认为准，用于工资与人效计算')}
       </p>
       </>)}

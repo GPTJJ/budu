@@ -3,6 +3,7 @@ import { ArrowLeft, MapPin, Menu, ChevronDown, Eye, EyeOff, RefreshCw } from 'lu
 import { allStores } from '../utils/selectors'
 import CalendarPicker from './CalendarPicker'
 import NotificationBell from './NotificationBell'
+import { BuduBrandText } from './brand/BuduWordmark'
 import { t } from '../utils/text'
 import { usePrivacyMode } from '../visibility'
 
@@ -14,7 +15,7 @@ function PrivacyToggleButton({ variant = 'mobile' }) {
       ? t('防窥已开启，点击显示金额（Shift+H）')
       : t('明文显示中，点击开启防窥（Shift+H）')
 
-  const sizeClass = variant === 'desktop' ? 'hidden h-11 min-w-11 px-2.5 md:inline-flex' : 'inline-flex h-10 min-w-10 px-2 md:hidden'
+  const sizeClass = variant === 'desktop' ? 'hidden h-11 min-w-11 px-2.5 md:inline-flex' : 'inline-flex h-11 min-w-11 px-2 md:hidden'
 
   return (
     <button
@@ -27,17 +28,17 @@ function PrivacyToggleButton({ variant = 'mobile' }) {
       aria-pressed={!effectivePrivacy}
       aria-label={label}
       title={label}
-      className={`${sizeClass} shrink-0 items-center justify-center gap-1 rounded-lg border shadow-sm transition ${
+      className={`${sizeClass} shrink-0 items-center justify-center gap-1 rounded-xl border shadow-subtle transition ${
         isLockedByRole
-          ? 'cursor-not-allowed border-slate-200/70 bg-slate-50 text-slate-300'
+          ? 'cursor-not-allowed border-slate-200/70 bg-slate-50 text-ink-tertiary'
           : effectivePrivacy
-            ? 'border-slate-200/70 bg-white/80 text-slate-500 hover:border-budu-300 hover:text-budu-500'
+            ? 'border-slate-200/80 bg-surface text-ink-secondary hover:border-budu-300 hover:text-budu-600'
             : 'border-budu-200 bg-budu-50 text-budu-600 hover:border-budu-300 hover:bg-budu-100/70'
       }`}
     >
       {effectivePrivacy ? <EyeOff className="h-4 w-4 shrink-0" /> : <Eye className="h-4 w-4 shrink-0" />}
       {!effectivePrivacy && autoLockRemainingSec > 0 && (
-        <span className="text-[10px] font-bold tabular-nums leading-none text-budu-600">
+        <span className="text-[11px] font-bold tabular-nums leading-none text-budu-600">
           {autoLockRemainingSec}s
         </span>
       )}
@@ -85,7 +86,7 @@ export default function Header({
 
   return (
     <header
-      className="sticky top-0 z-20 border-b border-slate-200/70 bg-canvas/88 backdrop-blur-xl"
+      className="glass-surface sticky top-0 z-20 border-b border-slate-200/60"
       style={{ paddingTop: 'env(safe-area-inset-top)' }}
     >
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:gap-3 sm:px-5 sm:py-4 lg:px-8">
@@ -94,7 +95,7 @@ export default function Header({
           {onBack ? (
             <button
               onClick={onBack}
-              className="grid h-10 w-10 shrink-0 place-items-center rounded-full text-budu-600 transition hover:bg-white/80 lg:hidden"
+              className="grid h-11 w-11 shrink-0 place-items-center rounded-full text-budu-600 transition hover:bg-surface/90 lg:hidden"
               aria-label={t('返回首页')}
             >
               <ArrowLeft className="h-5 w-5" />
@@ -102,18 +103,18 @@ export default function Header({
           ) : (
             <button
               onClick={onMenuClick}
-              className="hidden h-10 w-10 shrink-0 place-items-center rounded-lg border border-slate-200/70 bg-white/80 text-slate-500 shadow-sm sm:grid lg:hidden"
+              className="hidden h-11 w-11 shrink-0 place-items-center rounded-xl border border-slate-200/80 bg-surface text-ink-secondary shadow-subtle sm:grid lg:hidden"
               aria-label={t('打开菜单')}
             >
               <Menu className="h-5 w-5" />
             </button>
           )}
           <div className="min-w-0">
-            <h1 className="truncate text-[17px] font-semibold text-slate-900 sm:text-lg lg:text-xl">
-              {title ? t(title) : t(greetingKey, { name })}
+            <h1 className="truncate text-[17px] font-semibold tracking-apple-snug text-ink sm:text-lg lg:text-xl">
+              {title ? <BuduBrandText text={t(title)} height={14} wordmarkClassName="text-ink" /> : t(greetingKey, { name })}
             </h1>
             {!title && (
-              <p className="mt-0.5 hidden truncate text-[13px] text-slate-400 sm:block">
+              <p className="mt-0.5 hidden truncate text-[13px] text-ink-secondary sm:block">
                 {t('欢迎回来，今天也要元气满满地经营每一家门店！')}
               </p>
             )}
@@ -124,7 +125,7 @@ export default function Header({
 
         <button
           onClick={onRefresh}
-          className="grid h-10 w-10 shrink-0 place-items-center rounded-lg border border-slate-200/70 bg-white/80 text-slate-500 shadow-sm transition hover:border-budu-300 hover:text-budu-500 md:hidden"
+          className="grid h-11 w-11 shrink-0 place-items-center rounded-xl border border-slate-200/80 bg-surface text-ink-secondary shadow-subtle transition hover:border-budu-300 hover:text-budu-600 md:hidden"
           aria-label={t('刷新当前界面')}
           title={t('刷新当前界面')}
         >
@@ -152,12 +153,12 @@ export default function Header({
               />
 
               {/* 门店选择 */}
-              <label data-testid="overview-store-picker" className="flex w-full min-w-0 items-center gap-2 rounded-lg border border-slate-200/70 bg-white/80 px-3 py-2 text-sm shadow-sm transition hover:border-slate-300 md:w-auto md:shrink-0">
-                <MapPin className="h-4 w-4 text-budu-500" />
+              <label data-testid="overview-store-picker" className="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-xl border border-slate-200/80 bg-surface px-3 py-2 text-sm shadow-subtle transition hover:border-slate-300 md:w-auto md:shrink-0">
+                <MapPin className="h-4 w-4 text-budu-600" />
                 <select
                   value={store}
                   onChange={(e) => onStoreChange(e.target.value)}
-                  className="min-w-0 flex-1 cursor-pointer appearance-none bg-transparent pr-1 text-sm font-semibold text-slate-600 outline-none md:max-w-[160px]"
+                  className="min-w-0 flex-1 cursor-pointer appearance-none bg-transparent pr-1 text-sm font-semibold text-ink outline-none md:max-w-[160px]"
                 >
                   {(user?.role === 'developer' || user?.role === 'public' || user?.role === 'finance' || user?.role === 'admin') && (
                     <option value="all">{t('全部门店')}</option>
@@ -168,7 +169,7 @@ export default function Header({
                     </option>
                   ))}
                 </select>
-                <ChevronDown className="h-3.5 w-3.5 text-slate-300" />
+                <ChevronDown className="h-3.5 w-3.5 text-ink-tertiary" />
               </label>
             </>
           )}

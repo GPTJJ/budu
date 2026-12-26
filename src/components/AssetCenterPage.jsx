@@ -6,6 +6,7 @@ import {
 import { api } from '../utils/api'
 import { t } from '../utils/text'
 import { downloadFile as downloadFileAsset } from '../utils/downloadFile'
+import BuduWordmark from './brand/BuduWordmark'
 
 const STATUS_META = {
   normal: { label: '正常', cls: 'bg-emerald-50 text-emerald-600' },
@@ -208,8 +209,8 @@ export default function AssetCenterPage({ user, onBack }) {
         <div className="flex flex-wrap items-center gap-3">
           <button onClick={onBack} className="btn-secondary px-3 py-2" aria-label="返回"><ArrowLeft className="h-4 w-4" />返回</button>
           <div>
-            <h2 className="text-xl font-bold">budu档案馆</h2>
-            <p className="mt-0.5 text-[13px] text-slate-400">企业级文档中心 · 证照/资料/合同统一管理</p>
+            <h2 className="flex items-baseline gap-1 text-xl font-bold text-ink"><BuduWordmark height={15} className="text-ink" /><span>档案馆</span></h2>
+            <p className="mt-0.5 text-[13px] text-ink-secondary">企业级文档中心 · 证照/资料/合同统一管理</p>
           </div>
           <div className="ml-auto flex flex-wrap items-center gap-2">
             {isDeveloper && (

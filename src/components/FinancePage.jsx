@@ -130,11 +130,11 @@ export default function FinancePage({ currentUser, onBack, embedded = false, sto
           {t('返回首页')}
         </button>}
         <div>
-          <h2 className="flex items-center gap-2 text-xl font-bold text-slate-800">
-            <Wallet className="h-5 w-5 text-budu-500" />
+          <h2 className="flex items-center gap-2 text-xl font-bold tracking-apple-snug text-ink">
+            <Wallet className="h-5 w-5 text-budu-600" />
             {t(embedded ? '经营利润（历史能力）' : '财务利润')}
           </h2>
-          <p className="mt-0.5 text-[13px] text-slate-400">{t('录入费用，按门店计算日/月利润并导出报表')}</p>
+          <p className="mt-0.5 text-[13px] text-ink-secondary">{t('录入费用，按门店计算日/月利润并导出报表')}</p>
         </div>
         <div className="ml-auto flex flex-wrap items-center gap-2">
           <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} className={inputCls} />
@@ -150,7 +150,7 @@ export default function FinancePage({ currentUser, onBack, embedded = false, sto
           )}
           <button
             onClick={() => downloadCsv(`/api/v2/export/profit?month=${month}${activeStore && activeStore !== 'all' ? `&store=${encodeURIComponent(activeStore)}` : ''}`)}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-budu-50 px-3 py-2 text-xs font-semibold text-budu-600 transition hover:bg-budu-100"
+            className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-budu-50 px-3.5 text-xs font-semibold text-budu-700 transition hover:bg-budu-100"
           >
             <Download className="h-3.5 w-3.5" />
             {t('导出利润')}
@@ -197,7 +197,7 @@ export default function FinancePage({ currentUser, onBack, embedded = false, sto
           </select>
           <input type="number" step="0.01" min="0" value={form.amount} onChange={(e) => setForm((s) => ({ ...s, amount: e.target.value }))} placeholder={t('金额（元）')} className={inputCls} />
           <input value={form.note} onChange={(e) => setForm((s) => ({ ...s, note: e.target.value }))} placeholder={t('备注（选填）')} className={`${inputCls} md:col-span-2`} />
-          <button onClick={submit} className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-budu-500 px-4 py-2.5 text-sm font-semibold text-white">
+          <button onClick={submit} className="btn-primary inline-flex min-h-11 items-center justify-center gap-1.5 px-4 text-sm font-semibold">
             <Plus className="h-4 w-4" />
             {t('录入费用')}
           </button>
@@ -215,19 +215,19 @@ export default function FinancePage({ currentUser, onBack, embedded = false, sto
           <div className="divide-y divide-slate-50">
             {profit.monthly.map((r, i) => (
               <div key={r.storeKey} className="flex items-center gap-3 px-5 py-3">
-                <span className={`grid h-6 w-6 place-items-center rounded-lg text-[11px] font-bold text-white ${i === 0 ? 'bg-amber-400' : i === 1 ? 'bg-slate-300' : i === 2 ? 'bg-orange-400' : 'bg-slate-100 text-slate-400'}`}>
+                <span className={`grid h-6 w-6 place-items-center rounded-lg text-[11px] font-bold ${i === 0 ? 'bg-amber-400 text-ink' : i === 1 ? 'bg-budusky-200 text-budusky-900' : i === 2 ? 'bg-orange-200 text-orange-900' : 'bg-slate-100 text-ink-secondary'}`}>
                   {i + 1}
                 </span>
                 <div className="min-w-0 flex-1">
-                  <p className="text-sm font-semibold text-slate-700">{storeName(r.storeKey)}</p>
-                  <p className="text-[11px] text-slate-400">
+                  <p className="text-sm font-semibold text-ink">{storeName(r.storeKey)}</p>
+                  <p className="text-[11px] tabular-nums text-ink-secondary">
                     {t('收入 ¥{a} · 费用 ¥{b}', { a: yuan(r.incCents), b: yuan(r.expenseCents) })}
                   </p>
                 </div>
-                <span className={`text-sm font-bold ${Number(r.profitCents) >= 0 ? 'text-emerald-600' : 'text-rose-500'}`}>¥{yuan(r.profitCents)}</span>
+                <span className={`text-sm font-bold tabular-nums ${Number(r.profitCents) >= 0 ? 'text-emerald-700' : 'text-budu-600'}`}>¥{yuan(r.profitCents)}</span>
               </div>
             ))}
-            {profit.monthly.length === 0 && <p className="grid place-items-center py-10 text-xs text-slate-300">{t('暂无利润数据')}</p>}
+            {profit.monthly.length === 0 && <p className="grid place-items-center py-10 text-xs text-ink-tertiary">{t('暂无利润数据')}</p>}
           </div>
         </div>
 
@@ -245,13 +245,13 @@ export default function FinancePage({ currentUser, onBack, embedded = false, sto
                   </p>
                   {r.note && <p className="mt-0.5 text-[11px] text-slate-400">{r.note}</p>}
                 </div>
-                <span className="text-sm font-bold text-rose-500">¥{yuan(r.amountCents)}</span>
-                {canManage && <button onClick={() => remove(r.id)} className="rounded-lg p-1.5 text-slate-300 transition hover:bg-rose-50 hover:text-rose-500" aria-label={t('删除')}>
+                <span className="text-sm font-bold tabular-nums text-budu-600">¥{yuan(r.amountCents)}</span>
+                {canManage && <button onClick={() => remove(r.id)} className="grid h-11 w-11 shrink-0 place-items-center rounded-xl text-ink-secondary transition hover:bg-budu-50 hover:text-budu-600" aria-label={t('删除')}>
                   <Trash2 className="h-4 w-4" />
                 </button>}
               </div>
             ))}
-            {expenses.length === 0 && <p className="grid place-items-center py-10 text-xs text-slate-300">{t('本月暂无费用记录')}</p>}
+            {expenses.length === 0 && <p className="grid place-items-center py-10 text-xs text-ink-tertiary">{t('本月暂无费用记录')}</p>}
           </div>
         </div>
       </div>

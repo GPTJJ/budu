@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Check, Loader2, LockKeyhole, Mail, MapPin, PackageCheck, ReceiptText, ShieldCheck } from 'lucide-react'
 import { customerRequestTokenFromLocation, publicCustomerRequestApi } from '../utils/customerRequestApi'
 import { storeName } from '../utils/selectors'
+import BuduWordmark from './brand/BuduWordmark'
 
 const fieldClass = 'input min-h-12 w-full text-base'
 const money = (cents) => (Number(cents || 0) / 100).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
@@ -76,11 +77,11 @@ export default function CustomerRequestPage() {
     <main className="min-h-dvh bg-gradient-to-b from-budu-50/80 via-white to-slate-50 px-3 py-[max(1rem,env(safe-area-inset-top))] sm:px-5 sm:py-8">
       <div className="mx-auto w-full max-w-lg">
         <header className="mb-5 px-1 text-center">
-          <p className="text-2xl font-black tracking-[0.18em] text-budu-600">budu</p>
+          <BuduWordmark height={24} className="mx-auto text-ink" />
           {!loading && request && !submitted && (
             <>
-              <h1 className="mt-3 text-2xl font-bold text-slate-900">{isInvoice ? '开票信息填写' : '邮寄信息填写'}</h1>
-              <p className="mt-2 text-sm leading-6 text-slate-500">请填写本次服务所需资料，提交后将直接发送至 budu 工作人员。</p>
+              <h1 className="mt-3 text-2xl font-bold text-ink">{isInvoice ? '开票信息填写' : '邮寄信息填写'}</h1>
+              <p className="mt-2 text-sm leading-6 text-ink-secondary">请填写本次服务所需资料，提交后将直接发送至工作人员。</p>
             </>
           )}
         </header>

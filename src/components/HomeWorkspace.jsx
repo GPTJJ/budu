@@ -66,6 +66,7 @@ import {
 import { storeVisibleInOperatingPeriod } from '../utils/storeOperations'
 import { t } from '../utils/text'
 import { usePrivacyMode, usePublicMode, useStorePrivacy } from '../visibility'
+import { BuduBrandText } from './brand/BuduWordmark'
 
 const SUPER_ROLES = new Set(['developer', 'finance', 'admin'])
 
@@ -109,7 +110,7 @@ const WORKBENCH_GROUPS = [
         key: 'inventory',
         label: '库存调拨',
         icon: Warehouse,
-        tone: 'bg-amber-50 text-amber-600',
+        tone: 'bg-budusky-50 text-budusky-700',
         groupKeys: [MODULE_KEYS.INVENTORY_DAILY_COUNT, MODULE_KEYS.INVENTORY_TRANSFER, MODULE_KEYS.INVENTORY_PURCHASE],
         subs: [
           { key: 'inventory-daily-count', label: '每日盘点' },
@@ -121,7 +122,7 @@ const WORKBENCH_GROUPS = [
         key: 'staff',
         label: '人员管理',
         icon: Users,
-        tone: 'bg-sky-50 text-sky-600',
+        tone: 'bg-budusky-100/70 text-budusky-700',
         groupKeys: [MODULE_KEYS.STAFF, MODULE_KEYS.STAFF_PAYROLL, MODULE_KEYS.EMPLOYEE_PROFILE],
         subs: [
           { key: 'staff', label: '雇员' },
@@ -151,7 +152,7 @@ const WORKBENCH_GROUPS = [
         key: 'sweet-card',
         label: 'budu 甜意卡',
         icon: Gift,
-        tone: 'bg-pink-50 text-budu-600',
+        tone: 'bg-budu-50 text-budu-600',
       },
       {
         key: 'partner-management',
@@ -281,7 +282,7 @@ function resolveWorkbenchItem(item, user) {
 function MiniTrend({ values, hidden }) {
   if (hidden) return <div className="h-11 rounded-xl bg-slate-50" />
   if (!values || values.length === 0) {
-    return <div className="grid h-11 place-items-center text-[11px] text-slate-300">暂无趋势数据</div>
+    return <div className="grid h-11 place-items-center text-[11px] text-ink-tertiary">暂无趋势数据</div>
   }
   const width = 320
   const height = 44
@@ -299,15 +300,15 @@ function MiniTrend({ values, hidden }) {
     <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" className="h-11 w-full" aria-label="营业趋势">
       <defs>
         <linearGradient id="home-revenue-gradient" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="#BC4F7E" stopOpacity="0.24" />
-          <stop offset="100%" stopColor="#BC4F7E" stopOpacity="0" />
+          <stop offset="0%" stopColor="#EA0029" stopOpacity="0.16" />
+          <stop offset="100%" stopColor="#87D1E6" stopOpacity="0.02" />
         </linearGradient>
       </defs>
       {area && <path d={area} fill="url(#home-revenue-gradient)" />}
       {values.length > 1 ? (
-        <path d={line} fill="none" stroke="#BC4F7E" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+        <path d={line} fill="none" stroke="#EA0029" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
       ) : (
-        <circle cx={points[0][0]} cy={points[0][1]} r="3" fill="#BC4F7E" />
+        <circle cx={points[0][0]} cy={points[0][1]} r="3.5" fill="#EA0029" />
       )}
     </svg>
   )
@@ -324,12 +325,12 @@ function BottomSheet({ title, onClose, children }) {
 
   return (
     <div className="budu-overlay-viewport fixed inset-0 z-50 flex items-end justify-center sm:items-center sm:p-4" role="dialog" aria-modal="true" aria-label={title}>
-      <button type="button" className="budu-overlay-backdrop absolute inset-0 bg-slate-900/35 backdrop-blur-[2px]" onClick={onClose} aria-label="关闭" />
-      <div className="budu-overlay-panel relative flex max-h-[82dvh] w-full max-w-xl flex-col overflow-hidden rounded-t-[1.75rem] bg-white shadow-2xl sm:rounded-[1.75rem]">
+      <button type="button" className="budu-overlay-backdrop budu-backdrop-enter absolute inset-0 bg-slate-900/35 backdrop-blur-[2px]" onClick={onClose} aria-label="关闭" />
+      <div className="budu-overlay-panel budu-sheet-enter relative flex max-h-[82dvh] w-full max-w-xl flex-col overflow-hidden rounded-t-[28px] bg-surface shadow-modal sm:rounded-[28px]">
         <div className="mx-auto mt-2 h-1 w-10 rounded-full bg-slate-200 sm:hidden" />
         <div className="budu-overlay-header flex items-center justify-between border-b border-slate-100 px-5 py-4">
-          <h3 className="font-bold text-slate-800">{title}</h3>
-          <button type="button" onClick={onClose} className="grid h-9 w-9 place-items-center rounded-xl bg-slate-50 text-slate-400" aria-label="关闭">
+          <h3 className="font-bold text-ink"><BuduBrandText text={title} height={13} wordmarkClassName="text-ink" /></h3>
+          <button type="button" onClick={onClose} className="grid h-11 w-11 place-items-center rounded-xl bg-slate-50 text-ink-secondary hover:bg-slate-100" aria-label="关闭">
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -346,7 +347,7 @@ function SectionHeader({ title, action, onAction }) {
     <div className="mb-3 flex items-center justify-between gap-3 px-0.5">
       <h2 className="text-[17px] font-bold text-slate-800">{title}</h2>
       {action && (
-        <button type="button" onClick={onAction} className="flex min-h-10 items-center gap-0.5 px-1 text-xs font-semibold text-budu-600">
+        <button type="button" onClick={onAction} className="flex min-h-11 items-center gap-0.5 px-1.5 text-xs font-semibold text-budu-600">
           {action}
           <ChevronRight className="h-3.5 w-3.5" />
         </button>
@@ -446,7 +447,7 @@ function OperationsCard({ month, store, day, weekStart, periodStores }) {
   return (
     <section
       data-testid="operations-status-card"
-      className="overflow-hidden rounded-[1.5rem] border border-white/80 bg-white shadow-card"
+      className="overflow-hidden rounded-[22px] border border-slate-200/60 bg-surface shadow-card"
     >
       <div className="p-4 sm:p-5">
         <div className="flex items-start justify-between gap-2.5">
@@ -497,7 +498,7 @@ function OperationsCard({ month, store, day, weekStart, periodStores }) {
               <div key={item.label} className="min-w-0 px-2 text-center">
                 <div className="mb-1 flex items-center justify-center gap-1 text-slate-400">
                   <Icon className="h-3.5 w-3.5 shrink-0" />
-                  <span className="truncate text-[10px] font-medium">{t(item.label)}</span>
+                  <span className="truncate text-[11px] font-medium">{t(item.label)}</span>
                 </div>
                 <p className="truncate text-[13px] font-bold tabular-nums text-slate-700">{item.value}</p>
               </div>
@@ -522,7 +523,7 @@ function OperationsCard({ month, store, day, weekStart, periodStores }) {
             aria-valuemax={100}
           >
             <div
-              className="h-full rounded-full bg-gradient-to-r from-budu-400 to-budu-500 transition-all duration-300"
+              className="h-full origin-left rounded-full bg-gradient-to-r from-budusky-300 to-budu-500"
               style={{ width: `${progressBarWidth}%` }}
             />
           </div>
@@ -535,7 +536,7 @@ function OperationsCard({ month, store, day, weekStart, periodStores }) {
               <BarChart3 className="h-3.5 w-3.5 text-budu-500" />
               {t('营业趋势')}
             </p>
-            <p className="text-[10px] text-slate-300">{weekStart ? t('按周 · 无刻度') : day ? t('按日 · 无刻度') : t('按月 · 无刻度')}</p>
+            <p className="text-[11px] text-ink-tertiary">{weekStart ? t('按周 · 无刻度') : day ? t('按日 · 无刻度') : t('按月 · 无刻度')}</p>
           </div>
           <MiniTrend values={income?.spark || []} hidden={roleRestricted} />
         </div>
@@ -577,7 +578,7 @@ function OperationsCard({ month, store, day, weekStart, periodStores }) {
                 <span className="block truncate text-xs font-bold text-slate-800">
                   {peeking ? t('松开立即隐藏业绩') : t('按住偷看业绩')}
                 </span>
-                <span className="block truncate text-[10px] text-slate-400">
+                <span className="block truncate text-[11px] text-ink-tertiary">
                   {t('营业收入 · 客单价 · 优惠金额 · 本月累计')}
                 </span>
               </span>
@@ -655,14 +656,14 @@ function TodoGrid({ counts, loading, onOpen }) {
               active ? 'border-transparent bg-white shadow-sm' : 'border-slate-100 bg-slate-50/65'
             }`}
           >
-            <span className={`grid h-9 w-9 shrink-0 place-items-center rounded-xl ${active ? meta.active : 'bg-white text-slate-300'}`}>
+            <span className={`grid h-9 w-9 shrink-0 place-items-center rounded-xl ${active ? meta.active : 'bg-white text-ink-tertiary'}`}>
               <Icon className="h-[18px] w-[18px]" />
             </span>
             <span className="min-w-0">
-              <span className={`block text-lg font-bold leading-none tabular-nums ${active ? 'text-slate-800' : 'text-slate-300'}`}>
+              <span className={`block text-lg font-bold leading-none tabular-nums ${active ? 'text-ink' : 'text-ink-tertiary'}`}>
                 {loading && count == null ? <span className="inline-block h-4 w-7 animate-pulse rounded bg-slate-200" /> : count ?? '—'}
               </span>
-              <span className={`mt-1.5 block truncate text-[11px] font-medium ${active ? 'text-slate-500' : 'text-slate-300'}`}>{t(meta.label)}</span>
+              <span className={`mt-1.5 block truncate text-[11px] font-medium ${active ? 'text-ink-secondary' : 'text-ink-tertiary'}`}>{t(meta.label)}</span>
             </span>
           </button>
         )
@@ -681,7 +682,7 @@ function WorkbenchTile({ item, effectivePrivacy, onSelect }) {
       type="button"
       data-testid={`workbench-item-${item.key}`}
       onClick={() => onSelect(item)}
-      className="group relative flex flex-col items-center justify-start rounded-2xl px-1.5 py-2.5 text-center transition hover:bg-slate-50 active:scale-[0.97] active:bg-slate-100/70"
+      className="budu-press group relative flex flex-col items-center justify-start rounded-2xl px-1.5 py-2.5 text-center hover:bg-slate-50 active:bg-slate-100/70"
     >
       <span className={`relative grid h-11 w-11 place-items-center rounded-2xl transition group-hover:scale-[1.03] ${item.tone}`}>
         <Icon className="h-5 w-5" />
@@ -703,8 +704,8 @@ function WorkbenchTile({ item, effectivePrivacy, onSelect }) {
           </span>
         )}
       </span>
-      <span className="mt-1.5 line-clamp-2 w-full text-[11px] font-semibold leading-tight text-slate-700 sm:text-xs">
-        {t(item.label)}
+      <span className="mt-1.5 line-clamp-2 w-full text-[11px] font-semibold leading-tight text-ink sm:text-xs">
+        <BuduBrandText text={t(item.label)} height={10} wordmarkClassName="text-ink" />
       </span>
     </button>
   )
@@ -796,16 +797,18 @@ function WorkbenchSection({ user, effectivePrivacy, onActivateItem, onDirectSubN
           value={keyword}
           onChange={(event) => setKeyword(event.target.value)}
           placeholder={t('搜索功能或子菜单（如排班、甜意卡、小程序）')}
-          className="min-w-0 flex-1 bg-transparent text-xs text-slate-700 placeholder:text-slate-300 outline-none sm:text-[13px]"
+          className="min-w-0 flex-1 bg-transparent text-xs text-ink placeholder:text-ink-tertiary outline-none sm:text-[13px]"
         />
         {keyword && (
           <button
             type="button"
             onClick={() => setKeyword('')}
             aria-label={t('清空搜索')}
-            className="grid h-5 w-5 shrink-0 place-items-center rounded-full bg-slate-100 text-slate-400 hover:text-slate-600"
+            className="grid h-11 w-11 -my-2 -mr-2 shrink-0 place-items-center rounded-full text-ink-secondary hover:text-ink"
           >
-            <X className="h-3 w-3" />
+            <span className="grid h-5 w-5 place-items-center rounded-full bg-slate-100">
+              <X className="h-3 w-3" />
+            </span>
           </button>
         )}
       </div>
@@ -839,13 +842,13 @@ function WorkbenchSection({ user, effectivePrivacy, onActivateItem, onDirectSubN
       )}
 
       {flatItems.length === 0 ? (
-        <div className="rounded-[1.35rem] border border-slate-100 bg-white py-8 text-center text-xs text-slate-300 shadow-sm">
+        <div className="rounded-2xl border border-slate-100 bg-surface py-8 text-center text-xs text-ink-tertiary shadow-card">
           {t('未找到匹配的功能入口')}
         </div>
       ) : layout === 'grid' ? (
         <div
           data-testid="workbench-compact-grid"
-          className="grid grid-cols-4 gap-y-1 rounded-[1.35rem] border border-slate-100 bg-white p-2.5 shadow-sm max-[339px]:grid-cols-3 sm:grid-cols-6"
+          className="grid grid-cols-4 gap-y-1 rounded-2xl border border-slate-100 bg-surface p-2.5 shadow-card max-[339px]:grid-cols-3 sm:grid-cols-6"
         >
           {flatItems.map((item) => (
             <WorkbenchTile
@@ -861,10 +864,10 @@ function WorkbenchSection({ user, effectivePrivacy, onActivateItem, onDirectSubN
           {filteredGroups.map((group) => (
             <div
               key={group.key}
-              className="overflow-hidden rounded-[1.35rem] border border-slate-100 bg-white px-2.5 pb-2 pt-3 shadow-sm"
+              className="overflow-hidden rounded-2xl border border-slate-200/60 bg-surface px-3 pb-3 pt-3.5 shadow-card"
             >
-              <p className="mb-1 px-2 text-[11px] font-bold tracking-wide text-slate-400">{t(group.label)}</p>
-              <div className="grid grid-cols-4 gap-y-1 max-[339px]:grid-cols-3 sm:grid-cols-4">
+              <p className="mb-1.5 px-2 text-[11px] font-semibold tracking-wide text-ink-secondary">{t(group.label)}</p>
+              <div className="grid grid-cols-4 gap-x-1 gap-y-2 max-[339px]:grid-cols-3 sm:grid-cols-4">
                 {group.items.map((item) => (
                   <WorkbenchTile
                     key={item.key}
@@ -897,7 +900,7 @@ function ActivityRow({ item, masked, onOpen }) {
         <span className="block truncate text-[13px] font-semibold text-slate-700">{displayTitle}</span>
         {displayContent && <span className="mt-0.5 block truncate text-[11px] text-slate-400">{displayContent}</span>}
       </span>
-      <span className="shrink-0 pt-0.5 text-[10px] tabular-nums text-slate-300">{time}</span>
+      <span className="shrink-0 pt-0.5 text-[11px] tabular-nums text-ink-tertiary">{time}</span>
     </button>
   )
 }
@@ -1103,7 +1106,7 @@ export default function HomeWorkspace({ month, store, day, weekStart, user, onNa
           type="button"
           data-testid="home-daily-inventory-card"
           onClick={() => onNavigate('inventory-daily-count')}
-          className="flex w-full items-center gap-3.5 rounded-[1.35rem] border border-budu-100 bg-gradient-to-r from-white via-white to-budu-50/70 p-4 text-left shadow-sm transition hover:border-budu-200 active:scale-[0.99]"
+          className="budu-press flex w-full items-center gap-3.5 rounded-2xl border border-budu-100/80 bg-surface p-4 text-left shadow-card hover:border-budu-200"
         >
           <span className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-budu-500 text-white shadow-sm">
             <ClipboardCheck className="h-6 w-6" />
@@ -1150,7 +1153,7 @@ export default function HomeWorkspace({ month, store, day, weekStart, user, onNa
         {canUseOperations ? (
           <TodoGrid counts={counts} loading={approvalRows == null || notifications == null} onOpen={openTodo} />
         ) : (
-          <div className="rounded-2xl border border-slate-100 bg-white p-5 text-center text-xs text-slate-300">{t('当前账号无管理待办')}</div>
+          <div className="rounded-2xl border border-slate-100 bg-surface p-5 text-center text-xs text-ink-tertiary">{t('当前账号无管理待办')}</div>
         )}
       </section>
 
@@ -1167,9 +1170,9 @@ export default function HomeWorkspace({ month, store, day, weekStart, user, onNa
           action={t('详情')}
           onAction={() => navigateGuardedSensitive('analysis', '经营分析')}
         />
-        <div className="overflow-hidden rounded-[1.35rem] border border-slate-100 bg-white px-3 py-1 shadow-sm">
+        <div className="overflow-hidden rounded-2xl border border-slate-200/60 bg-surface px-3.5 py-1.5 shadow-card">
           {isPublic || isStorePrivacy ? (
-            <div className="grid min-h-28 place-items-center text-xs text-slate-300">{t(isPublic ? '对外展示模式 · 数据已隐藏' : '门店运营模式 · 经营数据已隐藏')}</div>
+            <div className="grid min-h-28 place-items-center text-xs text-ink-tertiary">{t(isPublic ? '对外展示模式 · 数据已隐藏' : '门店运营模式 · 经营数据已隐藏')}</div>
           ) : storeRows.length ? (
             storeRows.map((row, index) => {
               const up = row.change == null ? null : row.change >= 0
@@ -1182,13 +1185,13 @@ export default function HomeWorkspace({ month, store, day, weekStart, user, onNa
                 : Math.max(4, (row.income / max) * 100)
 
               return (
-                <button key={row.key} type="button" onClick={() => openStore(row.key)} className="block w-full border-b border-slate-50 px-1 py-3 text-left last:border-b-0 active:bg-slate-50">
+                <button key={row.key} type="button" onClick={() => openStore(row.key)} className="block w-full border-b border-slate-100/80 px-1 py-3 text-left last:border-b-0 active:bg-slate-50">
                   <div className="flex items-center gap-3">
-                    <span className="grid h-8 w-8 shrink-0 place-items-center rounded-xl bg-budu-50 text-xs font-bold text-budu-600">{index + 1}</span>
+                    <span className={`grid h-8 w-8 shrink-0 place-items-center rounded-xl text-xs font-bold tabular-nums ${index === 0 ? 'bg-budu-50 text-budu-700' : 'bg-budusky-50 text-budusky-700'}`}>{index + 1}</span>
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[13px] font-semibold text-slate-700">{row.name}</span>
+                      <span className="block truncate text-[13px] font-semibold text-ink">{row.name}</span>
                       <span className="mt-1.5 block h-1.5 overflow-hidden rounded-full bg-slate-100">
-                        <span className="block h-full rounded-full bg-budu-400 transition-all duration-300" style={{ width: `${barWidth}%` }} />
+                        <span className={`block h-full rounded-full ${index === 0 ? 'bg-budu-500' : 'bg-budusky-300'}`} style={{ width: `${barWidth}%` }} />
                       </span>
                     </span>
                     {effectivePrivacy ? (
@@ -1196,14 +1199,14 @@ export default function HomeWorkspace({ month, store, day, weekStart, user, onNa
                         <span className="block whitespace-nowrap text-[13px] font-bold tabular-nums text-slate-800">
                           {storeTargetPct == null ? t('未设目标') : `${t('目标')} ${storeTargetPct}%`}
                         </span>
-                        <span className={`mt-0.5 block whitespace-nowrap text-[10px] font-semibold ${hasEntered ? 'text-emerald-600' : 'text-slate-400'}`}>
+                        <span className={`mt-0.5 block whitespace-nowrap text-[11px] font-semibold ${hasEntered ? 'text-emerald-700' : 'text-ink-tertiary'}`}>
                           {day ? (hasEntered ? t('已录入') : t('待录入')) : t('周期单量')} · {row.orders} {t('单')}
                         </span>
                       </span>
                     ) : (
                       <span className="shrink-0 text-right">
-                        <span className="block whitespace-nowrap text-[13px] font-bold tabular-nums text-slate-800">¥{formatMoney(row.income)}</span>
-                        <span className={`mt-0.5 block text-[10px] font-semibold ${up == null ? 'text-slate-300' : up ? 'text-emerald-600' : 'text-rose-500'}`}>
+                        <span className="block whitespace-nowrap text-[13px] font-bold tabular-nums text-ink">¥{formatMoney(row.income)}</span>
+                        <span className={`mt-0.5 block text-[11px] font-semibold ${up == null ? 'text-ink-tertiary' : up ? 'text-emerald-700' : 'text-budu-600'}`}>
                           {row.change == null ? '—' : pctText(row.change)}
                         </span>
                       </span>
@@ -1214,7 +1217,7 @@ export default function HomeWorkspace({ month, store, day, weekStart, user, onNa
               )
             })
           ) : (
-            <div className="grid min-h-28 place-items-center text-xs text-slate-300">{t('暂无门店经营数据')}</div>
+            <div className="grid min-h-28 place-items-center text-xs text-ink-tertiary">{t('暂无门店经营数据')}</div>
           )}
         </div>
       </section>
@@ -1229,7 +1232,7 @@ export default function HomeWorkspace({ month, store, day, weekStart, user, onNa
           ) : activityRows.length ? (
             activityRows.map((item) => <ActivityRow key={item.id} item={item} masked={effectivePrivacy} onOpen={openActivity} />)
           ) : (
-            <div className="grid min-h-28 place-items-center text-xs text-slate-300">
+            <div className="grid min-h-28 place-items-center text-xs text-ink-tertiary">
               {activityError ? t('动态加载失败，请稍后刷新') : t('暂无最近动态')}
             </div>
           )}

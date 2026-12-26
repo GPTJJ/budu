@@ -32,3 +32,29 @@ export default function BuduWordmark({ className = '', height, title, style }) {
     </svg>
   )
 }
+
+/**
+ * 将文案中的 `budu`（大小写精确匹配小写官方字标）内联替换为圆润官方矢量字标，
+ * 确保侧栏、顶栏、页脚、标题与空态中不出现生硬的系统字体 `budu` 纯文本。
+ */
+export function BuduBrandText({ text, height = 12, className = '', wordmarkClassName = '' }) {
+  if (!text || typeof text !== 'string' || !text.includes('budu')) {
+    return <span className={className}>{text}</span>
+  }
+  const parts = text.split(/(budu)/g)
+  return (
+    <span className={`inline-flex items-baseline gap-0.5 ${className}`.trim()}>
+      {parts.map((part, idx) =>
+        part === 'budu' ? (
+          <BuduWordmark
+            key={idx}
+            height={height}
+            className={`inline-block shrink-0 align-[-0.08em] ${wordmarkClassName}`.trim()}
+          />
+        ) : part ? (
+          <span key={idx}>{part}</span>
+        ) : null,
+      )}
+    </span>
+  )
+}
