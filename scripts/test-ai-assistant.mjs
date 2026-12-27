@@ -1024,3 +1024,100 @@ test('v1.3 budu 档案馆权限矩阵、DB select 白名单与 search 禁搜证�
     assert.equal(mgrSt.canViewAssetCenter, false)
   })
 })
+
+test('长 assistant 历史消息放行追问、超 6000 字安全截断、商品排行返回不含 sku', async () => {
+  const longAssistantReply = '长回复'.repeat(500) // 1500 字
+  const overlongAssistantReply = '超'.repeat(6500) // 6500 字
+
+  // 1. sanitizeChatMessages 拆开校验：assistant 1500 字放行、6500 字截断至 6000；user 1001 字仍拦截
+  const okSanitized = sanitizeChatMessages([
+    { role: 'user', content: '上一轮问题' },
+    { role: 'assistant', content: longAssistantReply },
+    { role: 'user', content: '销售额排行' },
+  ])
+  assert.ok(!okSanitized.error)
+  assert.equal(okSanitized.messages[1].content.length, 1500)
+  assert.equal(okSanitized.messages[2].content, '销售额排行')
+
+  const truncatedSanitized = sanitizeChatMessages([
+    { role: 'assistant', content: overlongAssistantReply },
+    { role: 'user', content: '继续' },
+  ])
+  assert.ok(!truncatedSanitized.error)
+  assert.equal(truncatedSanitized.messages[0].content.length, 6000)
+  assert.ok(truncatedSanitized.messages[0].content.endsWith('…'))
+
+  const tooLongUser = sanitizeChatMessages([{ role: 'user', content: '问'.repeat(1001) }])
+  assert.match(tooLongUser.error, /1000/)
+
+  // 2. get_top_selling_products 返回不含 sku 字段；/ai/chat 放行 1500 字历史追问
+  const registry = createAiToolRegistry({
+    reportQueryService: {
+      products: async () => ({
+        range: { from: '2026-12-21', to: '2026-12-27' },
+        coverage: { state: 'COMPLETE' },
+        total: 1,
+        rows: [
+          {
+            productName: '12颗礼盒',
+            sku: 'BUDU-BOX-12',
+            salesQuantity: 9,
+            productRevenueCents: '62100',
+            salesCents: '62100',
+            refundQuantity: 0,
+            refundCents: '0',
+            productRevenueShareBps: 596,
+            orderRateBps: 1200,
+          },
+        ],
+      }),
+    },
+    listApprovalRequests: async () => [],
+    listStockAlerts: async () => ({ rows: [{ sku: 'BUDU-BOX-12', name: '12颗礼盒', quantity: 2 }] }),
+    buildDailyInventoryOverview: async () => ({ date: '2026-12-27', alerts: [], stores: [] }),
+    db: { procurementReceipt: { findMany: async () => [] } },
+  })
+  const devUser = { id: 'u-dev', username: 'dev', role: 'developer', status: 'active' }
+  const topRaw = await registry.execute('get_top_selling_products', '{}', devUser)
+  const topParsed = JSON.parse(topRaw)
+  assert.equal(topParsed.ok, true)
+  assert.equal('sku' in topParsed.rows[0], false)
+  assert.equal(topRaw.includes('BUDU-BOX-12'), false)
+  assert.equal(topParsed.rows[0].productName, '12颗礼盒')
+
+  const alertsRaw = await registry.execute('get_pending_approvals_and_alerts', '{}', devUser)
+  assert.equal(alertsRaw.includes('BUDU-BOX-12'), false)
+
+  const seenBodies = []
+  const router = createAiAssistantRouter({
+    env: { AI_ASSISTANT_ENABLED: '1', DEEPSEEK_API_KEY: FAKE_KEY },
+    toolRegistry: registry,
+    fetchImpl: async (_url, init) => {
+      seenBodies.push(JSON.parse(init.body))
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: '1. **12颗礼盒**：9件 · ¥621（5.96%）' } }],
+      }), { status: 200 })
+    },
+    emitAudit: () => {},
+  })
+  await withServer(router, () => devUser, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: [
+          { role: 'user', content: '汇总一下今日数据' },
+          { role: 'assistant', content: longAssistantReply },
+          { role: 'user', content: '销售额排行' },
+        ],
+      }),
+    })
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    assert.match(body.reply, /12颗礼盒/)
+    // 确认 system prompt 已注入去 SKU 与手机端简短列表规则
+    const sysPrompt = seenBodies[0].messages[0].content
+    assert.match(sysPrompt, /不要输出 SKU 编码/)
+    assert.match(sysPrompt, /不要输出宽 Markdown 表格/)
+  })
+})

@@ -13,7 +13,8 @@ const DEFAULT_DAILY_LIMIT = 30
 const DEFAULT_SINGLE_TIMEOUT_MS = 20000
 const DEFAULT_TOTAL_TIMEOUT_MS = 48000
 const MAX_HISTORY_MESSAGES = 10
-const MAX_MESSAGE_CHARS = 1000
+const MAX_USER_MESSAGE_CHARS = 1000
+const MAX_ASSISTANT_MESSAGE_CHARS = 6000
 const MAX_TOOL_ROUNDS = 4
 const MAX_TOTAL_TOOL_CALLS = 8
 const MIN_ROUND_BUDGET_MS = 3000
@@ -64,10 +65,17 @@ export function sanitizeChatMessages(rawMessages) {
     if (role !== 'user' && role !== 'assistant') continue
     const content = String(item.content ?? '').trim()
     if (!content) continue
-    if (content.length > MAX_MESSAGE_CHARS) {
-      return { error: `单条消息长度不能超过 ${MAX_MESSAGE_CHARS} 字` }
+    if (role === 'user') {
+      if (content.length > MAX_USER_MESSAGE_CHARS) {
+        return { error: `单条提问长度不能超过 ${MAX_USER_MESSAGE_CHARS} 字` }
+      }
+      cleaned.push({ role, content })
+    } else {
+      const safeAssistantContent = content.length > MAX_ASSISTANT_MESSAGE_CHARS
+        ? `${content.slice(0, MAX_ASSISTANT_MESSAGE_CHARS - 1)}…`
+        : content
+      cleaned.push({ role, content: safeAssistantContent })
     }
-    cleaned.push({ role, content })
   }
   const trimmed = cleaned.slice(-MAX_HISTORY_MESSAGES)
   if (trimmed.length === 0 || trimmed[trimmed.length - 1].role !== 'user') {
@@ -92,7 +100,9 @@ function buildSystemPrompt(user, todayStr) {
     '5. 排班工具返回的是门店排班计划表（含计划班次时间），不等同于日录实际出勤考勤；薪酬与人效工具中的 ROI 定义为“按值班人数均摊的门店营业额 ÷ 个人应发工资”，不含商品成本、房租水电及企业社保/公积金，若 calculationReady=false 须如实说明存在未就绪项与 blockers。',
     '6. 小程序订单来自本地只读归档镜像，回答小程序数据时须注明 archiveLatestImportedAt 同步时间；所有顾客个人信息均已脱敏，严禁猜测或编造收件人姓名、手机号、地址、openid/unionid、交易号或税号。',
     '7. budu 档案馆（get_archive_assets_summary）仅返回元数据摘要（名称、分类、门店、到期状态、版本号、存储用量与提醒记录），严禁猜测或索取证件全码、下载链接、原件内容或私密合同正文；无权限账号将直接拒绝。',
-    '8. 你是只读助手，不支持直接审批、修改库存、改价、发货、同步订单或下单。',
+    '8. 展示商品时只写商品名称，不要输出 SKU 编码（如 BUDU-BOX-12）。',
+    '9. 手机端排版要求：优先用简短编号或要点列表（例如「1. **12颗礼盒**：9件 · ¥621（5.96%）」），不要输出宽 Markdown 表格，避免使用竖线 `|` 表格语法。',
+    '10. 你是只读助手，不支持直接审批、修改库存、改价、发货、同步订单或下单。',
   ].join('\n')
 }
 

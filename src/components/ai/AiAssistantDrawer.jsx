@@ -12,6 +12,88 @@ import { usePrivacyMode } from '../../visibility'
 
 const CLIENT_TIMEOUT_MS = 55000
 const MAX_INPUT_CHARS = 1000
+const MAX_HISTORY_ASSISTANT_CHARS = 4000
+
+function renderInlineBold(text, keyPrefix) {
+  const parts = String(text || '').split(/(\*\*[^*]+\*\*)/g)
+  return parts.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return <strong key={`${keyPrefix}-b-${idx}`} className="font-semibold text-ink">{part.slice(2, -2)}</strong>
+    }
+    return part
+  })
+}
+
+function renderAssistantContent(rawText) {
+  const lines = String(rawText || '').replace(/\r\n/g, '\n').split('\n')
+  const blocks = []
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim()
+    if (!trimmed) {
+      if (blocks.length > 0 && blocks[blocks.length - 1].type !== 'spacer') {
+        blocks.push({ type: 'spacer', key: `sp-${i}` })
+      }
+      continue
+    }
+    // 跳过 Markdown 表格分隔行（例如 | --- | :---: |）
+    if (/^\|?[\s:|-]+\|?$/.test(trimmed) && trimmed.includes('-') && trimmed.includes('|')) {
+      continue
+    }
+    // 若模型仍输出竖线表格行，降级为紧凑“字段 · 字段”行，避免手机端裸露 |
+    if (trimmed.startsWith('|') && trimmed.endsWith('|') && trimmed.split('|').length >= 4) {
+      const cells = trimmed.slice(1, -1).split('|').map((c) => c.trim()).filter(Boolean)
+      if (cells.length > 0) {
+        blocks.push({ type: 'text', key: `tb-${i}`, text: cells.join(' · ') })
+      }
+      continue
+    }
+    const headingMatch = trimmed.match(/^#{1,4}\s+(.*)$/)
+    if (headingMatch) {
+      blocks.push({ type: 'heading', key: `h-${i}`, text: headingMatch[1] })
+      continue
+    }
+    const numberedMatch = trimmed.match(/^(\d+)[.)、]\s+(.*)$/)
+    if (numberedMatch) {
+      blocks.push({ type: 'numbered', key: `ol-${i}`, marker: `${numberedMatch[1]}.`, text: numberedMatch[2] })
+      continue
+    }
+    const bulletMatch = trimmed.match(/^[-*•]\s+(.*)$/)
+    if (bulletMatch) {
+      blocks.push({ type: 'bullet', key: `ul-${i}`, text: bulletMatch[1] })
+      continue
+    }
+    blocks.push({ type: 'text', key: `p-${i}`, text: trimmed })
+  }
+  while (blocks.length > 0 && blocks[blocks.length - 1].type === 'spacer') blocks.pop()
+
+  return (
+    <div className="space-y-1">
+      {blocks.map((block) => {
+        if (block.type === 'spacer') return <div key={block.key} className="h-1" />
+        if (block.type === 'heading') {
+          return <p key={block.key} className="pt-0.5 text-[13px] font-semibold text-ink">{renderInlineBold(block.text, block.key)}</p>
+        }
+        if (block.type === 'numbered') {
+          return (
+            <div key={block.key} className="flex items-start gap-1.5">
+              <span className="shrink-0 font-semibold tabular-nums text-ink-secondary">{block.marker}</span>
+              <span className="min-w-0 flex-1 break-words">{renderInlineBold(block.text, block.key)}</span>
+            </div>
+          )
+        }
+        if (block.type === 'bullet') {
+          return (
+            <div key={block.key} className="flex items-start gap-1.5">
+              <span className="mt-[7px] h-1 w-1 shrink-0 rounded-full bg-budu-400" aria-hidden="true" />
+              <span className="min-w-0 flex-1 break-words">{renderInlineBold(block.text, block.key)}</span>
+            </div>
+          )
+        }
+        return <p key={block.key} className="break-words">{renderInlineBold(block.text, block.key)}</p>
+      })}
+    </div>
+  )
+}
 
 const QUICK_PROMPTS = [
   '今日各门店营收和订单汇总',
@@ -110,7 +192,12 @@ export default function AiAssistantDrawer({
 
     try {
       const payload = {
-        messages: nextHistory.slice(-10).map((m) => ({ role: m.role, content: m.content })),
+        messages: nextHistory.slice(-10).map((m) => ({
+          role: m.role,
+          content: m.role === 'assistant' && m.content.length > MAX_HISTORY_ASSISTANT_CHARS
+            ? `${m.content.slice(0, MAX_HISTORY_ASSISTANT_CHARS - 1)}…`
+            : m.content,
+        })),
       }
       const data = await api('/v2/ai/chat', {
         method: 'POST',
@@ -258,13 +345,13 @@ export default function AiAssistantDrawer({
                 className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
               >
                 <div
-                  className={`max-w-[88%] whitespace-pre-wrap break-words rounded-2xl px-3.5 py-2.5 text-[13px] leading-relaxed ${
+                  className={`max-w-[88%] break-words rounded-2xl px-3.5 py-2.5 text-[13px] leading-relaxed ${
                     msg.role === 'user'
-                      ? 'bg-budu-500 text-white shadow-sm'
+                      ? 'whitespace-pre-wrap bg-budu-500 text-white shadow-sm'
                       : 'border border-slate-200/80 bg-slate-50/80 text-ink'
                   }`}
                 >
-                  {msg.content}
+                  {msg.role === 'assistant' ? renderAssistantContent(msg.content) : msg.content}
                 </div>
                 {msg.role === 'assistant' && Array.isArray(msg.toolsUsed) && msg.toolsUsed.length > 0 && (
                   <div className="mt-1 flex flex-wrap gap-1 px-1">

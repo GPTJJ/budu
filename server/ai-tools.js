@@ -170,7 +170,7 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
             enum: ['productRevenue', 'salesQuantity', 'salesCents'],
             description: '排序维度：productRevenue（净销售额，默认）/ salesQuantity（销量）/ salesCents（销售额）',
           },
-          search: { type: 'string', description: '可选，商品名称或 SKU 关键词' },
+          search: { type: 'string', description: '可选，商品名称关键词' },
           limit: { type: 'integer', minimum: 1, maximum: 20, description: '返回条数上限 1–20，默认 10' },
         },
         additionalProperties: false,
@@ -453,7 +453,11 @@ export function createAiToolRegistry({
         ? {
             ok: true,
             count: (stockRes.value?.rows || []).length,
-            rows: (stockRes.value?.rows || []).slice(0, 40),
+            rows: (stockRes.value?.rows || []).slice(0, 40).map((row) => {
+              if (!row || typeof row !== 'object') return row
+              const { sku: _sku, ...rest } = row
+              return rest
+            }),
           }
         : formatSafeToolError(stockRes.reason)
 
@@ -524,7 +528,6 @@ export function createAiToolRegistry({
         total: result.total,
         rows: (result.rows || []).map((row) => ({
           productName: row.productName,
-          sku: row.sku,
           salesQuantity: row.salesQuantity,
           productRevenueYuan: centsToYuanText(row.productRevenueCents),
           salesYuan: centsToYuanText(row.salesCents),
