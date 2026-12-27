@@ -7,9 +7,17 @@ import {
   getShanghaiNow as defaultGetShanghaiNow,
 } from './daily-inventory.js'
 import { listApprovalRequests as defaultListApprovalRequests } from './approvals.js'
-import { listStockAlerts as defaultListStockAlerts } from './v2.js'
+import { listStockAlerts as defaultListStockAlerts, summarizePendingStoreServices as defaultSummarizePendingStoreServices } from './v2.js'
 import { listScheduleShifts as defaultListScheduleShifts } from './schedule.js'
 import { loadAuthoritativePayrollRange as defaultLoadAuthoritativePayrollRange } from './payroll-authority.js'
+import {
+  buildOnlineCatalogOverview as defaultBuildOnlineCatalogOverview,
+  buildOnlineCatalogAnalytics as defaultBuildOnlineCatalogAnalytics,
+  listOnlineArchiveOrdersSafe as defaultListOnlineArchiveOrdersSafe,
+  listOnlineProductProfilesSummary as defaultListOnlineProductProfilesSummary,
+  listOnlineRefundsSummarySafe as defaultListOnlineRefundsSummarySafe,
+} from './online-catalog.js'
+import { buildSweetCardOverview as defaultBuildSweetCardOverview } from './sweet-card.js'
 import { canUseAiPayrollTool, hasReportAllStores, isSuperUser } from '../shared/accountPermissions.js'
 import { fixedStoreName } from '../shared/storeDirectory.js'
 
@@ -210,6 +218,48 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'get_miniprogram_overview_and_orders',
+      description: '查询小程序管理台的纯本地 PostgreSQL 只读数据：概览成交/待发货/退款、待发货订单摘要（已脱敏）、交易分析与商品榜、商品上下架档案、退款汇总。返回附带 archiveLatestImportedAt 说明订单归档同步新鲜度。',
+      parameters: {
+        type: 'object',
+        properties: {
+          section: {
+            type: 'string',
+            enum: ['overview', 'pending_shipments', 'analytics', 'products', 'refunds'],
+            description: '查询模块：overview（概览，默认）/ pending_shipments（待发货脱敏清单）/ analytics（交易分析与商品榜）/ products（商品上下架）/ refunds（退款汇总）',
+          },
+          days: { type: 'integer', minimum: 7, maximum: 90, description: 'analytics 统计天数 7–90，默认 30' },
+          productStatus: {
+            type: 'string',
+            enum: ['ON', 'OFF', 'DRAFT', 'FAILED'],
+            description: 'products 筛选状态：ON / OFF / DRAFT / FAILED（发布失败）',
+          },
+          search: { type: 'string', description: '可选，按商品名称/mpId 或订单号尾号关键词搜索（限 50 字）' },
+          limit: { type: 'integer', minimum: 1, maximum: 30, description: '返回条数上限 1–30，默认 15' },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_sweet_card_and_service_queue',
+      description: '查询甜意卡（商业批次）经营概况以及门店待处理邮寄/待开票队列汇总（已剔除收件人姓名、手机号、地址、抬头与税号等个人/隐私信息）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          store: { type: 'string', description: '可选，门店 key，用于过滤待处理邮寄与开票' },
+          includeSweetCard: { type: 'boolean', description: '是否查询甜意卡概况，默认 true' },
+          includeServices: { type: 'boolean', description: '是否查询待处理邮寄与开票队列，默认 true' },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
 ])
 
 export function createAiToolRegistry({
@@ -219,6 +269,13 @@ export function createAiToolRegistry({
   listStockAlerts = defaultListStockAlerts,
   listScheduleShifts = defaultListScheduleShifts,
   loadAuthoritativePayrollRange = defaultLoadAuthoritativePayrollRange,
+  buildOnlineCatalogOverview = defaultBuildOnlineCatalogOverview,
+  buildOnlineCatalogAnalytics = defaultBuildOnlineCatalogAnalytics,
+  listOnlineArchiveOrdersSafe = defaultListOnlineArchiveOrdersSafe,
+  listOnlineProductProfilesSummary = defaultListOnlineProductProfilesSummary,
+  listOnlineRefundsSummarySafe = defaultListOnlineRefundsSummarySafe,
+  buildSweetCardOverview = defaultBuildSweetCardOverview,
+  summarizePendingStoreServices = defaultSummarizePendingStoreServices,
   getShanghaiNow = defaultGetShanghaiNow,
   db = prisma,
 } = {}) {
@@ -675,6 +732,211 @@ export function createAiToolRegistry({
           overallRevenueToSalaryRoi: totalSalaryYuan > 0 ? round2(totalWorkedRevenueYuan / totalSalaryYuan) : null,
         },
         employees: normalized.slice(0, limit),
+      }
+    },
+
+    async get_miniprogram_overview_and_orders(user, args = {}) {
+      const section = ['overview', 'pending_shipments', 'analytics', 'products', 'refunds'].includes(args.section)
+        ? args.section
+        : 'overview'
+      const rawLimit = Number(args.limit)
+      const limit = Number.isInteger(rawLimit) ? Math.min(Math.max(rawLimit, 1), 30) : 15
+      const search = String(args.search ?? '').trim().slice(0, 50)
+      const privacyNotice = '已按隐私白名单剔除顾客姓名、手机号、收货地址、openid/unionid 及支付凭证'
+
+      if (section === 'overview') {
+        const data = await buildOnlineCatalogOverview(user, db)
+        return {
+          ok: true,
+          section,
+          unit: '元（yuan）',
+          privacyNotice,
+          archiveLatestImportedAt: data.archiveLatestImportedAt || null,
+          freshnessNote: '小程序订单来自本地只读归档镜像，如需秒级最新微信订单请先在管理台同步',
+          products: data.products,
+          orders: {
+            todayCount: data.orders?.today ?? 0,
+            todayYuan: centsToYuanText(data.orders?.todayCents),
+            last7Count: data.orders?.last7 ?? 0,
+            last7Yuan: centsToYuanText(data.orders?.last7Cents),
+            archiveTodayCount: data.orders?.archiveToday ?? 0,
+            archiveTodayYuan: centsToYuanText(data.orders?.archiveTodayCents),
+          },
+          fulfillment: data.fulfillment,
+          refunds: data.refunds,
+          archiveByState: data.archiveByState || {},
+        }
+      }
+
+      if (section === 'pending_shipments') {
+        const data = await listOnlineArchiveOrdersSafe(user, { state: 'PENDING_SHIPMENT', search, limit }, db)
+        return {
+          ok: true,
+          section,
+          unit: '元（yuan）',
+          privacyNotice,
+          archiveLatestImportedAt: data.archiveLatestImportedAt || null,
+          pendingTotal: data.total,
+          byState: data.byState || {},
+          orders: (data.orders || []).map((o) => ({
+            orderRef: o.orderRef,
+            stateLabel: o.stateLabel,
+            deliveryLabel: o.deliveryLabel,
+            storeName: o.storeName,
+            paidYuan: centsToYuanText(o.paidCents),
+            refundYuan: centsToYuanText(o.refundCents),
+            carrier: o.carrier,
+            createdAt: o.createdAt,
+            paidAt: o.paidAt,
+            items: o.items,
+          })),
+        }
+      }
+
+      if (section === 'analytics') {
+        const rawDays = Number(args.days)
+        const days = Number.isInteger(rawDays) ? Math.min(Math.max(rawDays, 7), 90) : 30
+        const data = await buildOnlineCatalogAnalytics(user, { days, productLimit: Math.min(limit, 20) }, db)
+        return {
+          ok: true,
+          section,
+          unit: '元（yuan）',
+          days: data.days,
+          privacyNotice,
+          archiveLatestImportedAt: data.archiveLatestImportedAt || null,
+          totals: {
+            orders: data.totals?.orders ?? 0,
+            paidOrders: data.totals?.paidOrders ?? 0,
+            cancelled: data.totals?.cancelled ?? 0,
+            paidYuan: centsToYuanText(data.totals?.paidCents),
+            grossYuan: centsToYuanText(data.totals?.grossCents),
+            refundYuan: centsToYuanText(data.totals?.refundCents),
+            refundedOrders: data.totals?.refundedOrders ?? 0,
+            refundRatePct: data.totals?.refundRate != null ? `${data.totals.refundRate}%` : null,
+            avgOrderYuan: centsToYuanText(data.totals?.avgOrderCents),
+          },
+          topProducts: (data.top || []).map((p) => ({
+            name: p.name,
+            quantity: p.quantity,
+            orders: p.orders,
+            amountYuan: centsToYuanText(p.amountCents),
+          })),
+          recentDailySeries: (data.series || []).slice(-14).map((s) => ({
+            date: s.date,
+            orders: s.orders,
+            paidYuan: centsToYuanText(s.paidCents),
+          })),
+        }
+      }
+
+      if (section === 'products') {
+        const status = String(args.productStatus || '').trim().toUpperCase()
+        const data = await listOnlineProductProfilesSummary(user, { status, search, limit }, db)
+        return {
+          ok: true,
+          section,
+          unit: '元（yuan）',
+          privacyNotice,
+          archiveLatestImportedAt: data.archiveLatestImportedAt || null,
+          summary: data.summary,
+          products: (data.products || []).map((p) => ({
+            mpId: p.mpId,
+            title: p.title,
+            categoryName: p.categoryName,
+            status: p.status,
+            publishState: p.publishState,
+            salePriceYuan: centsToYuanText(p.salePriceCents),
+            combo: p.combo,
+            publishedAt: p.publishedAt,
+          })),
+        }
+      }
+
+      // refunds
+      const data = await listOnlineRefundsSummarySafe(user, { limit }, db)
+      return {
+        ok: true,
+        section: 'refunds',
+        unit: '元（yuan）',
+        privacyNotice,
+        archiveLatestImportedAt: data.archiveLatestImportedAt || null,
+        settlementRefunds: {
+          total: data.settlementRefunds?.total ?? 0,
+          pending: data.settlementRefunds?.pending ?? 0,
+          settled: data.settlementRefunds?.settled ?? 0,
+          totalYuan: centsToYuanText(data.settlementRefunds?.totalCents),
+          recent: (data.settlementRefunds?.recent || []).map((r) => ({
+            refundRef: r.refundRef,
+            statusLabel: r.statusLabel,
+            totalYuan: centsToYuanText(r.totalCents),
+            wechatYuan: centsToYuanText(r.wechatCents),
+            sweetCardYuan: centsToYuanText(r.sweetCardCents),
+            createdAt: r.createdAt,
+          })),
+        },
+        archiveRefunds: {
+          count: data.archiveRefunds?.count ?? 0,
+          refundYuan: centsToYuanText(data.archiveRefunds?.refundCents),
+        },
+      }
+    },
+
+    async get_sweet_card_and_service_queue(user, args = {}) {
+      const store = cleanOptionalStore(args.store)
+      const includeSweetCard = args.includeSweetCard !== false
+      const includeServices = args.includeServices !== false
+      const privacyNotice = '已按隐私白名单剔除收件人姓名、手机号、地址、发票抬头与税号等个人/隐私信息'
+
+      const [sweetCardRes, servicesRes] = await Promise.allSettled([
+        includeSweetCard ? buildSweetCardOverview(user, { businessPurpose: 'COMMERCIAL', archived: 'false' }, db) : Promise.resolve(null),
+        includeServices ? summarizePendingStoreServices(user, { store }, db) : Promise.resolve(null),
+      ])
+
+      const sweetCard = !includeSweetCard
+        ? { skipped: true }
+        : sweetCardRes.status === 'fulfilled'
+          ? {
+              ok: true,
+              businessPurpose: sweetCardRes.value.businessPurpose,
+              count: sweetCardRes.value.count,
+              issued: sweetCardRes.value.issued,
+              claimed: sweetCardRes.value.claimed,
+              statusCounts: sweetCardRes.value.statusCounts,
+              initialAmountYuan: centsToYuanText(sweetCardRes.value.initialAmountCents),
+              balanceYuan: centsToYuanText(sweetCardRes.value.balanceCents),
+            }
+          : formatSafeToolError(sweetCardRes.reason)
+
+      let storeServices
+      if (!includeServices) {
+        storeServices = { skipped: true }
+      } else if (servicesRes.status === 'fulfilled') {
+        const inv = servicesRes.value.invoices
+        storeServices = {
+          ok: true,
+          mailing: servicesRes.value.mailing,
+          invoices: inv?.ok
+            ? {
+                ok: true,
+                pendingCount: inv.pendingCount,
+                totalAmountYuan: centsToYuanText(inv.totalAmountCents),
+                oldestPendingAt: inv.oldestPendingAt,
+                byStore: Object.fromEntries(
+                  Object.entries(inv.byStore || {}).map(([k, v]) => [k, { count: v.count, amountYuan: centsToYuanText(v.amountCents) }]),
+                ),
+              }
+            : inv,
+        }
+      } else {
+        storeServices = formatSafeToolError(servicesRes.reason)
+      }
+
+      return {
+        ok: true,
+        unit: '元（yuan）',
+        privacyNotice,
+        sweetCard,
+        storeServices,
       }
     },
   }

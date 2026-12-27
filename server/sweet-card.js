@@ -334,22 +334,46 @@ sweetCardRouter.put('/sweet-cards/pos-operators/:principalId', wrap(async (req, 
   throw httpError('甜意卡核销已自动继承门店 POS 权限，无需单独授权', 410)
 }))
 
-sweetCardRouter.get('/sweet-cards/overview', wrap(async (req, res) => {
-  requireDb(); requireAdmin(req); assertSweetCardEnabled()
-  const businessPurpose = reportPurpose(req.query.businessPurpose)
-  const archived = archiveScope(req.query.archived)
-  const where = accountOperationalWhere(businessPurpose, archived)
+export async function buildSweetCardOverview(
+  user,
+  { businessPurpose = 'COMMERCIAL', archived = 'false' } = {},
+  db = prisma,
+) {
+  if (!hasModuleAccess(user, MODULE_KEYS.SWEET_CARD) || !hasSweetCardCapability(user, SWEET_CARD_CAPABILITIES.VIEW)) {
+    throw httpError('无甜意卡权限', 403)
+  }
+  assertSweetCardEnabled()
+  const resolvedPurpose = reportPurpose(businessPurpose)
+  const resolvedArchived = archiveScope(archived)
+  const where = accountOperationalWhere(resolvedPurpose, resolvedArchived)
   const [groups, sums, expired, issued, claimed] = await Promise.all([
-    prisma.sweetCardAccount.groupBy({ by: ['status'], where, _count: { _all: true } }),
-    prisma.sweetCardAccount.aggregate({ where, _count: { _all: true }, _sum: { initialAmountCents: true, balanceCents: true } }),
-    prisma.sweetCardAccount.count({ where: { ...where, status: 'ACTIVE', expiresAt: { lte: new Date() } } }),
-    prisma.sweetCardAccount.count({ where: { ...where, issuedAt: { not: null } } }),
-    prisma.sweetCardClaim.count({ where: { account: where } }),
+    db.sweetCardAccount.groupBy({ by: ['status'], where, _count: { _all: true } }),
+    db.sweetCardAccount.aggregate({ where, _count: { _all: true }, _sum: { initialAmountCents: true, balanceCents: true } }),
+    db.sweetCardAccount.count({ where: { ...where, status: 'ACTIVE', expiresAt: { lte: new Date() } } }),
+    db.sweetCardAccount.count({ where: { ...where, issuedAt: { not: null } } }),
+    db.sweetCardClaim.count({ where: { account: where } }),
   ])
   const statusCounts = Object.fromEntries(groups.map((row) => [row.status, row._count._all]))
-  statusCounts.ACTIVE = Math.max(0, (statusCounts.ACTIVE || 0) - expired); statusCounts.EXPIRED = (statusCounts.EXPIRED || 0) + expired
-  res.json({ businessPurpose, archived, statusCounts, count: sums._count._all, issued, claimed,
-    initialAmountCents: String(sums._sum.initialAmountCents || 0), balanceCents: String(sums._sum.balanceCents || 0) })
+  statusCounts.ACTIVE = Math.max(0, (statusCounts.ACTIVE || 0) - expired)
+  statusCounts.EXPIRED = (statusCounts.EXPIRED || 0) + expired
+  return {
+    businessPurpose: resolvedPurpose,
+    archived: resolvedArchived,
+    statusCounts,
+    count: sums._count._all,
+    issued,
+    claimed,
+    initialAmountCents: String(sums._sum.initialAmountCents || 0),
+    balanceCents: String(sums._sum.balanceCents || 0),
+  }
+}
+
+sweetCardRouter.get('/sweet-cards/overview', wrap(async (req, res) => {
+  requireDb()
+  res.json(await buildSweetCardOverview(req.user, {
+    businessPurpose: req.query.businessPurpose,
+    archived: req.query.archived,
+  }))
 }))
 
 sweetCardRouter.get('/sweet-cards/reconciliation', wrap(async (req, res) => {

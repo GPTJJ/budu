@@ -22,6 +22,7 @@ const QUICK_PROMPTS = [
   '当前待审批事项与库存预警',
 ]
 
+const MP_QUICK_PROMPT = '小程序今日成交与待发货概况'
 const PAYROLL_QUICK_PROMPT = '本月员工薪酬与人效汇总'
 
 const TOOL_LABELS = {
@@ -31,6 +32,8 @@ const TOOL_LABELS = {
   get_top_selling_products: '热销单品排行',
   get_schedule_shifts: '门店排班与值班',
   get_staff_payroll_and_roi: '员工薪酬与人效',
+  get_miniprogram_overview_and_orders: '小程序成交与商品',
+  get_sweet_card_and_service_queue: '甜意卡与邮寄开票',
 }
 
 export default function AiAssistantDrawer({
@@ -38,10 +41,15 @@ export default function AiAssistantDrawer({
   remainingToday = null,
   dailyLimit = null,
   canViewPayroll = false,
+  canViewMpConsole = false,
   onRemainingChange,
   onClose,
 }) {
-  const quickPrompts = canViewPayroll ? [...QUICK_PROMPTS, PAYROLL_QUICK_PROMPT] : QUICK_PROMPTS
+  const quickPrompts = [
+    ...QUICK_PROMPTS,
+    ...(canViewMpConsole ? [MP_QUICK_PROMPT] : []),
+    ...(canViewPayroll ? [PAYROLL_QUICK_PROMPT] : []),
+  ]
   const { effectivePrivacy } = usePrivacyMode()
   const [messages, setMessages] = useState([])
   const [input, setInput] = useState('')

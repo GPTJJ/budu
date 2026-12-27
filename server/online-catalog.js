@@ -569,10 +569,15 @@ onlineCatalogRouter.post('/online-catalog/uploads', wrap(async (req, res) => {
   res.status(201).json({ ok: true, fileId, cloudPath, size, url: lookup[fileId] || '' })
 }))
 
-// 概览（只读）：商品结构 + 近 7 日与今日成交 + 待处理售后/发货
-onlineCatalogRouter.get('/online-catalog/overview', wrap(async (req, res) => {
-  if (!dbReady()) throw httpError('数据库未配置', 503)
-  requireConsole(req.user, 'overview')
+function maskOrderRef(orderNo, payNo) {
+  const raw = String(orderNo || payNo || '').trim()
+  if (!raw) return '—'
+  if (raw.length <= 6) return `***${raw.slice(-4)}`
+  return `${raw.slice(0, 4)}***${raw.slice(-4)}`
+}
+
+export async function buildOnlineCatalogOverview(user, db = prisma) {
+  requireConsole(user, 'overview')
   const now = new Date()
   const since = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000)
   const todayStart = new Date(now)
@@ -580,36 +585,57 @@ onlineCatalogRouter.get('/online-catalog/overview', wrap(async (req, res) => {
   // 净成交：已支付且未整单退款
   const settledWhere = (from) => ({ paidAt: { gte: from }, status: { not: 'REFUNDED' } })
 
-  const [productTotal, productOn, productDraft, productFailed, last7, today, refundPending, refundTotal, paidRows, shippedRows, archiveLast7, archiveToday, archivePending] = await Promise.all([
-    prisma.onlineProductProfile.count(),
-    prisma.onlineProductProfile.count({ where: { status: 'ON' } }),
-    prisma.onlineProductProfile.count({ where: { status: 'DRAFT' } }),
-    prisma.onlineProductProfile.count({ where: { publishState: 'FAILED' } }),
-    prisma.onlineSettlement.aggregate({ where: settledWhere(since), _count: { _all: true }, _sum: { totalCents: true } }),
-    prisma.onlineSettlement.aggregate({ where: settledWhere(todayStart), _count: { _all: true }, _sum: { totalCents: true } }),
-    prisma.onlineRefund.count({ where: { status: 'PENDING' } }),
-    prisma.onlineRefund.count(),
+  const [
+    productTotal,
+    productOn,
+    productDraft,
+    productFailed,
+    last7,
+    today,
+    refundPending,
+    refundTotal,
+    paidRows,
+    shippedRows,
+    archiveLast7,
+    archiveToday,
+    archivePending,
+    archiveMeta,
+    archiveGrouped,
+  ] = await Promise.all([
+    db.onlineProductProfile.count(),
+    db.onlineProductProfile.count({ where: { status: 'ON' } }),
+    db.onlineProductProfile.count({ where: { status: 'DRAFT' } }),
+    db.onlineProductProfile.count({ where: { publishState: 'FAILED' } }),
+    db.onlineSettlement.aggregate({ where: settledWhere(since), _count: { _all: true }, _sum: { totalCents: true } }),
+    db.onlineSettlement.aggregate({ where: settledWhere(todayStart), _count: { _all: true }, _sum: { totalCents: true } }),
+    db.onlineRefund.count({ where: { status: 'PENDING' } }),
+    db.onlineRefund.count(),
     // 只有「已支付且未整单退款」的订单才可能待发货
-    prisma.onlineSettlement.findMany({ where: { paidAt: { not: null }, status: { not: 'REFUNDED' } }, select: { id: true } }),
-    prisma.onlineFulfillmentAuthorization.findMany({ select: { settlementId: true } }),
+    db.onlineSettlement.findMany({ where: { paidAt: { not: null }, status: { not: 'REFUNDED' } }, select: { id: true } }),
+    db.onlineFulfillmentAuthorization.findMany({ select: { settlementId: true } }),
     // 小程序订单（legacy）在 OS 只读镜像里；概览必须一起算，否则「今日成交额 ¥0」
     // 会和交易分析（已并入归档）自相矛盾。
-    prisma.onlineOrderArchive.aggregate({
+    db.onlineOrderArchive.aggregate({
       where: { paidAt: { not: null }, createdAt: { gte: since } },
       _count: { _all: true }, _sum: { paidCents: true },
     }),
-    prisma.onlineOrderArchive.aggregate({
+    db.onlineOrderArchive.aggregate({
       where: { paidAt: { not: null }, createdAt: { gte: todayStart } },
       _count: { _all: true }, _sum: { paidCents: true },
     }),
-    prisma.onlineOrderArchive.count({ where: { status: 'PENDING_SHIPMENT' } }),
+    db.onlineOrderArchive.count({ where: { status: 'PENDING_SHIPMENT' } }),
+    db.onlineOrderArchive.aggregate({ _max: { importedAt: true } }),
+    db.onlineOrderArchive.groupBy({ by: ['status'], _count: { _all: true } }),
   ])
   const shippedIds = new Set(shippedRows.map((row) => row.settlementId))
   const pendingFulfillment = paidRows.filter((row) => !shippedIds.has(row.id)).length
+  const latestImported = archiveMeta?._max?.importedAt || null
 
-  res.json({
+  return {
     ok: true,
     generatedAt: now.toISOString(),
+    archiveLatestImportedAt: latestImported ? new Date(latestImported).toISOString() : null,
+    archiveByState: Object.fromEntries((archiveGrouped || []).map((g) => [g.status, g._count._all])),
     products: { total: productTotal, on: productOn, draft: productDraft, failed: productFailed },
     orders: {
       last7: last7._count._all + archiveLast7._count._all,
@@ -621,7 +647,13 @@ onlineCatalogRouter.get('/online-catalog/overview', wrap(async (req, res) => {
     },
     fulfillment: { paid: paidRows.length, shipped: shippedIds.size, pending: pendingFulfillment + archivePending },
     refunds: { pending: refundPending, total: refundTotal },
-  })
+  }
+}
+
+// 概览（只读）：商品结构 + 近 7 日与今日成交 + 待处理售后/发货
+onlineCatalogRouter.get('/online-catalog/overview', wrap(async (req, res) => {
+  if (!dbReady()) throw httpError('数据库未配置', 503)
+  res.json(await buildOnlineCatalogOverview(req.user))
 }))
 
 // ---------------- 订单（P1，只读 + 发货） ----------------
@@ -1022,19 +1054,34 @@ export function mergeArchiveAnalytics(acc, rows) {
   return out
 }
 
-onlineCatalogRouter.get('/online-catalog/analytics', wrap(async (req, res) => {
-  if (!dbReady()) throw httpError('数据库未配置', 503)
-  requireConsole(req.user, 'data')
-  const days = integer(req.query.days, '统计天数', { min: 7, max: 90, fallback: 30 })
-  const productLimit = integer(req.query.productLimit, '商品榜数量', { min: 1, max: 50, fallback: 10 })
-  const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000)
+export async function buildOnlineCatalogAnalytics(user, { days = 30, productLimit = 10 } = {}, db = prisma) {
+  requireConsole(user, 'data')
+  const safeDays = integer(days, '统计天数', { min: 7, max: 90, fallback: 30 })
+  const safeProductLimit = integer(productLimit, '商品榜数量', { min: 1, max: 50, fallback: 10 })
+  const since = new Date(Date.now() - safeDays * 24 * 60 * 60 * 1000)
 
-  const rows = await prisma.onlineSettlement.findMany({
-    where: { createdAt: { gte: since } },
-    include: { quote: { select: { snapshot: true } }, refunds: { select: { totalCents: true, status: true } } },
-    orderBy: { createdAt: 'asc' },
-    take: 500,
-  })
+  const [rows, archiveRows, archiveMeta] = await Promise.all([
+    db.onlineSettlement.findMany({
+      where: { createdAt: { gte: since } },
+      include: { quote: { select: { snapshot: true } }, refunds: { select: { totalCents: true, status: true } } },
+      orderBy: { createdAt: 'asc' },
+      take: 500,
+    }),
+    db.onlineOrderArchive.findMany({
+      where: { createdAt: { gte: since } },
+      select: {
+        createdAt: true,
+        status: true,
+        paidAt: true,
+        paidCents: true,
+        refundCents: true,
+        items: true,
+        importedAt: true,
+      },
+      take: 2000,
+    }),
+    db.onlineOrderArchive.aggregate({ _max: { importedAt: true } }),
+  ])
 
   const buckets = new Map()
   const products = new Map()
@@ -1075,10 +1122,6 @@ onlineCatalogRouter.get('/online-catalog/analytics', wrap(async (req, res) => {
   }
 
   // 历史订单（CloudBase 归档）：并入同一条曲线（口径见 mergeArchiveAnalytics）
-  const archiveRows = await prisma.onlineOrderArchive.findMany({
-    where: { createdAt: { gte: since } },
-    take: 2000,
-  })
   const archive = mergeArchiveAnalytics({ buckets, products }, archiveRows)
   paidOrders += archive.paidOrders
   grossCents += archive.grossCents
@@ -1088,12 +1131,14 @@ onlineCatalogRouter.get('/online-catalog/analytics', wrap(async (req, res) => {
   cancelled += archive.cancelled
 
   const series = [...buckets.values()].sort((a, b) => a.date.localeCompare(b.date))
-  const top = [...products.values()].sort((a, b) => b.amountCents - a.amountCents).slice(0, productLimit)
+  const top = [...products.values()].sort((a, b) => b.amountCents - a.amountCents).slice(0, safeProductLimit)
+  const latestImported = archiveMeta?._max?.importedAt || null
 
-  res.json({
+  return {
     ok: true,
-    days,
+    days: safeDays,
     generatedAt: new Date().toISOString(),
+    archiveLatestImportedAt: latestImported ? new Date(latestImported).toISOString() : null,
     totals: {
       orders: rows.length + archive.orders,
       paidOrders,
@@ -1109,8 +1154,202 @@ onlineCatalogRouter.get('/online-catalog/analytics', wrap(async (req, res) => {
     top,
     archive: { orders: archive.orders, paidOrders: archive.netOrders, paidCents: archive.netCents },
     productCount: products.size,
-  })
+  }
+}
+
+onlineCatalogRouter.get('/online-catalog/analytics', wrap(async (req, res) => {
+  if (!dbReady()) throw httpError('数据库未配置', 503)
+  res.json(await buildOnlineCatalogAnalytics(req.user, {
+    days: req.query.days,
+    productLimit: req.query.productLimit,
+  }))
 }))
+
+/** AI 只读脱敏版退款汇总：绝不读取或返回顾客姓名/昵称/username/openid。 */
+export async function listOnlineRefundsSummarySafe(user, { status = '', limit = 15 } = {}, db = prisma) {
+  requireConsole(user, 'after-sales')
+  const safeStatus = text(status, 20, '状态')
+  const safeLimit = integer(limit, '条数', { min: 1, max: 30, fallback: 15 })
+  const [rows, archiveRefundAgg, archiveMeta] = await Promise.all([
+    db.onlineRefund.findMany({
+      where: safeStatus ? { status: safeStatus } : undefined,
+      select: {
+        id: true,
+        status: true,
+        totalCents: true,
+        wechatCents: true,
+        sweetCardCents: true,
+        createdAt: true,
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 200,
+    }),
+    db.onlineOrderArchive.aggregate({
+      where: { status: 'REFUNDED' },
+      _count: { _all: true },
+      _sum: { refundCents: true, paidCents: true },
+    }),
+    db.onlineOrderArchive.aggregate({ _max: { importedAt: true } }),
+  ])
+  const pending = rows.filter((r) => r.status === 'PENDING').length
+  const settled = rows.filter((r) => r.status === 'SETTLED').length
+  const totalCents = rows.reduce((sum, r) => sum + Number(r.totalCents || 0), 0)
+  const latestImported = archiveMeta?._max?.importedAt || null
+  return {
+    ok: true,
+    archiveLatestImportedAt: latestImported ? new Date(latestImported).toISOString() : null,
+    settlementRefunds: {
+      total: rows.length,
+      pending,
+      settled,
+      totalCents: String(totalCents),
+      recent: rows.slice(0, safeLimit).map((r) => ({
+        refundRef: maskOrderRef(r.id, ''),
+        status: r.status,
+        statusLabel: REFUND_STATE_LABEL[r.status] || r.status,
+        totalCents: String(r.totalCents || 0),
+        wechatCents: String(r.wechatCents || 0),
+        sweetCardCents: String(r.sweetCardCents || 0),
+        createdAt: r.createdAt,
+      })),
+    },
+    archiveRefunds: {
+      count: archiveRefundAgg?._count?._all || 0,
+      refundCents: String(archiveRefundAgg?._sum?.refundCents || archiveRefundAgg?._sum?.paidCents || 0),
+    },
+  }
+}
+
+/** AI 只读脱敏版小程序归档订单列表：数据库层显式 select 剔除姓名/手机/地址/交易号/运单号/raw。 */
+export async function listOnlineArchiveOrdersSafe(user, { state = '', search = '', limit = 15 } = {}, db = prisma) {
+  requireConsole(user, 'orders', 'shipments')
+  const safeState = text(state, 20, '状态')
+  const safeSearch = text(search, 50, '搜索词')
+  const safeLimit = integer(limit, '条数', { min: 1, max: 30, fallback: 15 })
+  const where = {}
+  if (safeState) where.status = safeState
+  if (safeSearch) {
+    where.OR = [
+      { orderNo: { contains: safeSearch } },
+      { payNo: { contains: safeSearch } },
+    ]
+  }
+  const [total, rows, grouped, archiveMeta] = await Promise.all([
+    db.onlineOrderArchive.count({ where }),
+    db.onlineOrderArchive.findMany({
+      where,
+      select: {
+        id: true,
+        payNo: true,
+        orderNo: true,
+        status: true,
+        deliveryType: true,
+        storeName: true,
+        paidCents: true,
+        goodsCents: true,
+        shippingCents: true,
+        totalCents: true,
+        refundCents: true,
+        items: true,
+        carrier: true,
+        paidAt: true,
+        shippedAt: true,
+        createdAt: true,
+        importedAt: true,
+      },
+      orderBy: { createdAt: 'desc' },
+      take: safeLimit,
+    }),
+    db.onlineOrderArchive.groupBy({ by: ['status'], _count: { _all: true } }),
+    db.onlineOrderArchive.aggregate({ _max: { importedAt: true } }),
+  ])
+  const latestImported = archiveMeta?._max?.importedAt || null
+  return {
+    ok: true,
+    archiveLatestImportedAt: latestImported ? new Date(latestImported).toISOString() : null,
+    total,
+    byState: Object.fromEntries((grouped || []).map((g) => [g.status, g._count._all])),
+    orders: rows.map((row) => ({
+      orderRef: maskOrderRef(row.orderNo, row.payNo),
+      state: row.status,
+      stateLabel: ARCHIVE_STATE_LABEL[row.status] || row.status,
+      deliveryType: row.deliveryType,
+      deliveryLabel: row.deliveryType === 'pickup' ? '门店自提' : row.deliveryType === 'delivery' ? '快递配送' : '—',
+      storeName: row.storeName || '',
+      paidCents: String(row.paidCents || 0),
+      refundCents: String(row.refundCents || 0),
+      carrier: row.carrier || '',
+      createdAt: row.createdAt,
+      paidAt: row.paidAt,
+      shippedAt: row.shippedAt,
+      items: (Array.isArray(row.items) ? row.items : []).slice(0, 6).map((it) => ({
+        name: String(it?.productName || it?.name || ''),
+        spec: String(it?.spec || ''),
+        quantity: Number(it?.qty ?? it?.quantity) || 0,
+      })),
+    })),
+  }
+}
+
+/** AI 只读版小程序商品档案摘要：纯本地 PG，不调 CloudBase withDisplayMedia。 */
+export async function listOnlineProductProfilesSummary(user, { status = '', search = '', limit = 30 } = {}, db = prisma) {
+  requireConsole(user, 'products')
+  const safeStatus = String(status || '').trim().toUpperCase()
+  const safeSearch = text(search, 50, '搜索词')
+  const safeLimit = integer(limit, '条数', { min: 1, max: 30, fallback: 30 })
+
+  const whereParts = []
+  if (safeStatus === 'FAILED') whereParts.push({ publishState: 'FAILED' })
+  else if (['ON', 'OFF', 'DRAFT'].includes(safeStatus)) whereParts.push({ status: safeStatus })
+  if (safeSearch) {
+    whereParts.push({
+      OR: [
+        { title: { contains: safeSearch } },
+        { mpId: { contains: safeSearch } },
+      ],
+    })
+  }
+  const where = whereParts.length ? { AND: whereParts } : undefined
+  const [rows, totalCount, onCount, offCount, draftCount, failedCount, archiveMeta] = await Promise.all([
+    db.onlineProductProfile.findMany({
+      where,
+      select: {
+        mpId: true,
+        title: true,
+        status: true,
+        publishState: true,
+        combo: true,
+        publishedAt: true,
+        category: { select: { name: true } },
+        inventoryItem: { select: { salePriceCents: true } },
+      },
+      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+      take: safeLimit,
+    }),
+    db.onlineProductProfile.count(),
+    db.onlineProductProfile.count({ where: { status: 'ON' } }),
+    db.onlineProductProfile.count({ where: { status: 'OFF' } }),
+    db.onlineProductProfile.count({ where: { status: 'DRAFT' } }),
+    db.onlineProductProfile.count({ where: { publishState: 'FAILED' } }),
+    db.onlineOrderArchive.aggregate({ _max: { importedAt: true } }),
+  ])
+  const latestImported = archiveMeta?._max?.importedAt || null
+  return {
+    ok: true,
+    archiveLatestImportedAt: latestImported ? new Date(latestImported).toISOString() : null,
+    summary: { total: totalCount, on: onCount, off: offCount, draft: draftCount, publishFailed: failedCount },
+    products: rows.map((p) => ({
+      mpId: p.mpId || '',
+      title: p.title || '',
+      categoryName: p.category?.name || '',
+      status: p.status,
+      publishState: p.publishState || '',
+      salePriceCents: p.inventoryItem?.salePriceCents != null ? String(p.inventoryItem.salePriceCents) : null,
+      combo: Boolean(p.combo),
+      publishedAt: p.publishedAt || null,
+    })),
+  }
+}
 
 // ---------------- 首页轮播（营销） ----------------
 

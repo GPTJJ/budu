@@ -7,6 +7,13 @@ import { canUseAiAssistant, canUseAiPayrollTool } from '../shared/accountPermiss
 import { createAiToolRegistry } from '../server/ai-tools.js'
 import { createAiAssistantRouter, sanitizeChatMessages } from '../server/ai-assistant.js'
 import { listScheduleShifts } from '../server/schedule.js'
+import {
+  buildOnlineCatalogOverview,
+  listOnlineArchiveOrdersSafe,
+  listOnlineProductProfilesSummary,
+  listOnlineRefundsSummarySafe,
+} from '../server/online-catalog.js'
+import { summarizePendingStoreServices } from '../server/v2.js'
 
 const FAKE_KEY = 'sk-test-placeholder-never-log-me-9999'
 
@@ -664,5 +671,199 @@ test('v1.1 薪酬与人效工具：fail-closed、门店隔离、ROI 口径、脱
     assert.equal(auditText.includes('测试员工A'), false)
     assert.equal(auditText.includes('5900'), false)
     assert.equal(auditText.includes(SECRET_PHONE), false)
+  })
+})
+
+test('v1.2 小程序模块权限矩阵、archiveLatestImportedAt 与顾客隐私脱敏强断言', async () => {
+  const PII_NAME = '张三真实姓名'
+  const PII_PHONE = '13911112222'
+  const PII_ADDR = '北京市西城区测试街道99号院'
+  const PII_OPENID = 'wx_openid_secret_abc'
+  const PII_UNIONID = 'unionid_secret_xyz'
+  const PII_TXN = '4200001999202612270001'
+  const PII_TAX = '91110000MA00XXXX99'
+  const IMPORTED_AT = new Date('2026-12-27T06:00:00.000Z')
+
+  const mockDb = {
+    onlineProductProfile: {
+      count: async ({ where } = {}) => (where?.status === 'ON' ? 8 : where?.status === 'OFF' ? 2 : where?.status === 'DRAFT' ? 1 : where?.publishState === 'FAILED' ? 1 : 12),
+      findMany: async () => [{
+        mpId: 'mp-1',
+        title: '经典海盐太妃糖',
+        status: 'ON',
+        publishState: 'PUBLISHED',
+        combo: false,
+        publishedAt: IMPORTED_AT,
+        category: { name: '太妃糖' },
+        inventoryItem: { salePriceCents: 6800n },
+      }],
+    },
+    onlineSettlement: {
+      aggregate: async () => ({ _count: { _all: 2 }, _sum: { totalCents: 13600n } }),
+      findMany: async () => [{ id: 'os-1' }, { id: 'os-2' }],
+    },
+    onlineFulfillmentAuthorization: {
+      findMany: async () => [{ settlementId: 'os-1' }],
+    },
+    onlineRefund: {
+      count: async () => 1,
+      findMany: async () => [{
+        id: 'ref-20261227-001',
+        status: 'PENDING',
+        totalCents: 6800n,
+        wechatCents: 6800n,
+        sweetCardCents: 0n,
+        createdAt: IMPORTED_AT,
+        settlement: { user: { displayName: PII_NAME, username: PII_OPENID } },
+      }],
+    },
+    onlineOrderArchive: {
+      count: async () => 1,
+      aggregate: async () => ({ _max: { importedAt: IMPORTED_AT }, _count: { _all: 3 }, _sum: { paidCents: 20400n, refundCents: 6800n } }),
+      groupBy: async () => [{ status: 'PENDING_SHIPMENT', _count: { _all: 1 } }, { status: 'COMPLETED', _count: { _all: 2 } }],
+      findMany: async ({ select }) => {
+        // 强断言 DB 层 select 绝不请求隐私列
+        assert.equal(Boolean(select.recipientName), false)
+        assert.equal(Boolean(select.recipientPhone), false)
+        assert.equal(Boolean(select.recipientAddress), false)
+        assert.equal(Boolean(select.transactionId), false)
+        assert.equal(Boolean(select.trackingNo), false)
+        assert.equal(Boolean(select.raw), false)
+        return [{
+          id: 'arc-1',
+          payNo: 'PAY202612270001',
+          orderNo: 'ORD202612270001',
+          status: 'PENDING_SHIPMENT',
+          deliveryType: 'delivery',
+          storeName: '官舍店',
+          paidCents: 6800n,
+          goodsCents: 6800n,
+          shippingCents: 0n,
+          totalCents: 6800n,
+          refundCents: 0n,
+          carrier: 'SF',
+          paidAt: IMPORTED_AT,
+          shippedAt: null,
+          createdAt: IMPORTED_AT,
+          importedAt: IMPORTED_AT,
+          items: [{ productName: '海盐太妃糖', spec: '250g', qty: 2 }],
+          recipientName: PII_NAME,
+          recipientPhone: PII_PHONE,
+          recipientAddress: PII_ADDR,
+          transactionId: PII_TXN,
+          raw: { openid: PII_OPENID, unionid: PII_UNIONID },
+        }]
+      },
+    },
+    mailingRecord: {
+      findMany: async ({ select }) => {
+        assert.equal(Boolean(select.recipientName), false)
+        assert.equal(Boolean(select.phone), false)
+        assert.equal(Boolean(select.address), false)
+        return [{ storeKey: 'guanshe', status: 'pending', createdAt: IMPORTED_AT, phone: PII_PHONE, address: PII_ADDR }]
+      },
+    },
+    invoice: {
+      findMany: async ({ select }) => {
+        assert.equal(Boolean(select.taxNo), false)
+        assert.equal(Boolean(select.companyName), false)
+        assert.equal(Boolean(select.email), false)
+        return [{ storeKey: 'guanshe', status: 'pending', amountCents: 12000n, createdAt: IMPORTED_AT, taxNo: PII_TAX }]
+      },
+    },
+  }
+
+  // 显式仅开 overview，关闭 orders / data / products / after-sales
+  const overviewOnlyAdmin = {
+    id: 'u-mp1',
+    username: 'mp-adm',
+    role: 'admin',
+    status: 'active',
+    permissions: {
+      mpConsole: {
+        modules: { overview: true, products: false, orders: false, 'after-sales': false, shipments: false, marketing: false, data: false, settings: false },
+      },
+      modules: { 'store-mailing': false, 'finance-invoice': true, 'sweet-card': false },
+    },
+    storeKeys: ['guanshe'],
+  }
+  const devUser = { id: 'u-dev', username: 'dev', role: 'developer', status: 'active' }
+
+  // 权限断言
+  const ovOk = await buildOnlineCatalogOverview(overviewOnlyAdmin, mockDb)
+  assert.equal(ovOk.ok, true)
+  assert.equal(ovOk.archiveLatestImportedAt, IMPORTED_AT.toISOString())
+  await assert.rejects(() => listOnlineArchiveOrdersSafe(overviewOnlyAdmin, {}, mockDb), (err) => err.status === 403)
+  await assert.rejects(() => listOnlineProductProfilesSummary(overviewOnlyAdmin, {}, mockDb), (err) => err.status === 403)
+  await assert.rejects(() => listOnlineRefundsSummarySafe(overviewOnlyAdmin, {}, mockDb), (err) => err.status === 403)
+
+  // 服务队列：邮寄无权返回 403 段，开票正常且不含税号
+  const svc = await summarizePendingStoreServices(overviewOnlyAdmin, {}, mockDb)
+  assert.equal(svc.mailing.ok, false)
+  assert.equal(svc.mailing.status, 403)
+  assert.equal(svc.invoices.ok, true)
+  assert.equal(svc.invoices.totalAmountCents, '12000')
+  assert.equal(JSON.stringify(svc).includes(PII_TAX), false)
+
+  // AI 工具层：验证 8 个工具总数、脱敏白名单与甜意卡降级
+  const registry = createAiToolRegistry({
+    db: mockDb,
+    buildSweetCardOverview: async () => {
+      const err = new Error('甜意卡未启用')
+      err.status = 403
+      throw err
+    },
+  })
+  assert.equal(registry.definitions.length, 8)
+
+  const pendingRaw = await registry.execute('get_miniprogram_overview_and_orders', '{"section":"pending_shipments"}', devUser)
+  const pending = JSON.parse(pendingRaw)
+  assert.equal(pending.ok, true)
+  assert.equal(pending.archiveLatestImportedAt, IMPORTED_AT.toISOString())
+  assert.equal(pending.orders[0].paidYuan, '68.00')
+  assert.equal(pendingRaw.includes(PII_NAME), false)
+  assert.equal(pendingRaw.includes(PII_PHONE), false)
+  assert.equal(pendingRaw.includes(PII_ADDR), false)
+  assert.equal(pendingRaw.includes(PII_OPENID), false)
+  assert.equal(pendingRaw.includes(PII_UNIONID), false)
+  assert.equal(pendingRaw.includes(PII_TXN), false)
+
+  const productsRaw = await registry.execute('get_miniprogram_overview_and_orders', '{"section":"products","productStatus":"ON"}', devUser)
+  const productsRes = JSON.parse(productsRaw)
+  assert.equal(productsRes.ok, true)
+  assert.equal(productsRes.products[0].salePriceYuan, '68.00')
+
+  const refundsRaw = await registry.execute('get_miniprogram_overview_and_orders', '{"section":"refunds"}', devUser)
+  assert.equal(refundsRaw.includes(PII_NAME), false)
+  assert.equal(refundsRaw.includes(PII_OPENID), false)
+
+  const queueRaw = await registry.execute('get_sweet_card_and_service_queue', '{}', devUser)
+  const queue = JSON.parse(queueRaw)
+  assert.equal(queue.ok, true)
+  assert.equal(queue.sweetCard.ok, false)
+  assert.equal(queue.storeServices.invoices.totalAmountYuan, '120.00')
+  assert.equal(queueRaw.includes(PII_PHONE), false)
+  assert.equal(queueRaw.includes(PII_ADDR), false)
+  assert.equal(queueRaw.includes(PII_TAX), false)
+
+  // /ai/status 返回 canViewMpConsole 断言
+  const noMpAdmin = {
+    id: 'u-nomp',
+    username: 'nomp',
+    role: 'admin',
+    status: 'active',
+    permissions: { mpConsole: { modules: { overview: false, products: false, orders: false, 'after-sales': false, shipments: false, marketing: false, data: false, settings: false } } },
+  }
+  const router = createAiAssistantRouter({
+    env: { AI_ASSISTANT_ENABLED: '1', DEEPSEEK_API_KEY: FAKE_KEY },
+    toolRegistry: registry,
+    emitAudit: () => {},
+  })
+  const map = { dev: devUser, noMp: noMpAdmin }
+  await withServer(router, (req) => map[req.headers['x-role']], async (baseUrl) => {
+    const devStatus = await (await fetch(`${baseUrl}/api/v2/ai/status`, { headers: { 'x-role': 'dev' } })).json()
+    const noMpStatus = await (await fetch(`${baseUrl}/api/v2/ai/status`, { headers: { 'x-role': 'noMp' } })).json()
+    assert.equal(devStatus.canViewMpConsole, true)
+    assert.equal(noMpStatus.canViewMpConsole, false)
   })
 })

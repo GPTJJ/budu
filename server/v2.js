@@ -1555,6 +1555,73 @@ export async function listStockAlerts(user, { store = '' } = {}, db = prisma) {
   }
 }
 
+/** AI 只读脱敏版门店待处理邮寄与开票摘要：数据库层显式 select 剔除收件人/手机/地址/抬头/税号/邮箱。 */
+export async function summarizePendingStoreServices(user, { store = '' } = {}, db = prisma) {
+  if (!user || user.status === 'disabled' || user.role === 'public' || user.role === 'cashier') {
+    throw bad('无权限', 403)
+  }
+  const storeKey = String(store || '').trim()
+  if (storeKey && !canStore(user, storeKey)) throw bad('无权限', 403)
+  const storeFilter = whereStores(user, storeKey || undefined)
+
+  let mailing
+  if (!hasModuleAccess(user, MODULE_KEYS.STORE_MAILING)) {
+    mailing = { ok: false, status: 403, error: '当前账号未开通门店邮寄查看权限' }
+  } else {
+    const rows = await db.mailingRecord.findMany({
+      where: { deletedAt: null, status: 'pending', storeKey: storeFilter },
+      select: { storeKey: true, status: true, createdAt: true },
+      orderBy: { createdAt: 'asc' },
+      take: 500,
+    })
+    const byStore = {}
+    for (const r of rows || []) {
+      const k = r.storeKey || 'unknown'
+      byStore[k] = (byStore[k] || 0) + 1
+    }
+    const oldestAt = rows?.length ? rows[0].createdAt : null
+    mailing = {
+      ok: true,
+      pendingCount: (rows || []).length,
+      oldestPendingAt: oldestAt ? new Date(oldestAt).toISOString() : null,
+      byStore,
+    }
+  }
+
+  let invoices
+  if (!hasModuleAccess(user, MODULE_KEYS.FINANCE_INVOICE)) {
+    invoices = { ok: false, status: 403, error: '当前账号未开通发票开具查看权限' }
+  } else {
+    const rows = await db.invoice.findMany({
+      where: { deletedAt: null, status: 'pending', storeKey: storeFilter },
+      select: { storeKey: true, status: true, amountCents: true, createdAt: true },
+      orderBy: { createdAt: 'asc' },
+      take: 500,
+    })
+    const byStore = {}
+    let totalAmountCents = 0n
+    for (const r of rows || []) {
+      const k = r.storeKey || 'unknown'
+      byStore[k] = byStore[k] || { count: 0, amountCents: 0n }
+      byStore[k].count += 1
+      byStore[k].amountCents += BigInt(r.amountCents || 0)
+      totalAmountCents += BigInt(r.amountCents || 0)
+    }
+    const oldestAt = rows?.length ? rows[0].createdAt : null
+    invoices = {
+      ok: true,
+      pendingCount: (rows || []).length,
+      totalAmountCents: totalAmountCents.toString(),
+      oldestPendingAt: oldestAt ? new Date(oldestAt).toISOString() : null,
+      byStore: Object.fromEntries(
+        Object.entries(byStore).map(([k, v]) => [k, { count: v.count, amountCents: v.amountCents.toString() }]),
+      ),
+    }
+  }
+
+  return { ok: true, mailing, invoices }
+}
+
 v2Router.get('/stock/alerts', wrap(async (req, res) => {
   if (!dbReady()) throw bad('数据库未配置', 503)
   res.json(await listStockAlerts(req.user, { store: String(req.query.store || '') }))
