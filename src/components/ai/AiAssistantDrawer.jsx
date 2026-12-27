@@ -8,6 +8,9 @@ import {
   File,
   FileText,
   Image as ImageIcon,
+  ImagePlus,
+  Loader2,
+  Mic,
   RotateCcw,
   Send,
   Sparkles,
@@ -22,12 +25,23 @@ import {
   OverlayViewport,
 } from '../overlay/OverlayPrimitives'
 import { api } from '../../utils/api'
+import { compressImageToDataUrl, createWavRecorder, isAudioRecordingSupported } from '../../utils/aiMedia'
 import { downloadFile } from '../../utils/downloadFile'
 import { usePrivacyMode } from '../../visibility'
 
 const CLIENT_TIMEOUT_MS = 55000
+const TRANSCRIBE_TIMEOUT_MS = 25000
 const MAX_INPUT_CHARS = 1000
 const MAX_HISTORY_ASSISTANT_CHARS = 4000
+const MAX_CHAT_IMAGES = 2
+const MAX_RECORD_SECONDS = 60
+
+function formatRecordTimer(seconds) {
+  const s = Math.max(0, Math.floor(Number(seconds) || 0))
+  const mm = String(Math.floor(s / 60)).padStart(2, '0')
+  const ss = String(s % 60).padStart(2, '0')
+  return `${mm}:${ss}`
+}
 
 function renderInlineBold(text, keyPrefix) {
   const parts = String(text || '').split(/(\*\*[^*]+\*\*)/g)
@@ -527,15 +541,39 @@ export default function AiAssistantDrawer({
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [previewCard, setPreviewCard] = useState(null)
+  const [pendingImages, setPendingImages] = useState([])
+  const [compressingImages, setCompressingImages] = useState(false)
+  const [recording, setRecording] = useState(false)
+  const [recordingSeconds, setRecordingSeconds] = useState(0)
+  const [transcribing, setTranscribing] = useState(false)
   const abortRef = useRef(null)
+  const transcribeAbortRef = useRef(null)
+  const recorderRef = useRef(null)
+  const fileInputRef = useRef(null)
   const scrollEndRef = useRef(null)
   const textareaRef = useRef(null)
+
+  const cancelActiveMedia = () => {
+    if (recorderRef.current) {
+      const active = recorderRef.current
+      recorderRef.current = null
+      void active.cancel()
+    }
+    if (transcribeAbortRef.current) {
+      transcribeAbortRef.current.abort()
+      transcribeAbortRef.current = null
+    }
+    setRecording(false)
+    setRecordingSeconds(0)
+    setTranscribing(false)
+  }
 
   const abortInFlight = () => {
     if (abortRef.current) {
       abortRef.current.abort()
       abortRef.current = null
     }
+    cancelActiveMedia()
   }
 
   useEffect(() => {
@@ -560,18 +598,173 @@ export default function AiAssistantDrawer({
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' })
-  }, [messages, loading, error])
+  }, [messages, loading, error, pendingImages.length, recording, transcribing])
 
-  const sendMessage = async (rawText) => {
-    const content = String(rawText ?? input).trim()
-    if (!content || loading) return
-    if (content.length > MAX_INPUT_CHARS) {
-      setError(`单条提问不能超过 ${MAX_INPUT_CHARS} 字`)
+  const handleImagePick = async (event) => {
+    const fileList = Array.from(event.target.files || [])
+    event.target.value = ''
+    if (fileList.length === 0) return
+    const remainingSlots = MAX_CHAT_IMAGES - pendingImages.length
+    if (remainingSlots <= 0) {
+      setError(`单次最多上传 ${MAX_CHAT_IMAGES} 张图片`)
+      return
+    }
+    if (fileList.length > remainingSlots) {
+      setError(`单次最多上传 ${MAX_CHAT_IMAGES} 张图片，已仅处理前 ${remainingSlots} 张`)
+    } else {
+      setError('')
+    }
+    const targets = fileList.slice(0, remainingSlots)
+    setCompressingImages(true)
+    try {
+      const compressed = []
+      for (const file of targets) {
+        const result = await compressImageToDataUrl(file)
+        compressed.push({
+          id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          name: String(file.name || 'image.jpg'),
+          dataUrl: result.dataUrl,
+        })
+      }
+      if (compressed.length > 0) {
+        setPendingImages((prev) => [...prev, ...compressed].slice(0, MAX_CHAT_IMAGES))
+      }
+    } catch (err) {
+      setError(err?.message || '图片处理失败，请重试')
+    } finally {
+      setCompressingImages(false)
+    }
+  }
+
+  const removePendingImage = (id) => {
+    setPendingImages((prev) => prev.filter((img) => img.id !== id))
+  }
+
+  const uploadWavAndFillInput = async (blob) => {
+    const controller = new AbortController()
+    transcribeAbortRef.current = controller
+    const timeoutId = window.setTimeout(() => controller.abort(), TRANSCRIBE_TIMEOUT_MS)
+    setTranscribing(true)
+    setError('')
+    try {
+      const formData = new FormData()
+      formData.append('file', blob, 'recording.wav')
+      const res = await fetch('/api/v2/ai/transcribe', {
+        method: 'POST',
+        credentials: 'same-origin',
+        body: formData,
+        signal: controller.signal,
+      })
+      let data = null
+      try {
+        data = await res.json()
+      } catch {
+        /* 空响应体 */
+      }
+      if (!res.ok) {
+        throw new Error(data?.error || `语音转写失败（${res.status}）`)
+      }
+      const text = String(data?.text || '').trim()
+      if (!text) {
+        setError('未识别到清晰语音，请靠近麦克风重试')
+        return
+      }
+      setInput((prev) => {
+        const merged = prev.trim() ? `${prev.trim()} ${text}` : text
+        return merged.slice(0, MAX_INPUT_CHARS)
+      })
+      window.setTimeout(() => textareaRef.current?.focus?.(), 0)
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        setError('语音转写超时或已取消，请重试')
+      } else {
+        setError(err?.message || '语音转写失败，请重试')
+      }
+    } finally {
+      window.clearTimeout(timeoutId)
+      if (transcribeAbortRef.current === controller) transcribeAbortRef.current = null
+      setTranscribing(false)
+    }
+  }
+
+  const stopRecordingAndTranscribe = async () => {
+    const active = recorderRef.current
+    if (!active) return
+    recorderRef.current = null
+    setRecording(false)
+    setRecordingSeconds(0)
+    try {
+      const result = await active.stop()
+      if (!result?.blob) return
+      await uploadWavAndFillInput(result.blob)
+    } catch (err) {
+      setError(err?.message || '录音失败，请重试')
+    }
+  }
+
+  const cancelRecording = () => {
+    const active = recorderRef.current
+    if (!active) return
+    recorderRef.current = null
+    setRecording(false)
+    setRecordingSeconds(0)
+    void active.cancel()
+  }
+
+  const handleMicClick = async () => {
+    if (loading || transcribing) return
+    if (recording) {
+      await stopRecordingAndTranscribe()
+      return
+    }
+    if (!isAudioRecordingSupported()) {
+      setError('当前浏览器不支持录音，请改用文字输入')
       return
     }
     setError('')
-    setInput('')
-    const userMsg = { id: `u-${Date.now()}`, role: 'user', content }
+    const recorder = createWavRecorder({
+      maxSeconds: MAX_RECORD_SECONDS,
+      onTick: (sec) => setRecordingSeconds(sec),
+      onAutoStop: () => {
+        void stopRecordingAndTranscribe()
+      },
+    })
+    recorderRef.current = recorder
+    try {
+      await recorder.start()
+      setRecording(true)
+      setRecordingSeconds(0)
+    } catch (err) {
+      recorderRef.current = null
+      setRecording(false)
+      setRecordingSeconds(0)
+      setError(err?.message || '无法开启麦克风，请重试')
+    }
+  }
+
+  const sendMessage = async (rawText) => {
+    const isQuickPrompt = typeof rawText === 'string'
+    const rawImages = isQuickPrompt ? [] : pendingImages
+    const trimmed = String(rawText ?? input).trim()
+    if ((!trimmed && rawImages.length === 0) || loading || transcribing || compressingImages) return
+    if (recording) return
+    if (trimmed.length > MAX_INPUT_CHARS) {
+      setError(`单条提问不能超过 ${MAX_INPUT_CHARS} 字`)
+      return
+    }
+    const content = trimmed || '请分析图片内容'
+    const imageUrls = rawImages.map((img) => img.dataUrl)
+    setError('')
+    if (!isQuickPrompt) {
+      setInput('')
+      setPendingImages([])
+    }
+    const userMsg = {
+      id: `u-${Date.now()}`,
+      role: 'user',
+      content,
+      ...(imageUrls.length > 0 ? { images: imageUrls } : {}),
+    }
     const nextHistory = [...messages, userMsg]
     setMessages(nextHistory)
     setLoading(true)
@@ -581,6 +774,7 @@ export default function AiAssistantDrawer({
     const timeoutId = window.setTimeout(() => controller.abort(), CLIENT_TIMEOUT_MS)
 
     try {
+      // 历史 messages 仅发送纯文本，不重复回传旧图 base64。
       const payload = {
         messages: nextHistory.slice(-10).map((m) => ({
           role: m.role,
@@ -588,6 +782,7 @@ export default function AiAssistantDrawer({
             ? `${m.content.slice(0, MAX_HISTORY_ASSISTANT_CHARS - 1)}…`
             : m.content,
         })),
+        ...(imageUrls.length > 0 ? { images: imageUrls } : {}),
       }
       const data = await api('/v2/ai/chat', {
         method: 'POST',
@@ -626,8 +821,10 @@ export default function AiAssistantDrawer({
   }
 
   const handleClear = () => {
-    if (loading) abortInFlight()
+    abortInFlight()
     setMessages([])
+    setPendingImages([])
+    setInput('')
     setError('')
     setLoading(false)
   }
@@ -645,7 +842,7 @@ export default function AiAssistantDrawer({
     <OverlayViewport
       role="dialog"
       aria-modal="true"
-      aria-label="AI 经营助手"
+      aria-label="柚白"
       data-swipe-back-ignore="true"
       data-pull-to-refresh-ignore="true"
       className="fixed inset-0 z-50 flex justify-end bg-slate-900/35 backdrop-blur-[2px]"
@@ -661,9 +858,9 @@ export default function AiAssistantDrawer({
                 <Sparkles className="h-4 w-4" />
               </span>
               <div className="min-w-0">
-                <h2 className="truncate text-sm font-bold text-ink">AI 经营助手</h2>
+                <h2 className="truncate text-sm font-bold text-ink">柚白</h2>
                 <p className="truncate text-[11px] text-ink-tertiary">
-                  只读数据查询
+                  budu 经营中枢
                   {typeof remainingToday === 'number' && typeof dailyLimit === 'number'
                     ? ` · 今日剩余 ${remainingToday}/${dailyLimit}`
                     : ''}
@@ -686,7 +883,7 @@ export default function AiAssistantDrawer({
                 type="button"
                 onClick={handleClose}
                 className="grid h-9 w-9 place-items-center rounded-lg text-ink-secondary transition hover:bg-slate-100 hover:text-ink"
-                aria-label="关闭 AI 助手"
+                aria-label="关闭柚白"
                 title="关闭"
               >
                 <X className="h-4 w-4" />
@@ -742,6 +939,19 @@ export default function AiAssistantDrawer({
                       : 'border border-slate-200/80 bg-slate-50/80 text-ink'
                   }`}
                 >
+                  {msg.role === 'user' && Array.isArray(msg.images) && msg.images.length > 0 && (
+                    <div className="mb-1.5 flex flex-wrap gap-1.5">
+                      {msg.images.map((url, idx) => (
+                        <img
+                          key={`${msg.id}-img-${idx}`}
+                          src={url}
+                          alt={`已发送图片 ${idx + 1}`}
+                          style={{ outline: 'none', border: 0, boxShadow: 'none' }}
+                          className="h-16 w-16 rounded-lg object-cover"
+                        />
+                      ))}
+                    </div>
+                  )}
                   {msg.role === 'assistant' ? renderAssistantContent(msg.content) : msg.content}
                 </div>
                 {msg.role === 'assistant' && Array.isArray(msg.archiveCards) && msg.archiveCards.length > 0 && (
@@ -785,7 +995,107 @@ export default function AiAssistantDrawer({
         </OverlayScrollRegion>
 
         <OverlayFooter className="border-t border-slate-200/70 bg-white px-3 pt-2.5 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
-          <div className="flex items-end gap-2">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            className="hidden"
+            onChange={(event) => void handleImagePick(event)}
+          />
+
+          {(pendingImages.length > 0 || compressingImages) && (
+            <div className="mb-2 flex flex-wrap items-center gap-2">
+              {pendingImages.map((img) => (
+                <div key={img.id} className="relative h-14 w-14 shrink-0 overflow-hidden rounded-xl bg-slate-100">
+                  <img
+                    src={img.dataUrl}
+                    alt={img.name}
+                    style={{ outline: 'none', border: 0, boxShadow: 'none' }}
+                    className="h-full w-full object-cover"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => removePendingImage(img.id)}
+                    aria-label="移除图片"
+                    className="absolute right-0.5 top-0.5 grid h-5 w-5 place-items-center rounded-full bg-slate-900/70 text-white transition hover:bg-slate-900"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              ))}
+              {compressingImages && (
+                <span className="inline-flex items-center gap-1 text-[11px] text-ink-tertiary">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  正在压缩图片…
+                </span>
+              )}
+            </div>
+          )}
+
+          {(recording || transcribing) && (
+            <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-budu-200/80 bg-budu-50/70 px-3 py-1.5 text-xs text-budu-800">
+              <div className="flex min-w-0 items-center gap-2">
+                {recording ? (
+                  <>
+                    <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-rose-500" />
+                    <span className="truncate font-medium tabular-nums">
+                      正在录音 {formatRecordTimer(recordingSeconds)} / {formatRecordTimer(MAX_RECORD_SECONDS)}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-budu-600" />
+                    <span className="truncate font-medium">正在转写语音…</span>
+                  </>
+                )}
+              </div>
+              {recording && (
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={cancelRecording}
+                    className="rounded-lg px-2 py-1 text-[11px] font-medium text-ink-secondary transition hover:bg-white/80"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void stopRecordingAndTranscribe()}
+                    className="rounded-lg bg-budu-500 px-2 py-1 text-[11px] font-medium text-white transition hover:opacity-90"
+                  >
+                    完成转写
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="flex items-end gap-1.5">
+            <button
+              type="button"
+              disabled={loading || recording || transcribing || compressingImages || pendingImages.length >= MAX_CHAT_IMAGES}
+              onClick={() => fileInputRef.current?.click?.()}
+              className="grid h-11 w-11 shrink-0 place-items-center rounded-xl border border-slate-200/90 bg-slate-50/80 text-ink-secondary transition hover:border-budu-300 hover:bg-budu-50/60 hover:text-budu-700 disabled:cursor-not-allowed disabled:opacity-40"
+              aria-label="上传图片"
+              title="上传图片（最多 2 张）"
+            >
+              <ImagePlus className="h-[18px] w-[18px]" />
+            </button>
+            <button
+              type="button"
+              disabled={loading || transcribing || compressingImages}
+              onClick={() => void handleMicClick()}
+              className={`grid h-11 w-11 shrink-0 place-items-center rounded-xl border transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                recording
+                  ? 'border-rose-300 bg-rose-50 text-rose-600 hover:bg-rose-100'
+                  : 'border-slate-200/90 bg-slate-50/80 text-ink-secondary hover:border-budu-300 hover:bg-budu-50/60 hover:text-budu-700'
+              }`}
+              aria-label={recording ? '停止录音并转写' : '语音输入'}
+              title={recording ? '停止录音并转写' : '语音输入（最长 60 秒）'}
+            >
+              {recording ? <Square className="h-4 w-4 fill-current" /> : <Mic className="h-[18px] w-[18px]" />}
+            </button>
             <textarea
               ref={textareaRef}
               value={input}
@@ -793,8 +1103,8 @@ export default function AiAssistantDrawer({
               onKeyDown={handleKeyDown}
               maxLength={MAX_INPUT_CHARS}
               rows={2}
-              placeholder="输入想查询的经营问题（Enter 发送）"
-              className="min-h-[44px] flex-1 resize-none rounded-xl border border-slate-200/90 bg-slate-50/70 px-3 py-2 text-sm text-ink outline-none transition placeholder:text-ink-tertiary focus:border-budu-400 focus:bg-white"
+              placeholder="输入问题，或语音/拍照提问"
+              className="min-h-[44px] min-w-0 flex-1 resize-none rounded-xl border border-slate-200/90 bg-slate-50/70 px-3 py-2 text-sm text-ink outline-none transition placeholder:text-ink-tertiary focus:border-budu-400 focus:bg-white"
             />
             {loading ? (
               <button
@@ -809,7 +1119,7 @@ export default function AiAssistantDrawer({
             ) : (
               <button
                 type="button"
-                disabled={!input.trim()}
+                disabled={(!input.trim() && pendingImages.length === 0) || recording || transcribing || compressingImages}
                 onClick={() => void sendMessage()}
                 className="grid h-11 w-11 shrink-0 place-items-center rounded-xl bg-budu-500 text-white shadow-sm transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
                 aria-label="发送提问"

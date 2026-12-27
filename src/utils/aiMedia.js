@@ -1,0 +1,304 @@
+// buduAI 浏览器端媒体工具：
+// 1. 纯 Web Audio API 采集并编码 16kHz 单声道 16-bit PCM WAV（兼容 iOS PWA，规避 MediaRecorder audio/mp4 被 ASR 拒收）。
+// 2. Canvas 等比压缩图片至最长边 <= 1280px、JPEG 0.8 质量（超 1.5 MB 自动降质重压）。
+
+const TARGET_SAMPLE_RATE = 16000
+const DEFAULT_MAX_SECONDS = 60
+const DEFAULT_MAX_EDGE = 1280
+const DEFAULT_JPEG_QUALITY = 0.8
+const DEFAULT_MAX_BASE64_BYTES = Math.floor(1.5 * 1024 * 1024)
+
+function mergeFloat32Chunks(chunks, totalLength) {
+  const merged = new Float32Array(totalLength)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.length
+  }
+  return merged
+}
+
+function downsampleBuffer(samples, inputRate, outputRate = TARGET_SAMPLE_RATE) {
+  if (!samples.length) return new Float32Array(0)
+  if (!inputRate || inputRate <= outputRate) return samples
+  const ratio = inputRate / outputRate
+  const outputLength = Math.max(1, Math.round(samples.length / ratio))
+  const output = new Float32Array(outputLength)
+  let offsetResult = 0
+  let offsetBuffer = 0
+  while (offsetResult < outputLength) {
+    const nextOffsetBuffer = Math.min(samples.length, Math.round((offsetResult + 1) * ratio))
+    let sum = 0
+    let count = 0
+    for (let i = offsetBuffer; i < nextOffsetBuffer; i += 1) {
+      sum += samples[i]
+      count += 1
+    }
+    output[offsetResult] = count > 0 ? sum / count : 0
+    offsetResult += 1
+    offsetBuffer = nextOffsetBuffer
+  }
+  return output
+}
+
+function writeAscii(view, offset, str) {
+  for (let i = 0; i < str.length; i += 1) {
+    view.setUint8(offset + i, str.charCodeAt(i))
+  }
+}
+
+export function encodePcmWavBlob(samples, sampleRate = TARGET_SAMPLE_RATE) {
+  const numChannels = 1
+  const bitsPerSample = 16
+  const byteRate = sampleRate * numChannels * (bitsPerSample / 8)
+  const blockAlign = numChannels * (bitsPerSample / 8)
+  const dataSize = samples.length * 2
+  const buffer = new ArrayBuffer(44 + dataSize)
+  const view = new DataView(buffer)
+
+  writeAscii(view, 0, 'RIFF')
+  view.setUint32(4, 36 + dataSize, true)
+  writeAscii(view, 8, 'WAVE')
+  writeAscii(view, 12, 'fmt ')
+  view.setUint32(16, 16, true) // PCM chunk size
+  view.setUint16(20, 1, true) // PCM format
+  view.setUint16(22, numChannels, true)
+  view.setUint32(24, sampleRate, true)
+  view.setUint32(28, byteRate, true)
+  view.setUint16(32, blockAlign, true)
+  view.setUint16(34, bitsPerSample, true)
+  writeAscii(view, 36, 'data')
+  view.setUint32(40, dataSize, true)
+
+  let offset = 44
+  for (let i = 0; i < samples.length; i += 1) {
+    const s = Math.max(-1, Math.min(1, samples[i]))
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true)
+    offset += 2
+  }
+  return new Blob([buffer], { type: 'audio/wav' })
+}
+
+export function isAudioRecordingSupported() {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false
+  const hasGetUserMedia = Boolean(navigator.mediaDevices?.getUserMedia)
+  const hasAudioCtx = Boolean(window.AudioContext || window.webkitAudioContext)
+  return hasGetUserMedia && hasAudioCtx
+}
+
+export function createWavRecorder({ maxSeconds = DEFAULT_MAX_SECONDS, onTick, onAutoStop } = {}) {
+  let stream = null
+  let audioCtx = null
+  let sourceNode = null
+  let processorNode = null
+  let gainNode = null
+  let tickTimer = null
+  let autoStopTimer = null
+  let startedAt = 0
+  let chunks = []
+  let totalSamples = 0
+  let inputSampleRate = TARGET_SAMPLE_RATE
+  let stopped = false
+
+  const release = async () => {
+    if (tickTimer) {
+      window.clearInterval(tickTimer)
+      tickTimer = null
+    }
+    if (autoStopTimer) {
+      window.clearTimeout(autoStopTimer)
+      autoStopTimer = null
+    }
+    try {
+      if (processorNode) {
+        processorNode.onaudioprocess = null
+        processorNode.disconnect()
+      }
+      sourceNode?.disconnect()
+      gainNode?.disconnect()
+    } catch {
+      /* 忽略已断开节点 */
+    }
+    processorNode = null
+    sourceNode = null
+    gainNode = null
+    if (stream) {
+      stream.getTracks().forEach((track) => {
+        try {
+          track.stop()
+        } catch {
+          /* 忽略 */
+        }
+      })
+      stream = null
+    }
+    if (audioCtx) {
+      const ctx = audioCtx
+      audioCtx = null
+      try {
+        if (ctx.state !== 'closed') await ctx.close()
+      } catch {
+        /* 忽略 */
+      }
+    }
+  }
+
+  const start = async () => {
+    if (!isAudioRecordingSupported()) {
+      throw new Error('当前浏览器不支持录音，请改用文字输入')
+    }
+    const AudioCtx = window.AudioContext || window.webkitAudioContext
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+        },
+      })
+    } catch (err) {
+      if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
+        throw new Error('未获得麦克风权限，请在系统设置中允许访问麦克风')
+      }
+      if (err?.name === 'NotFoundError' || err?.name === 'DevicesNotFoundError') {
+        throw new Error('未检测到可用麦克风设备')
+      }
+      throw new Error('无法启动麦克风，请重试')
+    }
+
+    audioCtx = new AudioCtx()
+    if (audioCtx.state === 'suspended') {
+      try {
+        await audioCtx.resume()
+      } catch {
+        /* 忽略 */
+      }
+    }
+    inputSampleRate = audioCtx.sampleRate || TARGET_SAMPLE_RATE
+    sourceNode = audioCtx.createMediaStreamSource(stream)
+    processorNode = audioCtx.createScriptProcessor(4096, 1, 1)
+    gainNode = audioCtx.createGain()
+    gainNode.gain.value = 0
+
+    chunks = []
+    totalSamples = 0
+    stopped = false
+    startedAt = Date.now()
+
+    processorNode.onaudioprocess = (event) => {
+      if (stopped) return
+      const input = event.inputBuffer.getChannelData(0)
+      if (!input || input.length === 0) return
+      chunks.push(new Float32Array(input))
+      totalSamples += input.length
+    }
+
+    sourceNode.connect(processorNode)
+    processorNode.connect(gainNode)
+    gainNode.connect(audioCtx.destination)
+
+    onTick?.(0)
+    tickTimer = window.setInterval(() => {
+      const elapsed = Math.min(maxSeconds, Math.floor((Date.now() - startedAt) / 1000))
+      onTick?.(elapsed)
+    }, 250)
+    autoStopTimer = window.setTimeout(() => {
+      if (!stopped) onAutoStop?.()
+    }, maxSeconds * 1000)
+  }
+
+  const stop = async () => {
+    if (stopped) return null
+    stopped = true
+    const capturedChunks = chunks
+    const capturedLength = totalSamples
+    const capturedRate = inputSampleRate
+    chunks = []
+    totalSamples = 0
+    await release()
+
+    if (capturedLength === 0) {
+      throw new Error('未采集到有效语音，请靠近麦克风重试')
+    }
+    const merged = mergeFloat32Chunks(capturedChunks, capturedLength)
+    const durationSec = merged.length / (capturedRate || TARGET_SAMPLE_RATE)
+    if (durationSec < 0.15) {
+      throw new Error('录音时间过短，请重试')
+    }
+    const resampled = downsampleBuffer(merged, capturedRate, TARGET_SAMPLE_RATE)
+    const blob = encodePcmWavBlob(resampled, TARGET_SAMPLE_RATE)
+    return { blob, durationSec }
+  }
+
+  const cancel = async () => {
+    stopped = true
+    chunks = []
+    totalSamples = 0
+    await release()
+  }
+
+  return { start, stop, cancel }
+}
+
+function loadImageFromObjectUrl(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image()
+    img.onload = () => resolve(img)
+    img.onerror = () => reject(new Error('图片读取失败，请换一张重试'))
+    img.src = url
+  })
+}
+
+export async function compressImageToDataUrl(
+  file,
+  { maxEdge = DEFAULT_MAX_EDGE, quality = DEFAULT_JPEG_QUALITY, maxBase64Bytes = DEFAULT_MAX_BASE64_BYTES } = {},
+) {
+  if (!file || typeof file !== 'object') {
+    throw new Error('无效的图片文件')
+  }
+  const type = String(file.type || '')
+  if (type && !type.startsWith('image/')) {
+    throw new Error('仅支持选择图片文件')
+  }
+  const objectUrl = URL.createObjectURL(file)
+  try {
+    const img = await loadImageFromObjectUrl(objectUrl)
+    const srcWidth = img.naturalWidth || img.width || 0
+    const srcHeight = img.naturalHeight || img.height || 0
+    if (srcWidth <= 0 || srcHeight <= 0) {
+      throw new Error('图片尺寸异常，请换一张重试')
+    }
+    const scale = Math.min(1, maxEdge / Math.max(srcWidth, srcHeight))
+    const targetWidth = Math.max(1, Math.round(srcWidth * scale))
+    const targetHeight = Math.max(1, Math.round(srcHeight * scale))
+
+    const canvas = document.createElement('canvas')
+    canvas.width = targetWidth
+    canvas.height = targetHeight
+    const ctx = canvas.getContext('2d')
+    if (!ctx) {
+      throw new Error('当前设备不支持图片压缩')
+    }
+    ctx.fillStyle = '#FFFFFF'
+    ctx.fillRect(0, 0, targetWidth, targetHeight)
+    ctx.drawImage(img, 0, 0, targetWidth, targetHeight)
+
+    let dataUrl = canvas.toDataURL('image/jpeg', quality)
+    let base64Len = dataUrl.length - (dataUrl.indexOf(',') + 1)
+    if (base64Len > maxBase64Bytes) {
+      dataUrl = canvas.toDataURL('image/jpeg', 0.65)
+      base64Len = dataUrl.length - (dataUrl.indexOf(',') + 1)
+    }
+    if (base64Len > maxBase64Bytes) {
+      throw new Error('压缩后图片仍超过 1.5 MB，请选择更小的图片')
+    }
+    return {
+      dataUrl,
+      width: targetWidth,
+      height: targetHeight,
+      mimeType: 'image/jpeg',
+    }
+  } finally {
+    URL.revokeObjectURL(objectUrl)
+  }
+}

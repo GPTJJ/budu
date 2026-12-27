@@ -191,8 +191,8 @@ export default function AiAssistantFab({ onClick }) {
       ref={btnRef}
       type="button"
       data-testid="ai-assistant-fab"
-      aria-label="打开 AI 助手"
-      title="AI 经营助手"
+      aria-label="打开柚白"
+      title="打开柚白"
       data-swipe-back-ignore="true"
       data-pull-to-refresh-ignore="true"
       onPointerDown={handlePointerDown}

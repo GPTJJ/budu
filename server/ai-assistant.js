@@ -1,6 +1,6 @@
 // 管理层 AI 助手路由（方案 A：零 DB 迁移，内存日限流 + 并发锁 + 无敏感原文结构化审计日志）
 // 挂载在 /api/v2 下：GET /api/v2/ai/status、POST /api/v2/ai/chat
-import { Router } from 'express'
+import express, { Router } from 'express'
 import crypto from 'node:crypto'
 import { canEnterMpConsole, canUseAiAssistant, canUseAiPayrollTool } from '../shared/accountPermissions.js'
 import { getShanghaiNow as defaultGetShanghaiNow } from './daily-inventory.js'
@@ -9,9 +9,15 @@ import { canUseAiAssetCenterTool } from './asset-center.js'
 
 const DEFAULT_BASE_URL = 'https://api.deepseek.com'
 const DEFAULT_MODEL = 'deepseek-chat'
+const DEFAULT_VISION_MODEL = 'deepseek-flash'
 const DEFAULT_DAILY_LIMIT = 30
 const DEFAULT_SINGLE_TIMEOUT_MS = 20000
 const DEFAULT_TOTAL_TIMEOUT_MS = 48000
+const ASR_TIMEOUT_MS = 20000
+const MAX_AUDIO_BYTES = 8 * 1024 * 1024
+const MAX_CHAT_IMAGES = 2
+const MAX_IMAGE_BASE64_BYTES = Math.floor(1.5 * 1024 * 1024)
+const ALLOWED_IMAGE_DATA_URL_RE = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/i
 const MAX_HISTORY_MESSAGES = 10
 const MAX_USER_MESSAGE_CHARS = 1000
 const MAX_ASSISTANT_MESSAGE_CHARS = 6000
@@ -35,6 +41,7 @@ export function readAiAssistantConfig(env = process.env) {
   const rawBaseUrl = String(env.DEEPSEEK_BASE_URL || DEFAULT_BASE_URL).trim().replace(/\/+$/, '')
   const baseUrl = /^https?:\/\/[^/\s]+/i.test(rawBaseUrl) ? rawBaseUrl : DEFAULT_BASE_URL
   const model = String(env.DEEPSEEK_MODEL || DEFAULT_MODEL).trim() || DEFAULT_MODEL
+  const visionModel = String(env.DEEPSEEK_VISION_MODEL || DEFAULT_VISION_MODEL).trim() || DEFAULT_VISION_MODEL
   const enabled = parseFlag(env.AI_ASSISTANT_ENABLED)
   const allowBoundManager = parseFlag(env.AI_ASSISTANT_ALLOW_MANAGER)
   const dailyLimit = parsePositiveInt(env.AI_ASSISTANT_DAILY_LIMIT, DEFAULT_DAILY_LIMIT, 1, 500)
@@ -47,24 +54,58 @@ export function readAiAssistantConfig(env = process.env) {
     allowBoundManager,
     baseUrl,
     model,
+    visionModel,
     dailyLimit,
     singleTimeoutMs,
     totalTimeoutMs,
   }
 }
 
+export function sanitizeChatImages(rawImages) {
+  if (rawImages === undefined || rawImages === null) return { images: [] }
+  if (!Array.isArray(rawImages)) return { error: '图片参数格式无效' }
+  if (rawImages.length > MAX_CHAT_IMAGES) return { error: `单次最多上传 ${MAX_CHAT_IMAGES} 张图片` }
+  const images = []
+  for (const item of rawImages) {
+    const url = String(item ?? '').trim()
+    if (!url || !ALLOWED_IMAGE_DATA_URL_RE.test(url)) {
+      return { error: '仅支持 JPEG / PNG / WebP 格式图片' }
+    }
+    const commaIdx = url.indexOf(',')
+    const base64Part = commaIdx >= 0 ? url.slice(commaIdx + 1) : ''
+    if (!base64Part || base64Part.length > MAX_IMAGE_BASE64_BYTES) {
+      return { error: '单张图片大小不能超过 1.5 MB' }
+    }
+    images.push(url)
+  }
+  return { images }
+}
+
+function isValidWavBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 44) return false
+  return buf.subarray(0, 4).toString('ascii') === 'RIFF'
+    && buf.subarray(8, 12).toString('ascii') === 'WAVE'
+}
+
 /** 仅接受最后 N 条 user/assistant 文本消息，丢弃任何客户端伪造的 system/tool 角色。 */
-export function sanitizeChatMessages(rawMessages) {
+export function sanitizeChatMessages(rawMessages, { hasImages = false } = {}) {
   if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
+    if (hasImages) return { messages: [{ role: 'user', content: '请分析图片内容' }] }
     return { error: '请输入提问内容' }
   }
   const cleaned = []
-  for (const item of rawMessages) {
+  for (let i = 0; i < rawMessages.length; i += 1) {
+    const item = rawMessages[i]
     if (!item || typeof item !== 'object') continue
     const role = item.role
     if (role !== 'user' && role !== 'assistant') continue
     const content = String(item.content ?? '').trim()
-    if (!content) continue
+    if (!content) {
+      if (hasImages && role === 'user' && i === rawMessages.length - 1) {
+        cleaned.push({ role: 'user', content: '请分析图片内容' })
+      }
+      continue
+    }
     if (role === 'user') {
       if (content.length > MAX_USER_MESSAGE_CHARS) {
         return { error: `单条提问长度不能超过 ${MAX_USER_MESSAGE_CHARS} 字` }
@@ -79,6 +120,9 @@ export function sanitizeChatMessages(rawMessages) {
   }
   const trimmed = cleaned.slice(-MAX_HISTORY_MESSAGES)
   if (trimmed.length === 0 || trimmed[trimmed.length - 1].role !== 'user') {
+    if (hasImages) {
+      return { messages: [...trimmed, { role: 'user', content: '请分析图片内容' }].slice(-MAX_HISTORY_MESSAGES) }
+    }
     return { error: '消息必须以用户提问结尾' }
   }
   return { messages: trimmed }
@@ -94,7 +138,7 @@ function buildSystemPrompt(user, todayStr) {
     : `当前账号角色：${role}（管理层视角，具体数据范围仍由各只读工具服务端权限严格校验）。`
   const capabilityLine = `当前账号敏感只读工具开通状态：员工薪酬与人效=${canPayroll ? '已开通' : '未开通'}、budu档案馆=${canArchive ? '已开通' : '未开通'}、小程序管理台=${canMp ? '已开通' : '未开通'}。`
   return [
-    '你是 budu 甜品门店管理系统的“管理层只读经营助手”，请始终使用简体中文回答，风格简洁、条理清晰、先给结论再列关键数据。',
+    '你是 buduOS 的经营助手「柚白」，请始终使用简体中文回答，风格简洁、条理清晰、先给结论再列关键数据。',
     `当前北京时间日期：${todayStr}。`,
     storeScope,
     capabilityLine,
@@ -197,12 +241,14 @@ export function createAiAssistantRouter({
   const router = Router()
   const tools = toolRegistry || createAiToolRegistry({ ...toolDeps, getShanghaiNow })
   const dailyCounts = new Map()
+  const dailyTranscribeCounts = new Map()
   const inFlightUsers = new Set()
+  const inFlightTranscribeUsers = new Set()
 
-  function pruneOldDailyKeys(todayStr) {
+  function pruneOldMapKeys(map, todayStr) {
     const suffix = `:${todayStr}`
-    for (const key of dailyCounts.keys()) {
-      if (!key.endsWith(suffix)) dailyCounts.delete(key)
+    for (const key of map.keys()) {
+      if (!key.endsWith(suffix)) map.delete(key)
     }
   }
 
@@ -212,16 +258,29 @@ export function createAiAssistantRouter({
   }
 
   function incrementUsedToday(userId, todayStr) {
-    pruneOldDailyKeys(todayStr)
+    pruneOldMapKeys(dailyCounts, todayStr)
     const key = `${userId}:${todayStr}`
     const next = (dailyCounts.get(key) || 0) + 1
     dailyCounts.set(key, next)
     return next
   }
 
-  function writeAudit({ requestId, user, model, toolNames, toolRounds, status, startedAt, promptTokens = 0, completionTokens = 0 }) {
+  function getTranscribeUsedToday(userId, todayStr) {
+    if (!userId) return 0
+    return dailyTranscribeCounts.get(`${userId}:${todayStr}`) || 0
+  }
+
+  function incrementTranscribeUsedToday(userId, todayStr) {
+    pruneOldMapKeys(dailyTranscribeCounts, todayStr)
+    const key = `${userId}:${todayStr}`
+    const next = (dailyTranscribeCounts.get(key) || 0) + 1
+    dailyTranscribeCounts.set(key, next)
+    return next
+  }
+
+  function writeAudit({ requestId, user, model, toolNames, toolRounds, status, startedAt, promptTokens = 0, completionTokens = 0, imageCount = 0 }) {
     try {
-      // 白名单审计字段：严禁记录提问原文、回答原文、工具参数/结果与任何密钥。
+      // 白名单审计字段：严禁记录提问原文、回答原文、工具参数/结果、图片 base64、转写正文与任何密钥。
       emitAudit({
         requestId,
         userId: String(user?.id || ''),
@@ -230,10 +289,30 @@ export function createAiAssistantRouter({
         model: String(model || ''),
         toolNames: Array.isArray(toolNames) ? toolNames.slice(0, 20) : [],
         toolRounds: Number(toolRounds) || 0,
+        imageCount: Number(imageCount) || 0,
         status: String(status || 'unknown'),
         durationMs: Math.max(0, nowMs() - startedAt),
         promptTokens: Number(promptTokens) || 0,
         completionTokens: Number(completionTokens) || 0,
+        timestamp: new Date(nowMs()).toISOString(),
+      })
+    } catch {
+      /* 审计输出异常不得影响主流程 */
+    }
+  }
+
+  function writeTranscribeAudit({ requestId, user, bytes = 0, status, startedAt }) {
+    try {
+      // 语音审计白名单：仅记录字节数、状态与耗时，绝不记录转写文本。
+      emitAudit({
+        requestId,
+        userId: String(user?.id || ''),
+        username: String(user?.username || ''),
+        role: String(user?.role || ''),
+        action: 'transcribe',
+        bytes: Number(bytes) || 0,
+        status: String(status || 'unknown'),
+        durationMs: Math.max(0, nowMs() - startedAt),
         timestamp: new Date(nowMs()).toISOString(),
       })
     } catch {
@@ -261,6 +340,130 @@ export function createAiAssistantRouter({
     })
   })
 
+  const rawAudioParser = express.raw({
+    type: (req) => /^(audio\/(wav|wave|x-wav)|application\/octet-stream|multipart\/form-data)/i.test(String(req.headers['content-type'] || '')),
+    limit: '9mb',
+  })
+
+  router.post(
+    '/ai/transcribe',
+    (req, res, next) => {
+      rawAudioParser(req, res, (err) => {
+        if (err) {
+          if (err.type === 'entity.too.large' || err.status === 413) {
+            return res.status(413).json({ error: '音频文件过大，请控制在 8 MB 以内' })
+          }
+          return res.status(400).json({ error: '音频上传格式无效' })
+        }
+        return next()
+      })
+    },
+    async (req, res) => {
+      const startedAt = nowMs()
+      const requestId = crypto.randomUUID().slice(0, 8)
+      const config = getConfig()
+
+      if (!canUseAiAssistant(req.user, { allowBoundManager: config.allowBoundManager })) {
+        writeTranscribeAudit({ requestId, user: req.user, status: 'forbidden', startedAt })
+        return res.status(403).json({ error: '仅管理员或开发者可使用语音转写' })
+      }
+      if (!config.enabled || !config.configured) {
+        writeTranscribeAudit({ requestId, user: req.user, status: 'disabled', startedAt })
+        return res.status(503).json({ error: 'AI 助手尚未启用或未完成服务端配置' })
+      }
+
+      const userId = String(req.user.id || req.user.username || '')
+      const todayStr = getShanghaiNow().dateStr
+      if (inFlightTranscribeUsers.has(userId)) {
+        writeTranscribeAudit({ requestId, user: req.user, status: 'concurrent_limit', startedAt })
+        return res.status(429).json({ error: '上一条语音仍在转写中，请稍候' })
+      }
+
+      const transcribeDailyLimit = Math.max(config.dailyLimit * 2, 60)
+      if (getTranscribeUsedToday(userId, todayStr) >= transcribeDailyLimit) {
+        writeTranscribeAudit({ requestId, user: req.user, status: 'rate_limited', startedAt })
+        return res.status(429).json({ error: '今日语音转写次数已达上限，请明天再试' })
+      }
+
+      const contentType = String(req.headers['content-type'] || '')
+      let audioBuffer = null
+      try {
+        if (/^multipart\/form-data/i.test(contentType)) {
+          if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+            writeTranscribeAudit({ requestId, user: req.user, status: 'invalid_input', startedAt })
+            return res.status(400).json({ error: '请上传 WAV 音频文件' })
+          }
+          const formData = await new Response(req.body, {
+            headers: { 'content-type': contentType },
+          }).formData()
+          const fileField = formData.get('file')
+          if (!fileField || typeof fileField.arrayBuffer !== 'function') {
+            writeTranscribeAudit({ requestId, user: req.user, status: 'invalid_input', startedAt })
+            return res.status(400).json({ error: '缺少音频字段 file' })
+          }
+          audioBuffer = Buffer.from(await fileField.arrayBuffer())
+        } else if (/^(audio\/(wav|wave|x-wav)|application\/octet-stream)/i.test(contentType)) {
+          audioBuffer = Buffer.isBuffer(req.body) ? req.body : null
+        } else {
+          writeTranscribeAudit({ requestId, user: req.user, status: 'invalid_input', startedAt })
+          return res.status(400).json({ error: '仅支持 WAV 音频（multipart/form-data 或 audio/wav）' })
+        }
+      } catch {
+        writeTranscribeAudit({ requestId, user: req.user, status: 'invalid_input', startedAt })
+        return res.status(400).json({ error: '音频解析失败，请重新录制' })
+      }
+
+      if (!audioBuffer || audioBuffer.length === 0) {
+        writeTranscribeAudit({ requestId, user: req.user, status: 'invalid_input', startedAt })
+        return res.status(400).json({ error: '音频内容为空，请重新录制' })
+      }
+      if (audioBuffer.length > MAX_AUDIO_BYTES) {
+        writeTranscribeAudit({ requestId, user: req.user, bytes: audioBuffer.length, status: 'invalid_input', startedAt })
+        return res.status(400).json({ error: '音频文件不能超过 8 MB' })
+      }
+      if (!isValidWavBuffer(audioBuffer)) {
+        writeTranscribeAudit({ requestId, user: req.user, bytes: audioBuffer.length, status: 'invalid_input', startedAt })
+        return res.status(400).json({ error: '仅支持 16-bit PCM WAV 格式音频' })
+      }
+
+      incrementTranscribeUsedToday(userId, todayStr)
+      inFlightTranscribeUsers.add(userId)
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(createAbortError('语音转写超时')), ASR_TIMEOUT_MS)
+      try {
+        const form = new FormData()
+        form.append('file', new Blob([audioBuffer], { type: 'audio/wav' }), 'recording.wav')
+        const upstream = await fetchImpl(`${config.baseUrl}/v1/tools/asr`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${config.apiKey}` },
+          body: form,
+          signal: controller.signal,
+        })
+        if (!upstream.ok) {
+          const status = upstream.status === 429 ? 429 : 502
+          const msg = status === 429 ? '语音服务当前繁忙，请稍后再试' : '语音转写服务暂时不可用，请稍后重试'
+          writeTranscribeAudit({ requestId, user: req.user, bytes: audioBuffer.length, status: `upstream_${upstream.status}`, startedAt })
+          return res.status(status).json({ error: msg })
+        }
+        const data = await upstream.json()
+        const text = String(data?.text ?? data?.data?.text ?? data?.result?.text ?? '').trim()
+        const durationMs = Math.max(0, nowMs() - startedAt)
+        writeTranscribeAudit({ requestId, user: req.user, bytes: audioBuffer.length, status: 'ok', startedAt })
+        return res.json({ ok: true, text, durationMs })
+      } catch (err) {
+        if (err?.name === 'AbortError' || controller.signal.aborted) {
+          writeTranscribeAudit({ requestId, user: req.user, bytes: audioBuffer.length, status: 'timeout', startedAt })
+          return res.status(504).json({ error: '语音转写超时，请缩短录音后重试' })
+        }
+        writeTranscribeAudit({ requestId, user: req.user, bytes: audioBuffer.length, status: 'error', startedAt })
+        return res.status(502).json({ error: '语音转写服务暂时不可用，请稍后重试' })
+      } finally {
+        clearTimeout(timer)
+        inFlightTranscribeUsers.delete(userId)
+      }
+    },
+  )
+
   router.post('/ai/chat', async (req, res) => {
     const startedAt = nowMs()
     const requestId = crypto.randomUUID().slice(0, 8)
@@ -269,27 +472,38 @@ export function createAiAssistantRouter({
     let toolRounds = 0
     let promptTokens = 0
     let completionTokens = 0
+    let imageCount = 0
 
     if (!canUseAiAssistant(req.user, { allowBoundManager: config.allowBoundManager })) {
-      writeAudit({ requestId, user: req.user, model: '', toolNames, toolRounds, status: 'forbidden', startedAt })
+      writeAudit({ requestId, user: req.user, model: '', toolNames, toolRounds, status: 'forbidden', startedAt, imageCount })
       return res.status(403).json({ error: '仅管理员或开发者可使用 AI 助手' })
     }
 
     if (!config.enabled || !config.configured) {
-      writeAudit({ requestId, user: req.user, model: config.model, toolNames, toolRounds, status: 'disabled', startedAt })
+      writeAudit({ requestId, user: req.user, model: config.model, toolNames, toolRounds, status: 'disabled', startedAt, imageCount })
       return res.status(503).json({ error: 'AI 助手尚未启用或未完成服务端配置' })
     }
 
-    const sanitized = sanitizeChatMessages(req.body?.messages)
+    const sanitizedImages = sanitizeChatImages(req.body?.images)
+    if (sanitizedImages.error) {
+      writeAudit({ requestId, user: req.user, model: config.model, toolNames, toolRounds, status: 'invalid_input', startedAt, imageCount })
+      return res.status(400).json({ error: sanitizedImages.error })
+    }
+    const images = sanitizedImages.images
+    imageCount = images.length
+    const activeModel = imageCount > 0 ? config.visionModel : config.model
+    const activeConfig = activeModel === config.model ? config : { ...config, model: activeModel }
+
+    const sanitized = sanitizeChatMessages(req.body?.messages, { hasImages: imageCount > 0 })
     if (sanitized.error) {
-      writeAudit({ requestId, user: req.user, model: config.model, toolNames, toolRounds, status: 'invalid_input', startedAt })
+      writeAudit({ requestId, user: req.user, model: activeModel, toolNames, toolRounds, status: 'invalid_input', startedAt, imageCount })
       return res.status(400).json({ error: sanitized.error })
     }
 
     const userId = String(req.user.id || req.user.username || '')
     const todayStr = getShanghaiNow().dateStr
     if (inFlightUsers.has(userId)) {
-      writeAudit({ requestId, user: req.user, model: config.model, toolNames, toolRounds, status: 'concurrent_limit', startedAt })
+      writeAudit({ requestId, user: req.user, model: activeModel, toolNames, toolRounds, status: 'concurrent_limit', startedAt, imageCount })
       return res.status(429).json({ error: '上一条提问仍在处理中，请稍候' })
     }
 
@@ -297,7 +511,7 @@ export function createAiAssistantRouter({
     if (usedBefore >= config.dailyLimit) {
       res.setHeader('X-RateLimit-Limit', String(config.dailyLimit))
       res.setHeader('X-RateLimit-Remaining', '0')
-      writeAudit({ requestId, user: req.user, model: config.model, toolNames, toolRounds, status: 'rate_limited', startedAt })
+      writeAudit({ requestId, user: req.user, model: activeModel, toolNames, toolRounds, status: 'rate_limited', startedAt, imageCount })
       return res.status(429).json({ error: '今日 AI 提问次数已达上限，请明天再试' })
     }
 
@@ -309,9 +523,21 @@ export function createAiAssistantRouter({
     inFlightUsers.add(userId)
     try {
       const deadline = nowMs() + config.totalTimeoutMs
+      const outboundMessages = sanitized.messages.map((msg, idx) => {
+        if (imageCount > 0 && idx === sanitized.messages.length - 1 && msg.role === 'user') {
+          return {
+            role: 'user',
+            content: [
+              { type: 'text', text: msg.content },
+              ...images.map((url) => ({ type: 'image_url', image_url: { url } })),
+            ],
+          }
+        }
+        return msg
+      })
       const conversation = [
         { role: 'system', content: buildSystemPrompt(req.user, todayStr) },
-        ...sanitized.messages,
+        ...outboundMessages,
       ]
       let totalToolCalls = 0
       let finalReply = ''
@@ -327,7 +553,7 @@ export function createAiAssistantRouter({
         const canCallTools = round < MAX_TOOL_ROUNDS && totalToolCalls < MAX_TOTAL_TOOL_CALLS
         const responseData = await callDeepSeek({
           fetchImpl,
-          config,
+          config: activeConfig,
           messages: conversation,
           tools: canCallTools ? tools.definitions : [],
           toolChoice: canCallTools ? 'auto' : 'none',
@@ -390,20 +616,21 @@ export function createAiAssistantRouter({
       writeAudit({
         requestId,
         user: req.user,
-        model: config.model,
+        model: activeModel,
         toolNames,
         toolRounds,
         status: 'ok',
         startedAt,
         promptTokens,
         completionTokens,
+        imageCount,
       })
       return res.json({
         ok: true,
         reply: finalReply,
         toolsUsed: [...new Set(toolNames)],
         archiveCards,
-        model: config.model,
+        model: activeModel,
         remainingToday,
       })
     } catch (err) {
@@ -416,13 +643,14 @@ export function createAiAssistantRouter({
       writeAudit({
         requestId,
         user: req.user,
-        model: config.model,
+        model: activeModel,
         toolNames,
         toolRounds,
         status: status === 504 ? 'timeout' : status === 429 ? 'upstream_rate_limited' : 'error',
         startedAt,
         promptTokens,
         completionTokens,
+        imageCount,
       })
       return res.status(status).json({ error: safeMessage })
     } finally {

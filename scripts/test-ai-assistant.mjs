@@ -5,7 +5,7 @@ import express from 'express'
 import http from 'node:http'
 import { canUseAiAssistant, canUseAiPayrollTool } from '../shared/accountPermissions.js'
 import { createAiToolRegistry, loadStoreDisplayNameMap, resolveStoreDisplayName } from '../server/ai-tools.js'
-import { createAiAssistantRouter, sanitizeChatMessages } from '../server/ai-assistant.js'
+import { createAiAssistantRouter, sanitizeChatImages, sanitizeChatMessages } from '../server/ai-assistant.js'
 import { listScheduleShifts } from '../server/schedule.js'
 import {
   buildOnlineCatalogOverview,
@@ -1624,4 +1624,223 @@ test('v1.4 档案馆侧信道卡片：DeepSeek 零敏感泄露、授权下发 ar
   for (const secret of [SECRET_TAX_NO, SECRET_INVOICE, SECRET_ISSUER, SECRET_STORAGE_KEY, SECRET_DATA_URL, 'archiveCards', 'licenseNo', 'invoiceInfo']) {
     assert.equal(auditJson.includes(secret), false, `[ai-audit] must not contain ${secret}`)
   }
+})
+
+function buildTinyWavBuffer(dataBytes = 320) {
+  const buf = Buffer.alloc(44 + dataBytes)
+  buf.write('RIFF', 0, 'ascii')
+  buf.writeUInt32LE(36 + dataBytes, 4)
+  buf.write('WAVE', 8, 'ascii')
+  buf.write('fmt ', 12, 'ascii')
+  buf.writeUInt32LE(16, 16)
+  buf.writeUInt16LE(1, 20)
+  buf.writeUInt16LE(1, 22)
+  buf.writeUInt32LE(16000, 24)
+  buf.writeUInt32LE(32000, 28)
+  buf.writeUInt16LE(2, 32)
+  buf.writeUInt16LE(16, 34)
+  buf.write('data', 36, 'ascii')
+  buf.writeUInt32LE(dataBytes, 40)
+  return buf
+}
+
+test('语音输入 /api/v2/ai/transcribe：鉴权拦截、非 WAV 400、转发 DeepSeek ASR 且审计零正文', async () => {
+  const SECRET_TRANSCRIPT = '今天通盈店营业额大概是多少元'
+  const audits = []
+  const upstreamCalls = []
+  const router = createAiAssistantRouter({
+    env: { AI_ASSISTANT_ENABLED: '1', DEEPSEEK_API_KEY: FAKE_KEY, DEEPSEEK_BASE_URL: 'https://api.deepseek.com' },
+    emitAudit: (entry) => audits.push(entry),
+    fetchImpl: async (url, init) => {
+      upstreamCalls.push({ url, auth: init.headers?.Authorization, isFormData: init.body instanceof FormData, file: init.body?.get?.('file') })
+      return new Response(JSON.stringify({ text: SECRET_TRANSCRIPT }), { status: 200 })
+    },
+  })
+
+  const users = {
+    dev: { id: 'u-dev', username: 'dev', role: 'developer', status: 'active' },
+    staff: { id: 'u-staff', username: 'staff1', role: 'staff', status: 'active', storeKeys: ['tongying'] },
+    cashier: { id: 'u-cash', username: 'cash1', role: 'cashier', status: 'active', storeKeys: ['tongying'] },
+  }
+
+  await withServer(router, (req) => users[req.headers['x-role']], async (baseUrl) => {
+    // 1. 未登录 401
+    const unauth = await fetch(`${baseUrl}/api/v2/ai/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav' },
+      body: buildTinyWavBuffer(),
+    })
+    assert.equal(unauth.status, 401)
+
+    // 2. staff / cashier 403
+    for (const role of ['staff', 'cashier']) {
+      const denied = await fetch(`${baseUrl}/api/v2/ai/transcribe`, {
+        method: 'POST',
+        headers: { 'x-role': role, 'Content-Type': 'audio/wav' },
+        body: buildTinyWavBuffer(),
+      })
+      assert.equal(denied.status, 403)
+    }
+
+    // 3. 非 WAV（mp4 / 坏头）400
+    const badRaw = await fetch(`${baseUrl}/api/v2/ai/transcribe`, {
+      method: 'POST',
+      headers: { 'x-role': 'dev', 'Content-Type': 'audio/wav' },
+      body: Buffer.from('not-a-valid-wav-file-at-all-012345678901234567890'),
+    })
+    assert.equal(badRaw.status, 400)
+
+    const badForm = new FormData()
+    badForm.append('file', new Blob([Buffer.from('fake-mp4-data')], { type: 'audio/mp4' }), 'rec.mp4')
+    const badMultipart = await fetch(`${baseUrl}/api/v2/ai/transcribe`, {
+      method: 'POST',
+      headers: { 'x-role': 'dev' },
+      body: badForm,
+    })
+    assert.equal(badMultipart.status, 400)
+    assert.equal(upstreamCalls.length, 0)
+
+    // 4. 合法 multipart WAV 转发 DeepSeek ASR
+    const okForm = new FormData()
+    okForm.append('file', new Blob([buildTinyWavBuffer(640)], { type: 'audio/wav' }), 'recording.wav')
+    const okMultipart = await fetch(`${baseUrl}/api/v2/ai/transcribe`, {
+      method: 'POST',
+      headers: { 'x-role': 'dev' },
+      body: okForm,
+    })
+    assert.equal(okMultipart.status, 200)
+    const okBody = await okMultipart.json()
+    assert.equal(okBody.ok, true)
+    assert.equal(okBody.text, SECRET_TRANSCRIPT)
+    assert.equal(typeof okBody.durationMs, 'number')
+
+    // 5. 合法 raw audio/wav 同样转发
+    const okRaw = await fetch(`${baseUrl}/api/v2/ai/transcribe`, {
+      method: 'POST',
+      headers: { 'x-role': 'dev', 'Content-Type': 'audio/wav' },
+      body: buildTinyWavBuffer(512),
+    })
+    assert.equal(okRaw.status, 200)
+    assert.equal((await okRaw.json()).text, SECRET_TRANSCRIPT)
+
+    assert.equal(upstreamCalls.length, 2)
+    assert.equal(upstreamCalls[0].url, 'https://api.deepseek.com/v1/tools/asr')
+    assert.equal(upstreamCalls[0].auth, `Bearer ${FAKE_KEY}`)
+    assert.equal(upstreamCalls[0].isFormData, true)
+    assert.ok(upstreamCalls[0].file)
+  })
+
+  // 审计白名单：含 bytes / durationMs，不含转写正文与密钥
+  const okAudit = audits.find((a) => a.action === 'transcribe' && a.status === 'ok')
+  assert.ok(okAudit)
+  assert.equal(okAudit.bytes, 44 + 640)
+  assert.equal(typeof okAudit.durationMs, 'number')
+  const auditJson = JSON.stringify(audits)
+  assert.equal(auditJson.includes(SECRET_TRANSCRIPT), false)
+  assert.equal(auditJson.includes(FAKE_KEY), false)
+})
+
+test('图片上传分析 /api/v2/ai/chat：自动切 deepseek-flash、多模态 content、校验限制、审计仅记 imageCount', async () => {
+  const TINY_JPEG_B64 = '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q=='
+  const TINY_JPEG_URL = `data:image/jpeg;base64,${TINY_JPEG_B64}`
+  const TINY_PNG_URL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+
+  // 1. sanitizeChatImages 边界校验
+  assert.deepEqual(sanitizeChatImages(undefined).images, [])
+  assert.match(sanitizeChatImages([TINY_JPEG_URL, TINY_PNG_URL, TINY_JPEG_URL]).error, /2/)
+  assert.match(sanitizeChatImages(['data:image/svg+xml;base64,PHN2Zz4=']).error, /JPEG \/ PNG \/ WebP/)
+  assert.match(sanitizeChatImages(['data:application/pdf;base64,JVBERi0=']).error, /JPEG \/ PNG \/ WebP/)
+  const oversizeUrl = `data:image/jpeg;base64,${'A'.repeat(Math.floor(1.5 * 1024 * 1024) + 10)}`
+  assert.match(sanitizeChatImages([oversizeUrl]).error, /1\.5 MB/)
+
+  // 2. 端到端带图聊天：自动切 deepseek-flash、历史不带旧图、审计仅记 imageCount
+  const devUser = { id: 'u-dev', username: 'dev', role: 'developer', status: 'active' }
+  const seenBodies = []
+  const audits = []
+  const router = createAiAssistantRouter({
+    env: {
+      AI_ASSISTANT_ENABLED: '1',
+      DEEPSEEK_API_KEY: FAKE_KEY,
+      DEEPSEEK_MODEL: 'deepseek-v4-pro',
+    },
+    emitAudit: (entry) => audits.push(entry),
+    fetchImpl: async (_url, init) => {
+      seenBodies.push(JSON.parse(init.body))
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: '图片分析完成。' } }],
+      }), { status: 200 })
+    },
+  })
+
+  await withServer(router, () => devUser, async (baseUrl) => {
+    // 非法 MIME 返回 400
+    const badMime = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: [{ role: 'user', content: '看图' }],
+        images: ['data:image/svg+xml;base64,PHN2Zz4='],
+      }),
+    })
+    assert.equal(badMime.status, 400)
+
+    // 超 2 张返回 400
+    const tooMany = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: [{ role: 'user', content: '看图' }],
+        images: [TINY_JPEG_URL, TINY_PNG_URL, TINY_JPEG_URL],
+      }),
+    })
+    assert.equal(tooMany.status, 400)
+
+    // 合法 2 张图 + 历史文本消息
+    const okRes = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: [
+          { role: 'user', content: '上一轮问题' },
+          { role: 'assistant', content: '上一轮回复' },
+          { role: 'user', content: '帮我核对这张票据' },
+        ],
+        images: [TINY_JPEG_URL, TINY_PNG_URL],
+      }),
+    })
+    assert.equal(okRes.status, 200)
+    const okBody = await okRes.json()
+    assert.equal(okBody.model, 'deepseek-flash')
+
+    // 校验上游 payload
+    assert.equal(seenBodies[0].model, 'deepseek-flash')
+    assert.equal(typeof seenBodies[0].messages[1].content, 'string')
+    const lastOutbound = seenBodies[0].messages[seenBodies[0].messages.length - 1]
+    assert.equal(Array.isArray(lastOutbound.content), true)
+    assert.deepEqual(lastOutbound.content[0], { type: 'text', text: '帮我核对这张票据' })
+    assert.deepEqual(lastOutbound.content[1], { type: 'image_url', image_url: { url: TINY_JPEG_URL } })
+    assert.deepEqual(lastOutbound.content[2], { type: 'image_url', image_url: { url: TINY_PNG_URL } })
+
+    // 后续纯文本追问不切 vision 模型
+    const followUp = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: [
+          { role: 'user', content: '帮我核对这张票据' },
+          { role: 'assistant', content: '图片分析完成。' },
+          { role: 'user', content: '再查一下今日营收' },
+        ],
+      }),
+    })
+    assert.equal(followUp.status, 200)
+    assert.equal(seenBodies[1].model, 'deepseek-v4-pro')
+  })
+
+  // 审计仅含 imageCount，严禁包含 base64
+  const imgAudit = audits.find((a) => a.status === 'ok' && a.imageCount === 2)
+  assert.ok(imgAudit)
+  const auditJson = JSON.stringify(audits)
+  assert.equal(auditJson.includes(TINY_JPEG_B64), false)
+  assert.equal(auditJson.includes('data:image/'), false)
 })
