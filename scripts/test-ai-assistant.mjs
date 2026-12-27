@@ -6,6 +6,8 @@ import http from 'node:http'
 import { canUseAiAssistant, canUseAiPayrollTool } from '../shared/accountPermissions.js'
 import { createAiToolRegistry, loadStoreDisplayNameMap, resolveStoreDisplayName } from '../server/ai-tools.js'
 import { createAiAssistantRouter, sanitizeChatImages, sanitizeChatMessages } from '../server/ai-assistant.js'
+import { sanitizeAndParseChatFiles } from '../server/ai-file-parser.js'
+import * as XLSX from 'xlsx'
 import { listScheduleShifts } from '../server/schedule.js'
 import {
   buildOnlineCatalogOverview,
@@ -1843,4 +1845,119 @@ test('图片上传分析 /api/v2/ai/chat：自动切 deepseek-flash、多模态 
   const auditJson = JSON.stringify(audits)
   assert.equal(auditJson.includes(TINY_JPEG_B64), false)
   assert.equal(auditJson.includes('data:image/'), false)
+})
+
+test('v1.5 表格/文本文件上传分析：.xlsx/.csv 解析注入、超长截断标记、非法/超限 400、审计零正文', async () => {
+  // 1. 构造小型内存 .xlsx
+  const wb = XLSX.utils.book_new()
+  const ws = XLSX.utils.aoa_to_sheet([
+    ['门店', '销售额', '单量'],
+    ['通盈', 1200, 12],
+    ['太古坊', 800, 8],
+  ])
+  XLSX.utils.book_append_sheet(wb, ws, '日报')
+  const xlsxBuf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' })
+  const xlsxB64 = xlsxBuf.toString('base64')
+
+  // 2. 构造 150 行 .csv 验证截断标记与全表数值汇总
+  const csvLines = ['商品,金额']
+  for (let i = 1; i <= 150; i += 1) {
+    csvLines.push(`商品${i},10`)
+  }
+  const bigCsvB64 = Buffer.from(csvLines.join('\n'), 'utf8').toString('base64')
+
+  // 3. 边界校验
+  assert.equal(sanitizeAndParseChatFiles(undefined).files.length, 0)
+  assert.match(sanitizeAndParseChatFiles([{ name: 'a.pdf', data: xlsxB64 }]).error, /xlsx/)
+  assert.match(sanitizeAndParseChatFiles([{ name: 'bad.exe', data: xlsxB64 }]).error, /xlsx/)
+  assert.match(sanitizeAndParseChatFiles([
+    { name: '1.csv', data: bigCsvB64 },
+    { name: '2.csv', data: bigCsvB64 },
+    { name: '3.csv', data: bigCsvB64 },
+  ]).error, /2 个文件/)
+  const over5mb = Buffer.alloc(5 * 1024 * 1024 + 10, 65).toString('base64')
+  assert.match(sanitizeAndParseChatFiles([{ name: 'huge.txt', data: over5mb }]).error, /5 MB/)
+
+  const parsedBig = sanitizeAndParseChatFiles([{ name: 'sales-150.csv', data: bigCsvB64 }])
+  assert.equal(parsedBig.files[0].truncated, true)
+  assert.match(parsedBig.promptBlock, /已截断/)
+  assert.match(parsedBig.promptBlock, /合计1500/) // 全表 150 行 * 10 汇总正确
+  assert.match(parsedBig.promptBlock, /120\. 商品120/)
+  assert.equal(parsedBig.promptBlock.includes('121. 商品121'), false)
+
+  // 4. 端到端 /api/v2/ai/chat 验证注入当前轮上下文、历史不重传、审计仅记 fileCount/fileExts
+  const SECRET_CELL = '秘密汇总值889977'
+  const csvSecretB64 = Buffer.from(`备注,金额\n${SECRET_CELL},520\n`, 'utf8').toString('base64')
+  const devUser = { id: 'u-dev', username: 'dev', role: 'developer', status: 'active' }
+  const seenBodies = []
+  const audits = []
+  const router = createAiAssistantRouter({
+    env: { AI_ASSISTANT_ENABLED: '1', DEEPSEEK_API_KEY: FAKE_KEY },
+    emitAudit: (entry) => audits.push(entry),
+    fetchImpl: async (_url, init) => {
+      seenBodies.push(JSON.parse(init.body))
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: '已完成表格分析。' } }],
+      }), { status: 200 })
+    },
+  })
+
+  await withServer(router, () => devUser, async (baseUrl) => {
+    // 非法扩展名返回 400
+    const badExt = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: [{ role: 'user', content: '看文件' }],
+        files: [{ name: 'contract.pdf', data: csvSecretB64 }],
+      }),
+    })
+    assert.equal(badExt.status, 400)
+
+    // 合法 .xlsx + .csv 一起发送
+    const okRes = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: [{ role: 'user', content: '帮我汇总这两份表' }],
+        files: [
+          { name: 'daily.xlsx', data: `data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,${xlsxB64}` },
+          { name: 'note.csv', data: csvSecretB64 },
+        ],
+      }),
+    })
+    assert.equal(okRes.status, 200)
+
+    const sysPrompt = seenBodies[0].messages[0].content
+    assert.match(sysPrompt, /用户上传表格\/文件时，严格基于解析出的表头与数据回答/)
+    assert.match(sysPrompt, /若标记已截断，先告知当前仅分析前 N 行/)
+
+    const userContent = seenBodies[0].messages[1].content
+    assert.match(userContent, /\[Sheet: 日报\]/)
+    assert.match(userContent, /销售额: 有效2条, 合计2000/)
+    assert.match(userContent, new RegExp(SECRET_CELL))
+
+    // 追问纯文本不包含旧表正文
+    const followUp = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: [
+          { role: 'user', content: '帮我汇总这两份表' },
+          { role: 'assistant', content: '已完成表格分析。' },
+          { role: 'user', content: '再对比一下' },
+        ],
+      }),
+    })
+    assert.equal(followUp.status, 200)
+    assert.equal(JSON.stringify(seenBodies[1].messages).includes(SECRET_CELL), false)
+  })
+
+  // 审计白名单校验：含 fileCount=2, fileExts=['xlsx','csv']，不含正文或 base64
+  const fileAudit = audits.find((a) => a.status === 'ok' && a.fileCount === 2)
+  assert.ok(fileAudit)
+  assert.deepEqual(fileAudit.fileExts, ['xlsx', 'csv'])
+  const auditJson = JSON.stringify(audits)
+  assert.equal(auditJson.includes(SECRET_CELL), false)
+  assert.equal(auditJson.includes(xlsxB64.slice(0, 24)), false)
 })

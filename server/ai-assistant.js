@@ -6,6 +6,7 @@ import { canEnterMpConsole, canUseAiAssistant, canUseAiPayrollTool } from '../sh
 import { getShanghaiNow as defaultGetShanghaiNow } from './daily-inventory.js'
 import { createAiToolRegistry } from './ai-tools.js'
 import { canUseAiAssetCenterTool } from './asset-center.js'
+import { sanitizeAndParseChatFiles } from './ai-file-parser.js'
 
 const DEFAULT_BASE_URL = 'https://api.deepseek.com'
 const DEFAULT_MODEL = 'deepseek-chat'
@@ -88,9 +89,11 @@ function isValidWavBuffer(buf) {
 }
 
 /** 仅接受最后 N 条 user/assistant 文本消息，丢弃任何客户端伪造的 system/tool 角色。 */
-export function sanitizeChatMessages(rawMessages, { hasImages = false } = {}) {
+export function sanitizeChatMessages(rawMessages, { hasImages = false, hasFiles = false } = {}) {
+  const hasAttachments = hasImages || hasFiles
+  const defaultAttachmentPrompt = hasFiles && !hasImages ? '请帮我分析上传的文件内容' : '请分析图片内容'
   if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
-    if (hasImages) return { messages: [{ role: 'user', content: '请分析图片内容' }] }
+    if (hasAttachments) return { messages: [{ role: 'user', content: defaultAttachmentPrompt }] }
     return { error: '请输入提问内容' }
   }
   const cleaned = []
@@ -101,8 +104,8 @@ export function sanitizeChatMessages(rawMessages, { hasImages = false } = {}) {
     if (role !== 'user' && role !== 'assistant') continue
     const content = String(item.content ?? '').trim()
     if (!content) {
-      if (hasImages && role === 'user' && i === rawMessages.length - 1) {
-        cleaned.push({ role: 'user', content: '请分析图片内容' })
+      if (hasAttachments && role === 'user' && i === rawMessages.length - 1) {
+        cleaned.push({ role: 'user', content: defaultAttachmentPrompt })
       }
       continue
     }
@@ -120,8 +123,8 @@ export function sanitizeChatMessages(rawMessages, { hasImages = false } = {}) {
   }
   const trimmed = cleaned.slice(-MAX_HISTORY_MESSAGES)
   if (trimmed.length === 0 || trimmed[trimmed.length - 1].role !== 'user') {
-    if (hasImages) {
-      return { messages: [...trimmed, { role: 'user', content: '请分析图片内容' }].slice(-MAX_HISTORY_MESSAGES) }
+    if (hasAttachments) {
+      return { messages: [...trimmed, { role: 'user', content: defaultAttachmentPrompt }].slice(-MAX_HISTORY_MESSAGES) }
     }
     return { error: '消息必须以用户提问结尾' }
   }
@@ -153,7 +156,8 @@ function buildSystemPrompt(user, todayStr) {
     '8. 展示商品时只写商品名称，不要输出 SKU 编码（如 BUDU-BOX-12）。',
     '9. 手机端排版要求：优先用简短编号或要点列表（例如「1. **12颗礼盒**：9件 · ¥621（5.96%）」），不要输出宽 Markdown 表格，避免使用竖线 `|` 表格语法。',
     '10. 门店名称必须原样使用工具返回的中文名称，严禁自行音译英文 key（如将通盈写成桐樱），也不要输出 store-xxx / emp-xxx 等内部 ID。',
-    '11. 你是只读助手，不支持直接审批、修改库存、改价、发货、同步订单或下单。',
+    '11. 用户上传表格/文件时，严格基于解析出的表头与数据回答；若标记已截断，先告知当前仅分析前 N 行。',
+    '12. 你是只读助手，不支持直接审批、修改库存、改价、发货、同步订单或下单。',
   ].join('\n')
 }
 
@@ -278,9 +282,9 @@ export function createAiAssistantRouter({
     return next
   }
 
-  function writeAudit({ requestId, user, model, toolNames, toolRounds, status, startedAt, promptTokens = 0, completionTokens = 0, imageCount = 0 }) {
+  function writeAudit({ requestId, user, model, toolNames, toolRounds, status, startedAt, promptTokens = 0, completionTokens = 0, imageCount = 0, fileCount = 0, fileExts = [] }) {
     try {
-      // 白名单审计字段：严禁记录提问原文、回答原文、工具参数/结果、图片 base64、转写正文与任何密钥。
+      // 白名单审计字段：严禁记录提问原文、回答原文、工具参数/结果、图片 base64、文件内容、表头业务数据、转写正文与任何密钥。
       emitAudit({
         requestId,
         userId: String(user?.id || ''),
@@ -290,6 +294,8 @@ export function createAiAssistantRouter({
         toolNames: Array.isArray(toolNames) ? toolNames.slice(0, 20) : [],
         toolRounds: Number(toolRounds) || 0,
         imageCount: Number(imageCount) || 0,
+        fileCount: Number(fileCount) || 0,
+        fileExts: Array.isArray(fileExts) ? fileExts.slice(0, 5) : [],
         status: String(status || 'unknown'),
         durationMs: Math.max(0, nowMs() - startedAt),
         promptTokens: Number(promptTokens) || 0,
@@ -473,37 +479,49 @@ export function createAiAssistantRouter({
     let promptTokens = 0
     let completionTokens = 0
     let imageCount = 0
+    let fileCount = 0
+    let fileExts = []
 
     if (!canUseAiAssistant(req.user, { allowBoundManager: config.allowBoundManager })) {
-      writeAudit({ requestId, user: req.user, model: '', toolNames, toolRounds, status: 'forbidden', startedAt, imageCount })
+      writeAudit({ requestId, user: req.user, model: '', toolNames, toolRounds, status: 'forbidden', startedAt, imageCount, fileCount, fileExts })
       return res.status(403).json({ error: '仅管理员或开发者可使用 AI 助手' })
     }
 
     if (!config.enabled || !config.configured) {
-      writeAudit({ requestId, user: req.user, model: config.model, toolNames, toolRounds, status: 'disabled', startedAt, imageCount })
+      writeAudit({ requestId, user: req.user, model: config.model, toolNames, toolRounds, status: 'disabled', startedAt, imageCount, fileCount, fileExts })
       return res.status(503).json({ error: 'AI 助手尚未启用或未完成服务端配置' })
     }
 
     const sanitizedImages = sanitizeChatImages(req.body?.images)
     if (sanitizedImages.error) {
-      writeAudit({ requestId, user: req.user, model: config.model, toolNames, toolRounds, status: 'invalid_input', startedAt, imageCount })
+      writeAudit({ requestId, user: req.user, model: config.model, toolNames, toolRounds, status: 'invalid_input', startedAt, imageCount, fileCount, fileExts })
       return res.status(400).json({ error: sanitizedImages.error })
     }
     const images = sanitizedImages.images
     imageCount = images.length
+
+    const parsedFiles = sanitizeAndParseChatFiles(req.body?.files)
+    if (parsedFiles.error) {
+      writeAudit({ requestId, user: req.user, model: config.model, toolNames, toolRounds, status: 'invalid_input', startedAt, imageCount, fileCount, fileExts })
+      return res.status(400).json({ error: parsedFiles.error })
+    }
+    const files = parsedFiles.files
+    fileCount = files.length
+    fileExts = files.map((f) => f.ext)
+
     const activeModel = imageCount > 0 ? config.visionModel : config.model
     const activeConfig = activeModel === config.model ? config : { ...config, model: activeModel }
 
-    const sanitized = sanitizeChatMessages(req.body?.messages, { hasImages: imageCount > 0 })
+    const sanitized = sanitizeChatMessages(req.body?.messages, { hasImages: imageCount > 0, hasFiles: fileCount > 0 })
     if (sanitized.error) {
-      writeAudit({ requestId, user: req.user, model: activeModel, toolNames, toolRounds, status: 'invalid_input', startedAt, imageCount })
+      writeAudit({ requestId, user: req.user, model: activeModel, toolNames, toolRounds, status: 'invalid_input', startedAt, imageCount, fileCount, fileExts })
       return res.status(400).json({ error: sanitized.error })
     }
 
     const userId = String(req.user.id || req.user.username || '')
     const todayStr = getShanghaiNow().dateStr
     if (inFlightUsers.has(userId)) {
-      writeAudit({ requestId, user: req.user, model: activeModel, toolNames, toolRounds, status: 'concurrent_limit', startedAt, imageCount })
+      writeAudit({ requestId, user: req.user, model: activeModel, toolNames, toolRounds, status: 'concurrent_limit', startedAt, imageCount, fileCount, fileExts })
       return res.status(429).json({ error: '上一条提问仍在处理中，请稍候' })
     }
 
@@ -511,7 +529,7 @@ export function createAiAssistantRouter({
     if (usedBefore >= config.dailyLimit) {
       res.setHeader('X-RateLimit-Limit', String(config.dailyLimit))
       res.setHeader('X-RateLimit-Remaining', '0')
-      writeAudit({ requestId, user: req.user, model: activeModel, toolNames, toolRounds, status: 'rate_limited', startedAt, imageCount })
+      writeAudit({ requestId, user: req.user, model: activeModel, toolNames, toolRounds, status: 'rate_limited', startedAt, imageCount, fileCount, fileExts })
       return res.status(429).json({ error: '今日 AI 提问次数已达上限，请明天再试' })
     }
 
@@ -524,14 +542,20 @@ export function createAiAssistantRouter({
     try {
       const deadline = nowMs() + config.totalTimeoutMs
       const outboundMessages = sanitized.messages.map((msg, idx) => {
-        if (imageCount > 0 && idx === sanitized.messages.length - 1 && msg.role === 'user') {
-          return {
-            role: 'user',
-            content: [
-              { type: 'text', text: msg.content },
-              ...images.map((url) => ({ type: 'image_url', image_url: { url } })),
-            ],
+        if (idx === sanitized.messages.length - 1 && msg.role === 'user') {
+          const textWithFiles = parsedFiles.promptBlock
+            ? `${msg.content}\n\n${parsedFiles.promptBlock}`
+            : msg.content
+          if (imageCount > 0) {
+            return {
+              role: 'user',
+              content: [
+                { type: 'text', text: textWithFiles },
+                ...images.map((url) => ({ type: 'image_url', image_url: { url } })),
+              ],
+            }
           }
+          return { role: 'user', content: textWithFiles }
         }
         return msg
       })
@@ -624,6 +648,8 @@ export function createAiAssistantRouter({
         promptTokens,
         completionTokens,
         imageCount,
+        fileCount,
+        fileExts,
       })
       return res.json({
         ok: true,
@@ -651,6 +677,8 @@ export function createAiAssistantRouter({
         promptTokens,
         completionTokens,
         imageCount,
+        fileCount,
+        fileExts,
       })
       return res.status(status).json({ error: safeMessage })
     } finally {
