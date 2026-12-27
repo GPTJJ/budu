@@ -51,6 +51,226 @@ export function canViewAssets(user) {
   return hasModuleAccess(user, MODULE_KEYS.ASSET_CENTER)
 }
 
+export function canUseAiAssetCenterTool(user) {
+  // 严格 fail-closed：仅向拥有 budu 档案馆权限的管理层（developer/admin）开放；manager 默认拒绝全公司档案。
+  if (!user || user.role === 'manager' || !['developer', 'admin'].includes(user.role)) return false
+  return canViewAssets(user)
+}
+
+function assetStatusWithWindow(file, now = new Date(), expiringWithinDays = 30) {
+  if (file.category !== 'license' || !file.expiryDate || file.isPermanent) return 'normal'
+  const daysLeft = Math.ceil((new Date(file.expiryDate).getTime() - now.getTime()) / DAY_MS)
+  if (daysLeft < 0) return 'expired'
+  if (daysLeft <= expiringWithinDays) return 'expiring'
+  return 'normal'
+}
+
+function clampPositiveInt(value, fallback, min, max) {
+  const n = Number(value)
+  if (!Number.isInteger(n) || n < min || n > max) return fallback
+  return n
+}
+
+/**
+ * 纯本地 PG 的 budu 档案馆只读元数据摘要（供 AI 助手 v1.3 使用）。
+ * 严格 DB 层 select 白名单：不查询也不返回 dataUrl、storageKey、storageProvider、
+ * thumbnail、licenseNo、issuingAuthority、description 或任何下载/签名链接。
+ * search 仅匹配 name 与 tags，禁止匹配 licenseNo / description。
+ */
+export async function buildAssetCenterSummarySafe(user, options = {}, db = prisma) {
+  if (!canUseAiAssetCenterTool(user)) {
+    throw httpError('当前账号无 budu 档案馆查看权限', 403)
+  }
+  if (db === prisma && !dbReady()) {
+    throw httpError('数据库未配置', 503)
+  }
+
+  const now = options.now instanceof Date ? options.now : new Date()
+  const expiringWithinDays = clampPositiveInt(options.expiringWithinDays, 30, 1, 365)
+  const limit = clampPositiveInt(options.limit, 10, 1, 20)
+  const rawStatus = String(options.status || 'all').trim().toLowerCase()
+  const status = ['all', 'normal', 'expiring', 'expired'].includes(rawStatus) ? rawStatus : 'all'
+  const search = String(options.search || '').trim().slice(0, 50)
+  const rawCategory = String(options.category || '').trim().slice(0, 40)
+
+  let categories = BUILTIN_CATEGORIES
+  if (db?.assetCategory?.findMany) {
+    try {
+      const catRows = await db.assetCategory.findMany({ orderBy: { sort: 'asc' } })
+      if (Array.isArray(catRows) && catRows.length > 0) categories = catRows
+    } catch {
+      /* 回退内置分类映射 */
+    }
+  }
+  const categoryByKey = new Map(categories.map((c) => [c.key, c.name]))
+  const categoryByName = new Map(categories.map((c) => [c.name, c.key]))
+  let category = ''
+  if (rawCategory) {
+    if (categoryByKey.has(rawCategory)) category = rawCategory
+    else if (categoryByName.has(rawCategory)) category = categoryByName.get(rawCategory)
+    else category = rawCategory
+  }
+
+  const windowEnd = new Date(now.getTime() + expiringWithinDays * DAY_MS)
+  const default30End = new Date(now.getTime() + 30 * DAY_MS)
+  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1)
+
+  const where = { deletedAt: null }
+  if (category) where.category = category
+  const andClauses = []
+  if (status === 'expired') {
+    where.category = category || 'license'
+    where.isPermanent = false
+    where.expiryDate = { lt: now }
+  } else if (status === 'expiring') {
+    where.category = category || 'license'
+    where.isPermanent = false
+    where.expiryDate = { gte: now, lte: windowEnd }
+  } else if (status === 'normal' && (!category || category === 'license')) {
+    andClauses.push({
+      OR: [
+        { isPermanent: true },
+        { expiryDate: null },
+        { expiryDate: { gt: windowEnd } },
+      ],
+    })
+  }
+  if (search) {
+    // 严格仅搜 name 与 tags，禁止搜索 licenseNo / description 防反推证件号
+    andClauses.push({
+      OR: [
+        { name: { contains: search, mode: 'insensitive' } },
+        { tags: { array_contains: [search] } },
+      ],
+    })
+  }
+  if (andClauses.length > 0) where.AND = andClauses
+
+  const [
+    total,
+    expiring30Days,
+    expired,
+    addedThisMonth,
+    versionAgg,
+    categoryGroups,
+    matchedTotal,
+    rows,
+    reminders,
+  ] = await Promise.all([
+    db.assetFile.count({ where: { deletedAt: null } }),
+    db.assetFile.count({
+      where: {
+        deletedAt: null,
+        category: 'license',
+        isPermanent: false,
+        expiryDate: { gte: now, lte: default30End },
+      },
+    }),
+    db.assetFile.count({
+      where: {
+        deletedAt: null,
+        category: 'license',
+        isPermanent: false,
+        expiryDate: { lt: now },
+      },
+    }),
+    db.assetFile.count({
+      where: { deletedAt: null, createdAt: { gte: monthStart } },
+    }),
+    db.assetFileVersion?.aggregate
+      ? db.assetFileVersion.aggregate({ _sum: { fileSize: true }, _count: true })
+      : Promise.resolve({ _sum: { fileSize: 0 }, _count: 0 }),
+    db.assetFile.groupBy
+      ? db.assetFile.groupBy({ by: ['category'], where: { deletedAt: null }, _count: { _all: true } })
+      : Promise.resolve([]),
+    db.assetFile.count({ where }),
+    db.assetFile.findMany({
+      where,
+      select: {
+        id: true,
+        name: true,
+        category: true,
+        storeKey: true,
+        tags: true,
+        currentVersion: true,
+        expiryDate: true,
+        isPermanent: true,
+        updatedAt: true,
+      },
+      orderBy: [{ expiryDate: 'asc' }, { updatedAt: 'desc' }],
+      take: limit,
+    }),
+    db.assetReminder?.findMany
+      ? db.assetReminder.findMany({
+          select: {
+            fileName: true,
+            storeKey: true,
+            remindType: true,
+            daysLeft: true,
+            sent: true,
+            notifiedAt: true,
+            createdAt: true,
+          },
+          orderBy: { createdAt: 'desc' },
+          take: 10,
+        })
+      : Promise.resolve([]),
+  ])
+
+  const categoryCounts = {}
+  for (const g of categoryGroups || []) {
+    const key = String(g?.category || '')
+    if (!key) continue
+    categoryCounts[key] = {
+      name: categoryByKey.get(key) || key,
+      count: Number(g?._count?._all ?? g?._count ?? 0),
+    }
+  }
+
+  return {
+    overview: {
+      total: Number(total || 0),
+      expiring30Days: Number(expiring30Days || 0),
+      expired: Number(expired || 0),
+      addedThisMonth: Number(addedThisMonth || 0),
+      storageBytes: Number(versionAgg?._sum?.fileSize || 0),
+      storageSoftLimitBytes: STORAGE_SOFT_LIMIT_BYTES,
+      versionCount: Number(versionAgg?._count || 0),
+      categoryCounts,
+    },
+    filters: {
+      category: category || 'all',
+      status,
+      expiringWithinDays,
+      search,
+      limit,
+    },
+    matchedTotal: Number(matchedTotal || 0),
+    items: (rows || []).map((row) => ({
+      name: String(row.name || ''),
+      category: String(row.category || ''),
+      categoryName: categoryByKey.get(row.category) || String(row.category || ''),
+      storeKey: String(row.storeKey || ''),
+      status: assetStatusWithWindow(row, now, expiringWithinDays),
+      expiryDate: row.expiryDate ? new Date(row.expiryDate).toISOString().slice(0, 10) : null,
+      isPermanent: Boolean(row.isPermanent),
+      daysLeft: daysLeftOf(row, now),
+      currentVersion: Number(row.currentVersion || 1),
+      updatedAt: row.updatedAt ? new Date(row.updatedAt).toISOString() : null,
+      tags: Array.isArray(row.tags) ? row.tags.map((t) => String(t)).slice(0, 20) : [],
+    })),
+    reminders: (reminders || []).map((r) => ({
+      fileName: String(r.fileName || ''),
+      storeKey: String(r.storeKey || ''),
+      remindType: String(r.remindType || ''),
+      daysLeft: Number(r.daysLeft || 0),
+      sent: Boolean(r.sent),
+      notifiedAt: r.notifiedAt ? new Date(r.notifiedAt).toISOString() : null,
+    })),
+    privacyNotice: '仅返回档案馆元数据摘要，已严格剔除证件号码、下载/签名链接、原件二进制与合同正文。',
+  }
+}
+
 function requireAssetAccess(user) {
   if (!canViewAssets(user)) throw httpError('无权限', 403)
 }

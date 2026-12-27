@@ -14,6 +14,7 @@ import {
   listOnlineRefundsSummarySafe,
 } from '../server/online-catalog.js'
 import { summarizePendingStoreServices } from '../server/v2.js'
+import { buildAssetCenterSummarySafe, canUseAiAssetCenterTool } from '../server/asset-center.js'
 
 const FAKE_KEY = 'sk-test-placeholder-never-log-me-9999'
 
@@ -814,7 +815,7 @@ test('v1.2 小程序模块权限矩阵、archiveLatestImportedAt 与顾客隐私
       throw err
     },
   })
-  assert.equal(registry.definitions.length, 8)
+  assert.equal(registry.definitions.length, 9)
 
   const pendingRaw = await registry.execute('get_miniprogram_overview_and_orders', '{"section":"pending_shipments"}', devUser)
   const pending = JSON.parse(pendingRaw)
@@ -865,5 +866,161 @@ test('v1.2 小程序模块权限矩阵、archiveLatestImportedAt 与顾客隐私
     const noMpStatus = await (await fetch(`${baseUrl}/api/v2/ai/status`, { headers: { 'x-role': 'noMp' } })).json()
     assert.equal(devStatus.canViewMpConsole, true)
     assert.equal(noMpStatus.canViewMpConsole, false)
+  })
+})
+
+test('v1.3 budu 档案馆权限矩阵、DB select 白名单与 search 禁搜证件号', async () => {
+  const SECRET_LIC_NO = '91110105MA00SECRET88'
+  const SECRET_DATA_URL = 'data:application/pdf;base64,JVBERi0xLjQK'
+  const SECRET_STORAGE_KEY = 'assets/license/secret-file.pdf'
+  const SECRET_THUMB = 'data:image/jpeg;base64,/9j/4AAQSkZJRg=='
+  const SECRET_ISSUER = '北京市朝阳区市场监督管理局机密'
+  const SECRET_DESC = '内部合同机密备注绝不上送'
+  const NOW = new Date('2026-12-27T04:00:00.000Z')
+
+  const devUser = { id: 'u-dev', username: 'dev', role: 'developer', status: 'active' }
+  const allowedAdmin = { id: 'u-adm-ok', username: 'adm-ok', role: 'admin', status: 'active', permissions: { modules: { 'asset-center': true } } }
+  const deniedAdmin = { id: 'u-adm-no', username: 'adm-no', role: 'admin', status: 'active', permissions: { modules: { 'asset-center': false } } }
+  const managerWithFlag = { id: 'u-mgr', username: 'mgr', role: 'manager', status: 'active', storeKeys: ['guanshe'], assetCenter: true, permissions: { modules: { 'asset-center': true } } }
+  const staffUser = { id: 'u-staff', username: 'staff', role: 'staff', status: 'active', storeKeys: ['guanshe'] }
+  const cashierUser = { id: 'u-cash', username: 'cash', role: 'cashier', status: 'active', storeKeys: ['guanshe'] }
+  const publicUser = { id: 'u-pub', username: 'pub', role: 'public', status: 'active' }
+
+  assert.equal(canUseAiAssetCenterTool(devUser), true)
+  assert.equal(canUseAiAssetCenterTool(allowedAdmin), true)
+  assert.equal(canUseAiAssetCenterTool(deniedAdmin), false)
+  assert.equal(canUseAiAssetCenterTool(managerWithFlag), false)
+  assert.equal(canUseAiAssetCenterTool(staffUser), false)
+  assert.equal(canUseAiAssetCenterTool(cashierUser), false)
+  assert.equal(canUseAiAssetCenterTool(publicUser), false)
+
+  const capturedCalls = []
+  const mockDb = {
+    assetCategory: {
+      findMany: async () => [
+        { key: 'license', name: '企业证照', builtin: true, sort: 1 },
+        { key: 'contract', name: '合同中心', builtin: true, sort: 3 },
+      ],
+    },
+    assetFile: {
+      count: async ({ where } = {}) => {
+        capturedCalls.push({ op: 'count', where })
+        if (where?.expiryDate?.lt) return 1
+        if (where?.expiryDate?.gte) return 2
+        if (where?.createdAt?.gte) return 3
+        return 15
+      },
+      groupBy: async () => [
+        { category: 'license', _count: { _all: 10 } },
+        { category: 'contract', _count: { _all: 5 } },
+      ],
+      findMany: async (args) => {
+        capturedCalls.push({ op: 'findMany', ...args })
+        return [
+          {
+            id: 'af-1',
+            name: '食品经营许可证（官舍）',
+            category: 'license',
+            storeKey: 'guanshe',
+            tags: ['官舍', '餐饮'],
+            currentVersion: 2,
+            expiryDate: new Date('2027-01-10T00:00:00.000Z'),
+            isPermanent: false,
+            updatedAt: NOW,
+            // 模拟即使 DB 错误夹带也不允许透出
+            licenseNo: SECRET_LIC_NO,
+            dataUrl: SECRET_DATA_URL,
+            storageKey: SECRET_STORAGE_KEY,
+            thumbnail: SECRET_THUMB,
+            issuingAuthority: SECRET_ISSUER,
+            description: SECRET_DESC,
+          },
+        ]
+      },
+    },
+    assetFileVersion: {
+      aggregate: async () => ({ _sum: { fileSize: 12345678 }, _count: 28 }),
+    },
+    assetReminder: {
+      findMany: async (args) => {
+        capturedCalls.push({ op: 'reminderFindMany', ...args })
+        return [
+          {
+            fileName: '食品经营许可证（官舍）',
+            storeKey: 'guanshe',
+            remindType: '30d',
+            daysLeft: 14,
+            sent: true,
+            notifiedAt: NOW,
+          },
+        ]
+      },
+    },
+  }
+
+  const registry = createAiToolRegistry({ db: mockDb })
+  assert.equal(registry.definitions.length, 9)
+
+  // 无权限 admin 与 manager（即使带 asset-center 标记）一律 403 fail-closed
+  const deniedAdminRes = JSON.parse(await registry.execute('get_archive_assets_summary', '{}', deniedAdmin))
+  assert.equal(deniedAdminRes.ok, false)
+  assert.equal(deniedAdminRes.status, 403)
+  const deniedMgrRes = JSON.parse(await registry.execute('get_archive_assets_summary', '{}', managerWithFlag))
+  assert.equal(deniedMgrRes.ok, false)
+  assert.equal(deniedMgrRes.status, 403)
+
+  // 中文分类映射、search 禁搜 licenseNo/description、select 显式白名单断言
+  const raw = await registry.execute(
+    'get_archive_assets_summary',
+    JSON.stringify({ category: '企业证照', status: 'expiring', expiringWithinDays: 45, search: '官舍', limit: 5 }),
+    allowedAdmin,
+  )
+  const parsed = JSON.parse(raw)
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.filters.category, 'license')
+  assert.equal(parsed.filters.expiringWithinDays, 45)
+  assert.equal(parsed.overview.total, 15)
+  assert.equal(parsed.overview.expiring30Days, 2)
+  assert.equal(parsed.overview.expired, 1)
+  assert.equal(parsed.overview.addedThisMonth, 3)
+  assert.equal(parsed.overview.storageBytes, 12345678)
+  assert.equal(parsed.overview.categoryCounts.license.name, '企业证照')
+  assert.equal(parsed.items[0].categoryName, '企业证照')
+  assert.equal(parsed.items[0].expiryDate, '2027-01-10')
+  assert.equal(parsed.items[0].currentVersion, 2)
+  assert.equal(parsed.reminders.length, 1)
+
+  const findCall = capturedCalls.find((c) => c.op === 'findMany')
+  assert.ok(findCall?.select, 'assetFile.findMany must use explicit select')
+  for (const forbidden of ['dataUrl', 'storageKey', 'storageProvider', 'thumbnail', 'licenseNo', 'issuingAuthority', 'description']) {
+    assert.equal(forbidden in findCall.select, false, `select must not include ${forbidden}`)
+  }
+  const whereText = JSON.stringify(findCall.where)
+  assert.equal(whereText.includes('licenseNo'), false)
+  assert.equal(whereText.includes('description'), false)
+  assert.equal(whereText.includes('name'), true)
+  assert.equal(whereText.includes('tags'), true)
+
+  for (const secret of [SECRET_LIC_NO, SECRET_DATA_URL, SECRET_STORAGE_KEY, SECRET_THUMB, SECRET_ISSUER, SECRET_DESC, 'downloadUrl']) {
+    assert.equal(raw.includes(secret), false, `output must not include ${secret}`)
+  }
+
+  // 直接调用 helper 校验过期状态计算与 /ai/status 返回 canViewAssetCenter
+  await assert.rejects(() => buildAssetCenterSummarySafe(managerWithFlag, { now: NOW }, mockDb), (err) => err.status === 403)
+  const router = createAiAssistantRouter({
+    env: { AI_ASSISTANT_ENABLED: '1', AI_ASSISTANT_ALLOW_MANAGER: '1', DEEPSEEK_API_KEY: FAKE_KEY },
+    toolRegistry: registry,
+    emitAudit: () => {},
+  })
+  const userMap = { dev: devUser, okAdmin: allowedAdmin, noAdmin: deniedAdmin, mgr: managerWithFlag }
+  await withServer(router, (req) => userMap[req.headers['x-role']], async (baseUrl) => {
+    const devSt = await (await fetch(`${baseUrl}/api/v2/ai/status`, { headers: { 'x-role': 'dev' } })).json()
+    const okSt = await (await fetch(`${baseUrl}/api/v2/ai/status`, { headers: { 'x-role': 'okAdmin' } })).json()
+    const noSt = await (await fetch(`${baseUrl}/api/v2/ai/status`, { headers: { 'x-role': 'noAdmin' } })).json()
+    const mgrSt = await (await fetch(`${baseUrl}/api/v2/ai/status`, { headers: { 'x-role': 'mgr' } })).json()
+    assert.equal(devSt.canViewAssetCenter, true)
+    assert.equal(okSt.canViewAssetCenter, true)
+    assert.equal(noSt.canViewAssetCenter, false)
+    assert.equal(mgrSt.canViewAssetCenter, false)
   })
 })

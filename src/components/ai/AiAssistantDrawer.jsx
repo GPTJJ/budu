@@ -23,6 +23,7 @@ const QUICK_PROMPTS = [
 ]
 
 const MP_QUICK_PROMPT = '小程序今日成交与待发货概况'
+const ARCHIVE_QUICK_PROMPT = '哪些证照 30 天内到期或已过期'
 const PAYROLL_QUICK_PROMPT = '本月员工薪酬与人效汇总'
 
 const TOOL_LABELS = {
@@ -34,6 +35,7 @@ const TOOL_LABELS = {
   get_staff_payroll_and_roi: '员工薪酬与人效',
   get_miniprogram_overview_and_orders: '小程序成交与商品',
   get_sweet_card_and_service_queue: '甜意卡与邮寄开票',
+  get_archive_assets_summary: 'budu 档案馆摘要',
 }
 
 export default function AiAssistantDrawer({
@@ -42,12 +44,14 @@ export default function AiAssistantDrawer({
   dailyLimit = null,
   canViewPayroll = false,
   canViewMpConsole = false,
+  canViewAssetCenter = false,
   onRemainingChange,
   onClose,
 }) {
   const quickPrompts = [
     ...QUICK_PROMPTS,
     ...(canViewMpConsole ? [MP_QUICK_PROMPT] : []),
+    ...(canViewAssetCenter ? [ARCHIVE_QUICK_PROMPT] : []),
     ...(canViewPayroll ? [PAYROLL_QUICK_PROMPT] : []),
   ]
   const { effectivePrivacy } = usePrivacyMode()

@@ -80,7 +80,7 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
     user.bindingLegacyExempt !== true
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [aiOpen, setAiOpen] = useState(false)
-  const [aiStatus, setAiStatus] = useState({ allowed: false, enabled: false, remainingToday: null, dailyLimit: null, canViewPayroll: false, canViewMpConsole: false })
+  const [aiStatus, setAiStatus] = useState({ allowed: false, enabled: false, remainingToday: null, dailyLimit: null, canViewPayroll: false, canViewMpConsole: false, canViewAssetCenter: false })
   const [month, setMonth] = useState(() => {
     const d = new Date()
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
@@ -212,7 +212,7 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
   // 仅对可能具备 AI 权限的管理层账号探测一次 /v2/ai/status；staff/cashier/public/finance 彻底静默
   useEffect(() => {
     if (!canUseAiAssistant(user, { allowBoundManager: true })) {
-      setAiStatus({ allowed: false, enabled: false, remainingToday: null, dailyLimit: null, canViewPayroll: false, canViewMpConsole: false })
+      setAiStatus({ allowed: false, enabled: false, remainingToday: null, dailyLimit: null, canViewPayroll: false, canViewMpConsole: false, canViewAssetCenter: false })
       setAiOpen(false)
       return undefined
     }
@@ -227,10 +227,11 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
           dailyLimit: typeof res.dailyLimit === 'number' ? res.dailyLimit : null,
           canViewPayroll: Boolean(res.canViewPayroll),
           canViewMpConsole: Boolean(res.canViewMpConsole),
+          canViewAssetCenter: Boolean(res.canViewAssetCenter),
         })
       })
       .catch(() => {
-        if (!cancelled) setAiStatus({ allowed: false, enabled: false, remainingToday: null, dailyLimit: null, canViewPayroll: false, canViewMpConsole: false })
+        if (!cancelled) setAiStatus({ allowed: false, enabled: false, remainingToday: null, dailyLimit: null, canViewPayroll: false, canViewMpConsole: false, canViewAssetCenter: false })
       })
     return () => {
       cancelled = true
@@ -516,6 +517,7 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
               dailyLimit={aiStatus.dailyLimit}
               canViewPayroll={Boolean(aiStatus.canViewPayroll)}
               canViewMpConsole={Boolean(aiStatus.canViewMpConsole)}
+              canViewAssetCenter={Boolean(aiStatus.canViewAssetCenter)}
               onRemainingChange={(remainingToday) => setAiStatus((prev) => ({ ...prev, remainingToday }))}
               onClose={() => setAiOpen(false)}
             />

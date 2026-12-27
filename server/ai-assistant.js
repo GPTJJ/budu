@@ -5,6 +5,7 @@ import crypto from 'node:crypto'
 import { canEnterMpConsole, canUseAiAssistant, canUseAiPayrollTool } from '../shared/accountPermissions.js'
 import { getShanghaiNow as defaultGetShanghaiNow } from './daily-inventory.js'
 import { createAiToolRegistry } from './ai-tools.js'
+import { canUseAiAssetCenterTool } from './asset-center.js'
 
 const DEFAULT_BASE_URL = 'https://api.deepseek.com'
 const DEFAULT_MODEL = 'deepseek-chat'
@@ -90,7 +91,8 @@ function buildSystemPrompt(user, todayStr) {
     '4. 若某工具返回 ok=false 或权限不足，如实说明无法查询该项及原因，不得伪造数据，也不得建议绕过权限。',
     '5. 排班工具返回的是门店排班计划表（含计划班次时间），不等同于日录实际出勤考勤；薪酬与人效工具中的 ROI 定义为“按值班人数均摊的门店营业额 ÷ 个人应发工资”，不含商品成本、房租水电及企业社保/公积金，若 calculationReady=false 须如实说明存在未就绪项与 blockers。',
     '6. 小程序订单来自本地只读归档镜像，回答小程序数据时须注明 archiveLatestImportedAt 同步时间；所有顾客个人信息均已脱敏，严禁猜测或编造收件人姓名、手机号、地址、openid/unionid、交易号或税号。',
-    '7. 你是只读助手，不支持直接审批、修改库存、改价、发货、同步订单或下单。',
+    '7. budu 档案馆（get_archive_assets_summary）仅返回元数据摘要（名称、分类、门店、到期状态、版本号、存储用量与提醒记录），严禁猜测或索取证件全码、下载链接、原件内容或私密合同正文；无权限账号将直接拒绝。',
+    '8. 你是只读助手，不支持直接审批、修改库存、改价、发货、同步订单或下单。',
   ].join('\n')
 }
 
@@ -238,6 +240,7 @@ export function createAiAssistantRouter({
       remainingToday,
       canViewPayroll: allowed ? canUseAiPayrollTool(req.user) : false,
       canViewMpConsole: allowed ? canEnterMpConsole(req.user) : false,
+      canViewAssetCenter: allowed ? canUseAiAssetCenterTool(req.user) : false,
     })
   })
 

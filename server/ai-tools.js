@@ -18,6 +18,7 @@ import {
   listOnlineRefundsSummarySafe as defaultListOnlineRefundsSummarySafe,
 } from './online-catalog.js'
 import { buildSweetCardOverview as defaultBuildSweetCardOverview } from './sweet-card.js'
+import { buildAssetCenterSummarySafe as defaultBuildAssetCenterSummarySafe } from './asset-center.js'
 import { canUseAiPayrollTool, hasReportAllStores, isSuperUser } from '../shared/accountPermissions.js'
 import { fixedStoreName } from '../shared/storeDirectory.js'
 
@@ -260,6 +261,24 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'get_archive_assets_summary',
+      description: '查询 budu 档案馆（资产中心）只读元数据摘要：总览统计（总数、30 天内到期证照、已过期证照、本月新增、存储用量、分类计数）、文件清单摘要及到期提醒记录。严禁返回证件号码、下载链接、原件或合同正文。仅限拥有 asset-center 权限的 developer/admin 使用。',
+      parameters: {
+        type: 'object',
+        properties: {
+          category: { type: 'string', description: '可选，分类 key 或中文名（如 license / 企业证照、brand / 品牌信息、contract / 合同中心、quality / 产品质检、other / 其他文件）' },
+          status: { type: 'string', enum: ['all', 'normal', 'expiring', 'expired'], description: '可选，证照状态筛选：all / normal / expiring / expired' },
+          expiringWithinDays: { type: 'integer', minimum: 1, maximum: 365, description: '可选，即将到期天数窗口（1–365，默认 30）' },
+          search: { type: 'string', description: '可选，仅按文件名称与标签搜索（限 50 字，不搜证件号/描述）' },
+          limit: { type: 'integer', minimum: 1, maximum: 20, description: '可选，返回文件条数上限 1–20，默认 10' },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
 ])
 
 export function createAiToolRegistry({
@@ -276,6 +295,7 @@ export function createAiToolRegistry({
   listOnlineRefundsSummarySafe = defaultListOnlineRefundsSummarySafe,
   buildSweetCardOverview = defaultBuildSweetCardOverview,
   summarizePendingStoreServices = defaultSummarizePendingStoreServices,
+  buildAssetCenterSummarySafe = defaultBuildAssetCenterSummarySafe,
   getShanghaiNow = defaultGetShanghaiNow,
   db = prisma,
 } = {}) {
@@ -937,6 +957,14 @@ export function createAiToolRegistry({
         privacyNotice,
         sweetCard,
         storeServices,
+      }
+    },
+
+    async get_archive_assets_summary(user, args = {}) {
+      const summary = await buildAssetCenterSummarySafe(user, args, db)
+      return {
+        ok: true,
+        ...summary,
       }
     },
   }
