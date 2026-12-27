@@ -401,10 +401,18 @@ test('390×844 WebKit 右下角悬浮卡皮巴拉按钮无白边、不遮挡底�
       fabBorderWidth: fabStyle.borderTopWidth,
       fabBoxShadow: fabStyle.boxShadow,
       fabOutlineStyle: fabStyle.outlineStyle,
+      fabOutlineWidth: fabStyle.outlineWidth,
+      fabOutlineColor: fabStyle.outlineColor,
       fabFilter: fabStyle.filter,
       fabBackdropFilter: fabStyle.backdropFilter || fabStyle.webkitBackdropFilter,
+      imgBg: imgStyle.backgroundColor,
+      imgBorderWidth: imgStyle.borderTopWidth,
+      imgOutlineStyle: imgStyle.outlineStyle,
+      imgOutlineWidth: imgStyle.outlineWidth,
+      imgOutlineColor: imgStyle.outlineColor,
       imgFilter: imgStyle.filter,
       imgBoxShadow: imgStyle.boxShadow,
+      imgBackdropFilter: imgStyle.backdropFilter || imgStyle.webkitBackdropFilter,
       lowAlphaPixels,
       userSelect: fabStyle.userSelect || fabStyle.webkitUserSelect,
       cornersAlpha,
@@ -413,6 +421,13 @@ test('390×844 WebKit 右下角悬浮卡皮巴拉按钮无白边、不遮挡底�
     }
   })
   console.log('[AI_FAB_METRICS]', JSON.stringify(metrics))
+
+  if (process.env.CAPTURE_AI_FAB_SHOT === '1') {
+    await page.screenshot({
+      path: '/Users/buxieshi/.gemini/antigravity/brain/d2b6b51d-f70b-4f5c-82a9-1641f8eb4ec1/scratch/ai-fab-webkit-390.png',
+      clip: { x: 260, y: 660, width: 130, height: 140 },
+    })
+  }
 
   expect(metrics.fabWidth).toBeGreaterThanOrEqual(44)
   expect(metrics.fabHeight).toBeGreaterThanOrEqual(44)
@@ -428,6 +443,10 @@ test('390×844 WebKit 右下角悬浮卡皮巴拉按钮无白边、不遮挡底�
   expect(metrics.fabOutlineStyle).toBe('none')
   expect(metrics.fabFilter).toBe('none')
   expect(metrics.fabBackdropFilter).toBe('none')
+  expect(metrics.imgBg).toBe('rgba(0, 0, 0, 0)')
+  expect(metrics.imgBorderWidth).toBe('0px')
+  expect(metrics.imgOutlineStyle).toBe('none')
+  expect(metrics.imgOutlineWidth).toBe('0px')
   expect(metrics.imgFilter).toBe('none')
   expect(metrics.imgBoxShadow).toBe('none')
   expect(metrics.userSelect).toBe('none')
