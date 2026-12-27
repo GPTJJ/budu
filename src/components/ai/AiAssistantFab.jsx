@@ -1,17 +1,209 @@
+import { useEffect, useRef, useState } from 'react'
 import capybaraFabImg from '../../assets/capybara-ai-fab.png'
 
+const STORAGE_KEY = 'budu-ai-fab-pos-v1'
+const DRAG_THRESHOLD_PX = 7
+
+function getSafeBounds(elWidth = 46, elHeight = 44) {
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  const minX = 8
+  const maxX = Math.max(minX, vw - elWidth - 8)
+  const headerEl = document.querySelector('header')
+  const safeTop = headerEl ? Number.parseFloat(getComputedStyle(headerEl).paddingTop) || 0 : 0
+  const minY = Math.max(12, Math.ceil(safeTop) + 8)
+  const navEl = document.querySelector('[data-testid="mobile-bottom-nav"]')
+  const navRect = navEl ? navEl.getBoundingClientRect() : null
+  const navVisible = Boolean(navRect && navRect.height > 0 && navRect.top < vh)
+  const maxY = navVisible
+    ? Math.max(minY, Math.floor(navRect.top - elHeight - 10))
+    : Math.max(minY, vh - elHeight - 20)
+  return { minX, maxX, minY, maxY }
+}
+
+function clampPos(x, y, bounds) {
+  return {
+    x: Math.round(Math.min(bounds.maxX, Math.max(bounds.minX, x))),
+    y: Math.round(Math.min(bounds.maxY, Math.max(bounds.minY, y))),
+  }
+}
+
 export default function AiAssistantFab({ onClick }) {
+  const btnRef = useRef(null)
+  const dragRef = useRef({
+    active: false,
+    pointerId: null,
+    startClientX: 0,
+    startClientY: 0,
+    startLeft: 0,
+    startTop: 0,
+    width: 46,
+    height: 44,
+    moved: false,
+    lastPos: null,
+  })
+  const suppressClickRef = useRef(false)
+  const suppressTimerRef = useRef(null)
+  const [pos, setPos] = useState(null)
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY)
+      if (raw) {
+        const parsed = JSON.parse(raw)
+        if (parsed && Number.isFinite(parsed.x) && Number.isFinite(parsed.y)) {
+          const rect = btnRef.current?.getBoundingClientRect()
+          const bounds = getSafeBounds(rect?.width || 46, rect?.height || 44)
+          setPos(clampPos(parsed.x, parsed.y, bounds))
+        }
+      }
+    } catch {
+      /* 隐私模式或解析失败时保持默认右下角位置 */
+    }
+  }, [])
+
+  useEffect(() => {
+    const handleResize = () => {
+      setPos((prev) => {
+        if (!prev) return prev
+        const rect = btnRef.current?.getBoundingClientRect()
+        const bounds = getSafeBounds(rect?.width || 46, rect?.height || 44)
+        const next = clampPos(prev.x, prev.y, bounds)
+        if (next.x === prev.x && next.y === prev.y) return prev
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
+        } catch {
+          /* ignore */
+        }
+        return next
+      })
+    }
+    window.addEventListener('resize', handleResize)
+    window.addEventListener('orientationchange', handleResize)
+    return () => {
+      window.removeEventListener('resize', handleResize)
+      window.removeEventListener('orientationchange', handleResize)
+    }
+  }, [])
+
+  const finishDrag = (e, commit) => {
+    const d = dragRef.current
+    if (!d.active) return
+    if (e && d.pointerId !== e.pointerId) return
+    try {
+      if (btnRef.current && d.pointerId != null && btnRef.current.hasPointerCapture?.(d.pointerId)) {
+        btnRef.current.releasePointerCapture(d.pointerId)
+      }
+    } catch {
+      /* ignore */
+    }
+    if (d.moved) {
+      if (commit && d.lastPos) {
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(d.lastPos))
+        } catch {
+          /* ignore */
+        }
+      }
+      suppressClickRef.current = true
+      if (suppressTimerRef.current) clearTimeout(suppressTimerRef.current)
+      suppressTimerRef.current = setTimeout(() => {
+        suppressClickRef.current = false
+        suppressTimerRef.current = null
+      }, 60)
+    }
+    d.active = false
+    d.pointerId = null
+    d.moved = false
+    d.lastPos = null
+  }
+
+  useEffect(() => {
+    const onWindowBlur = () => finishDrag(null, false)
+    const onVisibilityChange = () => {
+      if (document.hidden) finishDrag(null, false)
+    }
+    window.addEventListener('blur', onWindowBlur)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      window.removeEventListener('blur', onWindowBlur)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      if (suppressTimerRef.current) clearTimeout(suppressTimerRef.current)
+    }
+  }, [])
+
+  const handlePointerDown = (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return
+    const el = btnRef.current
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    dragRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startLeft: rect.left,
+      startTop: rect.top,
+      width: rect.width || 46,
+      height: rect.height || 44,
+      moved: false,
+      lastPos: null,
+    }
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId)
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const handlePointerMove = (e) => {
+    const d = dragRef.current
+    if (!d.active || d.pointerId !== e.pointerId) return
+    const dx = e.clientX - d.startClientX
+    const dy = e.clientY - d.startClientY
+    if (!d.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return
+    d.moved = true
+    const bounds = getSafeBounds(d.width, d.height)
+    const next = clampPos(d.startLeft + dx, d.startTop + dy, bounds)
+    d.lastPos = next
+    setPos(next)
+  }
+
+  const handlePointerUp = (e) => finishDrag(e, true)
+  const handlePointerCancel = (e) => finishDrag(e, false)
+
+  const handleClick = (e) => {
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false
+      if (suppressTimerRef.current) {
+        clearTimeout(suppressTimerRef.current)
+        suppressTimerRef.current = null
+      }
+      e.preventDefault()
+      e.stopPropagation()
+      return
+    }
+    onClick?.(e)
+  }
+
   return (
     <button
+      ref={btnRef}
       type="button"
       data-testid="ai-assistant-fab"
       aria-label="打开 AI 助手"
       title="AI 经营助手"
       data-swipe-back-ignore="true"
       data-pull-to-refresh-ignore="true"
-      onClick={onClick}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerCancel}
+      onClick={handleClick}
       className="budu-no-callout fixed right-4 bottom-[calc(5.75rem+env(safe-area-inset-bottom))] z-30 inline-flex min-h-[44px] min-w-[46px] appearance-none select-none items-center justify-center border-0 bg-transparent p-0 [box-shadow:none] [outline:none] [filter:none] [-webkit-tap-highlight-color:transparent] transition-transform duration-150 hover:scale-[1.04] active:scale-[0.94] lg:bottom-7 lg:right-7"
       style={{
+        ...(pos ? { left: `${pos.x}px`, top: `${pos.y}px`, right: 'auto', bottom: 'auto' } : null),
+        touchAction: 'none',
         background: 'transparent',
         border: 0,
         boxShadow: 'none',

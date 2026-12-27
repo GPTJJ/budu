@@ -454,7 +454,7 @@ test('390×844 WebKit 右下角悬浮卡皮巴拉按钮无白边、不遮挡底�
   expect(metrics.fabRight).toBeLessThanOrEqual(390)
   expect(metrics.overflow).toBeLessThanOrEqual(0)
 
-  // 点击打开 AI 抽屉后悬浮按钮隐藏，关闭抽屉后恢复显示
+  // ① 短点打开 AI 抽屉后悬浮按钮隐藏，关闭抽屉后恢复显示
   await fab.click()
   const dialog = page.getByRole('dialog')
   await expect(dialog).toBeVisible()
@@ -462,4 +462,56 @@ test('390×844 WebKit 右下角悬浮卡皮巴拉按钮无白边、不遮挡底�
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
   await expect(page.getByTestId('ai-assistant-fab')).toBeVisible()
+
+  // ② 拖拽到左上/中部位置更新且不误开抽屉
+  const fabAgain = page.getByTestId('ai-assistant-fab')
+  const startBox = await fabAgain.boundingBox()
+  await page.mouse.move(startBox.x + startBox.width / 2, startBox.y + startBox.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(40, 180, { steps: 10 })
+  await page.mouse.up()
+  await page.waitForTimeout(120)
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+
+  const draggedBox = await fabAgain.boundingBox()
+  const touchAction = await fabAgain.evaluate((el) => getComputedStyle(el).touchAction)
+  expect(touchAction).toBe('none')
+  expect(draggedBox.x).toBeLessThan(100)
+  expect(draggedBox.y).toBeLessThan(250)
+  expect(draggedBox.x).toBeGreaterThanOrEqual(8)
+  expect(draggedBox.y).toBeGreaterThanOrEqual(12)
+  expect(draggedBox.y + draggedBox.height).toBeLessThanOrEqual(metrics.navTop - 8)
+  expect(draggedBox.x + draggedBox.width).toBeLessThanOrEqual(390)
+
+  // ③ 刷新后位置保留且不越界，④ 样式仍保持零框/零轮廓/零阴影
+  await page.reload()
+  const reloadedFab = page.getByTestId('ai-assistant-fab')
+  await expect(reloadedFab).toBeVisible()
+  const reloadedBox = await reloadedFab.boundingBox()
+  expect(Math.abs(reloadedBox.x - draggedBox.x)).toBeLessThanOrEqual(2)
+  expect(Math.abs(reloadedBox.y - draggedBox.y)).toBeLessThanOrEqual(2)
+  const reloadedStyles = await reloadedFab.evaluate((el) => {
+    const img = el.querySelector('img')
+    const bs = getComputedStyle(el)
+    const is = getComputedStyle(img)
+    return {
+      touchAction: bs.touchAction,
+      fabBg: bs.backgroundColor,
+      fabBorder: bs.borderTopWidth,
+      fabShadow: bs.boxShadow,
+      fabOutline: bs.outlineStyle,
+      imgOutline: is.outlineStyle,
+      imgShadow: is.boxShadow,
+      overflow: document.documentElement.scrollWidth - window.innerWidth,
+    }
+  })
+  console.log('[AI_FAB_DRAG_METRICS]', JSON.stringify({ startBox, draggedBox, reloadedBox, reloadedStyles }))
+  expect(reloadedStyles.touchAction).toBe('none')
+  expect(reloadedStyles.fabBg).toBe('rgba(0, 0, 0, 0)')
+  expect(reloadedStyles.fabBorder).toBe('0px')
+  expect(reloadedStyles.fabShadow).toBe('none')
+  expect(reloadedStyles.fabOutline).toBe('none')
+  expect(reloadedStyles.imgOutline).toBe('none')
+  expect(reloadedStyles.imgShadow).toBe('none')
+  expect(reloadedStyles.overflow).toBeLessThanOrEqual(0)
 })
