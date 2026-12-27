@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import express from 'express'
 import http from 'node:http'
 import { canUseAiAssistant, canUseAiPayrollTool } from '../shared/accountPermissions.js'
-import { createAiToolRegistry } from '../server/ai-tools.js'
+import { createAiToolRegistry, loadStoreDisplayNameMap, resolveStoreDisplayName } from '../server/ai-tools.js'
 import { createAiAssistantRouter, sanitizeChatMessages } from '../server/ai-assistant.js'
 import { listScheduleShifts } from '../server/schedule.js'
 import {
@@ -1180,4 +1180,238 @@ test('system prompt 注入当前角色与反自我审查指令，工具描述中
   assert.match(capturedPrompt, /小程序管理台=已开通/)
   assert.match(capturedPrompt, /排班、员工薪酬与人效、小程序、甜意卡、budu 档案馆/)
   assert.match(capturedPrompt, /严禁在未调用工具前自行猜测权限不足而拒答/)
+})
+
+test('门店名称统一映射：tongying→通盈、store-b61d...→太古坊、未知ID→未知门店且不暴露裸 key/ID', async () => {
+  const UUID_STORE_ID = 'store-b61d9a2c'
+  const UNKNOWN_STORE_ID = 'store-unknown-999'
+  const mockDb = {
+    store: {
+      findMany: async () => [
+        { key: 'tongying', name: '通盈' },
+        { key: UUID_STORE_ID, name: '太古坊' },
+        { id: 'store-id-alias', code: 'store-code-alias', name: '国贸测试店' },
+      ],
+    },
+    procurementReceipt: {
+      findMany: async () => [
+        {
+          id: 'rc-1',
+          orderId: 'po-1',
+          receivedDate: new Date('2026-12-27T00:00:00Z'),
+          submittedByName: '小张',
+          submittedAt: new Date('2026-12-27T02:00:00Z'),
+          order: { storeKey: UUID_STORE_ID },
+        },
+        {
+          id: 'rc-2',
+          orderId: 'po-2',
+          receivedDate: new Date('2026-12-27T00:00:00Z'),
+          submittedByName: '小李',
+          submittedAt: new Date('2026-12-27T03:00:00Z'),
+          order: { storeKey: 'tongying' },
+        },
+      ],
+    },
+    payrollNotice: {
+      findMany: async () => [],
+    },
+  }
+
+  // 1. 直接验证 loadStoreDisplayNameMap & resolveStoreDisplayName
+  const nameMap = await loadStoreDisplayNameMap(mockDb)
+  assert.equal(resolveStoreDisplayName('tongying', nameMap), '通盈')
+  assert.equal(resolveStoreDisplayName(UUID_STORE_ID, nameMap), '太古坊')
+  assert.equal(resolveStoreDisplayName('store-id-alias', nameMap), '国贸测试店')
+  assert.equal(resolveStoreDisplayName('store-code-alias', nameMap), '国贸测试店')
+  assert.equal(resolveStoreDisplayName(UNKNOWN_STORE_ID, nameMap), '未知门店')
+  assert.equal(resolveStoreDisplayName('unknown', nameMap), '未知门店')
+  assert.equal(resolveStoreDisplayName('', nameMap, '', { allowEmpty: true }), '')
+  assert.equal(resolveStoreDisplayName('', nameMap), '未知门店')
+  assert.equal(resolveStoreDisplayName('guanshe', nameMap), '北京官舍店') // DB 未覆盖时回退 FIXED_STORES
+
+  // 2. 端到端验证各工具输出不含裸 key / 内部 ID 且中文名准确
+  const registry = createAiToolRegistry({
+    getShanghaiNow: () => ({ dateStr: '2026-12-27', timeStr: '15:00' }),
+    db: mockDb,
+    reportQueryService: {
+      summary: async () => ({
+        range: { from: '2026-12-27', to: '2026-12-27' },
+        businessDate: '2026-12-27',
+        stores: [{ storeKey: 'tongying', storeName: 'tongying' }, { storeKey: UUID_STORE_ID }],
+        metrics: {
+          revenue: { valueCents: '100000' },
+          orderCount: { value: 10 },
+          aov: { valueCents: '10000' },
+          grossSales: { valueCents: '100000' },
+          discount: { valueCents: '0' },
+          refund: { valueCents: '0' },
+        },
+        storeComparison: [
+          { storeKey: 'tongying', storeName: 'tongying', revenueCents: '60000', orderCount: 6, aovCents: '10000', coverageState: 'COMPLETE', coveredDays: 1, uncoveredDays: 0 },
+          { storeKey: UUID_STORE_ID, storeName: UUID_STORE_ID, revenueCents: '40000', orderCount: 4, aovCents: '10000', coverageState: 'COMPLETE', coveredDays: 1, uncoveredDays: 0 },
+          { storeKey: UNKNOWN_STORE_ID, storeName: UNKNOWN_STORE_ID, revenueCents: '0', orderCount: 0, aovCents: '0', coverageState: 'EMPTY', coveredDays: 0, uncoveredDays: 1 },
+        ],
+        channelComposition: { rows: [] },
+        settlementComposition: { rows: [] },
+        coverage: { dailySummary: { state: 'COMPLETE' } },
+      }),
+    },
+    buildDailyInventoryOverview: async () => ({
+      date: '2026-12-27',
+      serverTime: { dateStr: '2026-12-27', timeStr: '15:00' },
+      stores: [
+        { storeKey: 'tongying', storeName: 'tongying', status: 'submitted', counterName: '小王', submittedAt: null, earliestTime: '21:45', totalItems: 10, filledCount: 10, outCount: 0, lowCount: 1 },
+        { storeKey: UUID_STORE_ID, storeName: UUID_STORE_ID, status: 'pending', counterName: '', submittedAt: null, earliestTime: '', totalItems: 10, filledCount: 0, outCount: 0, lowCount: 0 },
+      ],
+      alerts: [
+        { storeKey: UNKNOWN_STORE_ID, storeName: UNKNOWN_STORE_ID, categoryCode: 'candy_box', categoryName: '太妃糖', itemName: '海盐太妃糖', severity: 'low', valueText: '1箱' },
+      ],
+      candyInTransit: [
+        { storeKey: 'tongying', storeName: 'tongying', itemName: '海盐太妃糖', inTransitQty: 2, inTransitQtyText: '2', inTransitUnit: '箱', inTransitOrderCount: 1 },
+      ],
+    }),
+    listApprovalRequests: async () => [],
+    listStockAlerts: async () => ({
+      rows: [
+        { storeKey: 'tongying', sku: 'SKU-1', name: '礼袋', quantity: 1, minQty: 10 },
+        { storeId: UUID_STORE_ID, storeName: UUID_STORE_ID, name: '纸盒', quantity: 2, minQty: 10 },
+      ],
+    }),
+    listScheduleShifts: async () => ({
+      rows: [
+        { date: '2026-12-27', storeKey: 'tongying', shifts: [{ staff: '员工甲', time: '10:00-18:00', note: '' }] },
+        { date: '2026-12-27', storeKey: UUID_STORE_ID, shifts: [{ staff: '员工乙', time: '10:00-18:00', note: '' }] },
+        { date: '2026-12-27', storeKey: UNKNOWN_STORE_ID, shifts: [{ staff: '员工丙', time: '10:00-18:00', note: '' }] },
+      ],
+    }),
+    loadAuthoritativePayrollRange: async () => ({
+      period: { periodType: 'month', periodKey: '2026-12', periodStart: '2026-12-01', periodEnd: '2026-12-31' },
+      employees: [
+        { id: 'emp-1', employeeNo: 'E001', type: 'FULL_TIME', status: 'ACTIVE' },
+        { id: 'emp-2', employeeNo: 'E002', type: 'PART_TIME', status: 'ACTIVE' },
+      ],
+      result: {
+        mode: 'authoritative',
+        calculationReady: true,
+        issueReady: true,
+        blockers: [],
+        payroll: {
+          employees: [
+            { employeeId: 'emp-1', displayName: '员工甲', storesWorked: ['tongying', UUID_STORE_ID], days: 10, payableHours: 80, salary: 4000, workedRevenue: 20000, orders: 100 },
+            { employeeId: 'emp-2', displayName: '员工乙', storesWorked: [UNKNOWN_STORE_ID], days: 5, payableHours: 40, salary: 2000, workedRevenue: 8000, orders: 40 },
+          ],
+        },
+      },
+    }),
+    buildSweetCardOverview: async () => ({
+      businessPurpose: 'COMMERCIAL',
+      count: 1,
+      issued: 1,
+      claimed: 0,
+      statusCounts: {},
+      initialAmountCents: '10000',
+      balanceCents: '10000',
+    }),
+    summarizePendingStoreServices: async () => ({
+      mailing: {
+        ok: true,
+        pendingCount: 3,
+        oldestPendingAt: '2026-12-27T01:00:00Z',
+        byStore: { tongying: 1, [UUID_STORE_ID]: 1, [UNKNOWN_STORE_ID]: 1 },
+      },
+      invoices: {
+        ok: true,
+        pendingCount: 3,
+        totalAmountCents: '30000',
+        oldestPendingAt: '2026-12-27T01:00:00Z',
+        byStore: {
+          tongying: { count: 1, amountCents: '10000' },
+          [UUID_STORE_ID]: { count: 1, amountCents: '15000' },
+          [UNKNOWN_STORE_ID]: { count: 1, amountCents: '5000' },
+        },
+      },
+    }),
+    buildAssetCenterSummarySafe: async () => ({
+      overview: { total: 2 },
+      items: [
+        { name: '营业执照', category: 'license', categoryName: '企业证照', storeKey: 'tongying' },
+        { name: '食品经营许可证', category: 'license', categoryName: '企业证照', storeKey: UUID_STORE_ID },
+        { name: '品牌手册', category: 'brand', categoryName: '品牌信息', storeKey: '' },
+      ],
+      reminders: [
+        { fileName: '卫生许可证', storeKey: UNKNOWN_STORE_ID, remindType: '30d', daysLeft: 12, sent: false },
+      ],
+    }),
+  })
+
+  const devUser = { id: 'u-dev', username: 'dev', role: 'developer', status: 'active' }
+  const toolChecks = [
+    ['get_sales_summary', '{}', ['通盈', '太古坊', '未知门店']],
+    ['get_daily_inventory_status', '{}', ['通盈', '太古坊', '未知门店']],
+    ['get_pending_approvals_and_alerts', '{}', ['通盈', '太古坊']],
+    ['get_schedule_shifts', '{}', ['通盈', '太古坊', '未知门店']],
+    ['get_staff_payroll_and_roi', '{"month":"2026-12"}', ['通盈', '太古坊', '未知门店']],
+    ['get_sweet_card_and_service_queue', '{}', ['通盈', '太古坊', '未知门店']],
+    ['get_archive_assets_summary', '{}', ['通盈', '太古坊', '未知门店']],
+  ]
+  for (const [toolName, argsJson, expectedNames] of toolChecks) {
+    const raw = await registry.execute(toolName, argsJson, devUser)
+    const parsed = JSON.parse(raw)
+    assert.equal(parsed.ok, true, `${toolName} 应返回 ok=true`)
+    for (const name of expectedNames) {
+      assert.equal(raw.includes(name), true, `${toolName} 输出应包含中文名 ${name}`)
+    }
+    for (const leaked of ['tongying', UUID_STORE_ID, UNKNOWN_STORE_ID]) {
+      assert.equal(raw.includes(leaked), false, `${toolName} 输出不应暴露裸门店标识 ${leaked}`)
+    }
+  }
+
+  // 确认 get_staff_payroll_and_roi 输出已改为 storeNames 且移除 storesWorked
+  const payrollFull = JSON.parse(await registry.execute('get_staff_payroll_and_roi', '{"month":"2026-12"}', devUser))
+  assert.deepEqual(payrollFull.employees[0].storeNames, ['通盈', '太古坊'])
+  assert.equal('storesWorked' in payrollFull.employees[0], false)
+
+  // 权限过滤仍严格基于原始 key（绑定门店 admin 仅看 tongying）
+  const scopedAdmin = {
+    id: 'u-adm-scoped',
+    username: 'adm_scoped',
+    role: 'admin',
+    status: 'active',
+    storeKeys: ['tongying'],
+    permissions: { modules: { 'staff-payroll': true }, reportLaborView: true, reportAllStores: false },
+  }
+  const payrollScoped = JSON.parse(await registry.execute('get_staff_payroll_and_roi', '{"month":"2026-12"}', scopedAdmin))
+  assert.equal(payrollScoped.ok, true)
+  assert.equal(payrollScoped.totals.employeeCount, 1)
+  assert.equal(payrollScoped.employees[0].displayName, '员工甲')
+  assert.deepEqual(payrollScoped.employees[0].storeNames, ['通盈', '太古坊'])
+  const payrollCrossDenied = JSON.parse(await registry.execute('get_staff_payroll_and_roi', JSON.stringify({ month: '2026-12', store: UUID_STORE_ID }), scopedAdmin))
+  assert.equal(payrollCrossDenied.ok, false)
+  assert.equal(payrollCrossDenied.status, 403)
+
+  // 3. system prompt 包含门店中文名与禁内部 ID 约束
+  let capturedPrompt = ''
+  const router = createAiAssistantRouter({
+    env: { AI_ASSISTANT_ENABLED: '1', DEEPSEEK_API_KEY: FAKE_KEY },
+    toolRegistry: registry,
+    fetchImpl: async (_url, init) => {
+      capturedPrompt = JSON.parse(init.body).messages[0].content
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: 'ok' } }],
+      }), { status: 200 })
+    },
+    emitAudit: () => {},
+  })
+  await withServer(router, () => devUser, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messages: [{ role: 'user', content: '看看各门店营收' }] }),
+    })
+    assert.equal(res.status, 200)
+  })
+  assert.match(capturedPrompt, /门店名称必须原样使用工具返回的中文名称/)
+  assert.match(capturedPrompt, /严禁自行音译英文 key/)
+  assert.match(capturedPrompt, /不要输出 store-xxx \/ emp-xxx 等内部 ID/)
 })

@@ -90,7 +90,7 @@ function buildSystemPrompt(user, todayStr) {
   const canArchive = canUseAiAssetCenterTool(user)
   const canMp = canEnterMpConsole(user)
   const storeScope = role === 'manager'
-    ? `当前账号角色：${role}（受限店长视角，仅可查询已绑定门店：${(user.storeKeys || []).join(', ') || '无'}）。`
+    ? `当前账号角色：${role}（受限店长视角，仅可查询已绑定门店，具体范围由服务端工具校验）。`
     : `当前账号角色：${role}（管理层视角，具体数据范围仍由各只读工具服务端权限严格校验）。`
   const capabilityLine = `当前账号敏感只读工具开通状态：员工薪酬与人效=${canPayroll ? '已开通' : '未开通'}、budu档案馆=${canArchive ? '已开通' : '未开通'}、小程序管理台=${canMp ? '已开通' : '未开通'}。`
   return [
@@ -108,7 +108,8 @@ function buildSystemPrompt(user, todayStr) {
     '7. budu 档案馆（get_archive_assets_summary）仅返回元数据摘要（名称、分类、门店、到期状态、版本号、存储用量与提醒记录），严禁猜测或索取证件全码、下载链接、原件内容或私密合同正文；无权限账号将直接拒绝。',
     '8. 展示商品时只写商品名称，不要输出 SKU 编码（如 BUDU-BOX-12）。',
     '9. 手机端排版要求：优先用简短编号或要点列表（例如「1. **12颗礼盒**：9件 · ¥621（5.96%）」），不要输出宽 Markdown 表格，避免使用竖线 `|` 表格语法。',
-    '10. 你是只读助手，不支持直接审批、修改库存、改价、发货、同步订单或下单。',
+    '10. 门店名称必须原样使用工具返回的中文名称，严禁自行音译英文 key（如将通盈写成桐樱），也不要输出 store-xxx / emp-xxx 等内部 ID。',
+    '11. 你是只读助手，不支持直接审批、修改库存、改价、发货、同步订单或下单。',
   ].join('\n')
 }
 

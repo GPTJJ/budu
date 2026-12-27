@@ -20,11 +20,121 @@ import {
 import { buildSweetCardOverview as defaultBuildSweetCardOverview } from './sweet-card.js'
 import { buildAssetCenterSummarySafe as defaultBuildAssetCenterSummarySafe } from './asset-center.js'
 import { canUseAiPayrollTool, hasReportAllStores, isSuperUser } from '../shared/accountPermissions.js'
-import { fixedStoreName } from '../shared/storeDirectory.js'
+import { FIXED_STORES, fixedStoreName } from '../shared/storeDirectory.js'
 
 const MAX_TOOL_OUTPUT_CHARS = 16000
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/
+const STORE_INTERNAL_ID_RE = /^store-[a-z0-9_-]+$/i
+const ASCII_KEY_RE = /^[a-z0-9_-]+$/i
+const HAN_RE = /[\u4e00-\u9fff]/
+const UNKNOWN_STORE_NAME = '未知门店'
+const reverseStoreNameToKey = new WeakMap()
+
+function registerStoreAlias(map, alias, name) {
+  const cleanAlias = String(alias ?? '').trim()
+  if (!cleanAlias) return
+  map.set(cleanAlias, name)
+  map.set(cleanAlias.toLowerCase(), name)
+}
+
+function registerCanonicalName(reverseMap, name, canonicalKey) {
+  const cleanName = String(name ?? '').trim()
+  const cleanKey = String(canonicalKey ?? '').trim()
+  if (!cleanName || !cleanKey) return
+  reverseMap.set(cleanName, cleanKey)
+  reverseMap.set(cleanName.toLowerCase(), cleanKey)
+}
+
+export async function loadStoreDisplayNameMap(db = prisma) {
+  const map = new Map()
+  const reverse = new Map()
+  for (const s of FIXED_STORES) {
+    const key = String(s?.key || '').trim()
+    const name = String(s?.name || '').trim()
+    if (key && name) {
+      registerStoreAlias(map, key, name)
+      registerCanonicalName(reverse, name, key)
+    }
+  }
+  if (db?.store?.findMany) {
+    try {
+      const rows = await db.store.findMany({ select: { key: true, name: true } })
+      for (const row of rows || []) {
+        const name = String(row?.name || '').trim()
+        if (!name) continue
+        const canonicalKey = String(row?.key || row?.code || row?.id || '').trim()
+        registerStoreAlias(map, row?.key, name)
+        registerStoreAlias(map, row?.id, name)
+        registerStoreAlias(map, row?.code, name)
+        if (canonicalKey) {
+          registerCanonicalName(reverse, name, canonicalKey)
+        }
+      }
+    } catch {
+      /* 门店目录查询失败时回退预置门店名称映射 */
+    }
+  }
+  reverseStoreNameToKey.set(map, reverse)
+  return map
+}
+
+export function resolveStoreDisplayName(rawKey, storeNameMap, fallbackName = '', { allowEmpty = false } = {}) {
+  const key = String(rawKey ?? '').trim()
+  const fallback = String(fallbackName ?? '').trim()
+  const map = storeNameMap instanceof Map ? storeNameMap : null
+
+  const lookup = (value) => {
+    if (!map || !value) return ''
+    return map.get(value) || map.get(value.toLowerCase()) || ''
+  }
+
+  if (!key) {
+    if (fallback) {
+      const hitFallback = lookup(fallback)
+      if (hitFallback) return hitFallback
+      if (!STORE_INTERNAL_ID_RE.test(fallback) && !ASCII_KEY_RE.test(fallback)) {
+        return fallback
+      }
+    }
+    return allowEmpty ? '' : UNKNOWN_STORE_NAME
+  }
+
+  if (key.toLowerCase() === 'unknown') return UNKNOWN_STORE_NAME
+
+  const hit = lookup(key)
+  if (hit) return hit
+
+  if (fallback && fallback !== key) {
+    const hitFallback = lookup(fallback)
+    if (hitFallback) return hitFallback
+    if (!STORE_INTERNAL_ID_RE.test(fallback) && !ASCII_KEY_RE.test(fallback)) {
+      return fallback
+    }
+  }
+
+  if (HAN_RE.test(key) && !STORE_INTERNAL_ID_RE.test(key)) {
+    return key
+  }
+
+  return UNKNOWN_STORE_NAME
+}
+
+function resolveStoreFilterParam(rawStore, storeNameMap) {
+  const cleaned = cleanOptionalStore(rawStore)
+  if (!cleaned) return ''
+  const reverse = storeNameMap instanceof Map ? reverseStoreNameToKey.get(storeNameMap) : null
+  if (!reverse) return cleaned
+  return cleaned
+    .split(',')
+    .map((part) => {
+      const token = part.trim()
+      if (!token) return ''
+      return reverse.get(token) || reverse.get(token.toLowerCase()) || token
+    })
+    .filter(Boolean)
+    .join(',')
+}
 
 function round2(value) {
   const n = Number(value)
@@ -305,14 +415,19 @@ export function createAiToolRegistry({
       const from = cleanOptionalDate(args.from, today)
       const to = cleanOptionalDate(args.to, from || today)
       if (!from || !to) return { ok: false, status: 400, error: '日期格式应为 YYYY-MM-DD' }
-      const store = cleanOptionalStore(args.store)
+      const storeNameMap = await loadStoreDisplayNameMap(db)
+      const store = resolveStoreFilterParam(args.store, storeNameMap)
       const summary = await reportQueryService.summary(user, { from, to, ...(store ? { store } : {}) })
       return {
         ok: true,
         unit: '元（yuan）',
         range: summary.range,
         businessDate: summary.businessDate,
-        stores: summary.stores,
+        stores: (summary.stores || []).map((s) =>
+          typeof s === 'string'
+            ? resolveStoreDisplayName(s, storeNameMap)
+            : resolveStoreDisplayName(s?.storeKey || s?.storeId, storeNameMap, s?.storeName),
+        ),
         metrics: {
           revenueYuan: centsToYuanText(summary.metrics?.revenue?.valueCents),
           orderCount: summary.metrics?.orderCount?.value ?? null,
@@ -322,8 +437,7 @@ export function createAiToolRegistry({
           refundYuan: centsToYuanText(summary.metrics?.refund?.valueCents),
         },
         storeComparison: (summary.storeComparison || []).map((row) => ({
-          storeKey: row.storeKey,
-          storeName: row.storeName,
+          storeName: resolveStoreDisplayName(row.storeKey || row.storeId, storeNameMap, row.storeName),
           revenueYuan: centsToYuanText(row.revenueCents),
           orderCount: row.orderCount,
           aovYuan: centsToYuanText(row.aovCents),
@@ -349,7 +463,8 @@ export function createAiToolRegistry({
       const today = getShanghaiNow().dateStr
       const date = cleanOptionalDate(args.date, today)
       if (!date) return { ok: false, status: 400, error: '日期格式应为 YYYY-MM-DD' }
-      const storeKey = cleanOptionalStore(args.storeKey)
+      const storeNameMap = await loadStoreDisplayNameMap(db)
+      const storeKey = resolveStoreFilterParam(args.storeKey, storeNameMap)
       const candyOnly = args.candyOnly === true
       const overview = await buildDailyInventoryOverview({
         user,
@@ -361,8 +476,7 @@ export function createAiToolRegistry({
         .filter((item) => (!candyOnly || item.categoryCode === 'candy_box'))
         .slice(0, 60)
         .map((item) => ({
-          storeKey: item.storeKey,
-          storeName: item.storeName,
+          storeName: resolveStoreDisplayName(item.storeKey || item.storeId, storeNameMap, item.storeName),
           categoryCode: item.categoryCode,
           categoryName: item.categoryName,
           itemName: item.itemName,
@@ -381,8 +495,7 @@ export function createAiToolRegistry({
         serverTime: overview.serverTime,
         candyBoxRule: '太妃糖在途与盘点均按 2500g = 1 箱 换算',
         stores: (overview.stores || []).map((s) => ({
-          storeKey: s.storeKey,
-          storeName: s.storeName,
+          storeName: resolveStoreDisplayName(s.storeKey || s.storeId, storeNameMap, s.storeName),
           status: s.status,
           counterName: s.counterName,
           submittedAt: s.submittedAt,
@@ -394,12 +507,20 @@ export function createAiToolRegistry({
         })),
         alertsCount: alerts.length,
         alerts,
-        candyInTransit: overview.candyInTransit || [],
+        candyInTransit: (overview.candyInTransit || []).map((item) => ({
+          storeName: resolveStoreDisplayName(item?.storeKey || item?.storeId, storeNameMap, item?.storeName),
+          itemName: item?.itemName,
+          inTransitQty: item?.inTransitQty || 0,
+          inTransitQtyText: item?.inTransitQtyText || '',
+          inTransitUnit: item?.inTransitUnit || '',
+          inTransitOrderCount: item?.inTransitOrderCount || 0,
+        })),
       }
     },
 
     async get_pending_approvals_and_alerts(user, args = {}) {
-      const store = cleanOptionalStore(args.store)
+      const storeNameMap = await loadStoreDisplayNameMap(db)
+      const store = resolveStoreFilterParam(args.store, storeNameMap)
       const approvalScope = args.approvalScope === 'all' ? 'all' : 'todo'
       const [approvalsRes, stockRes, dailyRes, pendingReceiptsRes] = await Promise.allSettled([
         listApprovalRequests(user, { scope: approvalScope, status: 'pending', limit: 50 }),
@@ -455,8 +576,11 @@ export function createAiToolRegistry({
             count: (stockRes.value?.rows || []).length,
             rows: (stockRes.value?.rows || []).slice(0, 40).map((row) => {
               if (!row || typeof row !== 'object') return row
-              const { sku: _sku, ...rest } = row
-              return rest
+              const { sku: _sku, storeKey, storeId, storeName, ...rest } = row
+              return {
+                ...rest,
+                storeName: resolveStoreDisplayName(storeKey || storeId, storeNameMap, storeName),
+              }
             }),
           }
         : formatSafeToolError(stockRes.reason)
@@ -480,7 +604,7 @@ export function createAiToolRegistry({
                 rows: pendingReceiptsRes.value.map((r) => ({
                   id: r.id,
                   orderId: r.orderId,
-                  storeKey: r.order?.storeKey || '',
+                  storeName: resolveStoreDisplayName(r.order?.storeKey, storeNameMap),
                   receivedDate: r.receivedDate ? new Date(r.receivedDate).toISOString().slice(0, 10) : '',
                   submittedByName: r.submittedByName,
                   submittedAt: r.submittedAt,
@@ -503,7 +627,8 @@ export function createAiToolRegistry({
       const from = cleanOptionalDate(args.from, defaultFrom)
       const to = cleanOptionalDate(args.to, today)
       if (!from || !to) return { ok: false, status: 400, error: '日期格式应为 YYYY-MM-DD' }
-      const store = cleanOptionalStore(args.store)
+      const storeNameMap = await loadStoreDisplayNameMap(db)
+      const store = resolveStoreFilterParam(args.store, storeNameMap)
       const sort = ['productRevenue', 'salesQuantity', 'salesCents'].includes(args.sort)
         ? args.sort
         : 'productRevenue'
@@ -546,7 +671,8 @@ export function createAiToolRegistry({
       const from = weekStart ? '' : cleanOptionalDate(args.from, today)
       const to = weekStart ? '' : cleanOptionalDate(args.to, from || today)
       if (!weekStart && (!from || !to)) return { ok: false, status: 400, error: '日期格式应为 YYYY-MM-DD' }
-      const store = cleanOptionalStore(args.store)
+      const storeNameMap = await loadStoreDisplayNameMap(db)
+      const store = resolveStoreFilterParam(args.store, storeNameMap)
       const staffName = String(args.staffName ?? '').trim().slice(0, 30)
 
       const result = await listScheduleShifts(
@@ -554,21 +680,9 @@ export function createAiToolRegistry({
         { weekStart, from, to, store, staffName, restrictManagerToBoundStores: true },
         db,
       )
-      const storeNameMap = new Map()
-      if (db?.store?.findMany) {
-        try {
-          const stores = await db.store.findMany({ select: { key: true, name: true } })
-          for (const s of stores || []) {
-            if (s?.key) storeNameMap.set(s.key, s.name || s.key)
-          }
-        } catch {
-          /* 门店名称查询失败时回退默认映射 */
-        }
-      }
       const rows = (result.rows || []).slice(0, 120).map((r) => ({
         date: r.date,
-        storeKey: r.storeKey,
-        storeName: storeNameMap.get(r.storeKey) || fixedStoreName(r.storeKey, r.storeKey),
+        storeName: resolveStoreDisplayName(r.storeKey || r.storeId, storeNameMap),
         shifts: (Array.isArray(r.shifts) ? r.shifts : []).map((s) => ({
           staff: String(s?.staff || ''),
           time: String(s?.time || ''),
@@ -593,8 +707,9 @@ export function createAiToolRegistry({
           error: '当前账号未开通全员薪酬/人工成本查看权限（仅开发者或同时具备工资条与人工成本查看权限的管理员可查）',
         }
       }
+      const storeNameMap = await loadStoreDisplayNameMap(db)
       const canAllStores = hasReportAllStores(user)
-      const requestedStore = cleanOptionalStore(args.store)
+      const requestedStore = resolveStoreFilterParam(args.store, storeNameMap)
       const allowedStores = Array.isArray(user?.storeKeys)
         ? user.storeKeys.map((k) => String(k || '').trim()).filter(Boolean)
         : []
@@ -666,11 +781,14 @@ export function createAiToolRegistry({
         .map((rec) => {
           const empId = String(rec?.employeeId || '')
           const meta = empId ? employeeMetaById.get(empId) : null
-          const storesWorked = Array.isArray(rec?.storesWorked)
+          const rawStoresWorked = (Array.isArray(rec?.storesWorked)
             ? rec.storesWorked
             : Array.isArray(rec?.stores)
               ? rec.stores
-              : []
+              : [])
+            .map((k) => String(k || '').trim())
+            .filter(Boolean)
+          const storeNames = [...new Set(rawStoresWorked.map((k) => resolveStoreDisplayName(k, storeNameMap)))]
           const displayName = String(rec?.displayName || rec?.name || '')
           const days = Number(rec?.days ?? rec?.workedDays ?? 0)
           const payableHours = round2(rec?.payableHours ?? rec?.hours ?? 0)
@@ -685,32 +803,36 @@ export function createAiToolRegistry({
           const revenueToSalaryRoi = salary > 0 ? round2(workedRevenue / salary) : null
           const revenuePerHour = payableHours > 0 ? round2(workedRevenue / payableHours) : null
           return {
-            employeeNo: String(meta?.employeeNo || ''),
-            displayName,
-            employmentType: String(meta?.type || ''),
-            status: String(meta?.status || ''),
-            storesWorked: storesWorked.map((k) => String(k || '')).filter(Boolean),
-            days,
-            payableHours,
-            basePay,
-            commission,
-            transferSubsidy,
-            bigBonus,
-            salaryAdjustment,
-            salary,
-            workedRevenue,
-            orders,
-            revenueToSalaryRoi,
-            revenuePerHour,
-            noticeStatus: empId ? (noticeStatusByEmpId.get(empId) || 'none') : 'none',
+            rawStoresWorked,
+            output: {
+              employeeNo: String(meta?.employeeNo || ''),
+              displayName,
+              employmentType: String(meta?.type || ''),
+              status: String(meta?.status || ''),
+              storeNames,
+              days,
+              payableHours,
+              basePay,
+              commission,
+              transferSubsidy,
+              bigBonus,
+              salaryAdjustment,
+              salary,
+              workedRevenue,
+              orders,
+              revenueToSalaryRoi,
+              revenuePerHour,
+              noticeStatus: empId ? (noticeStatusByEmpId.get(empId) || 'none') : 'none',
+            },
           }
         })
         .filter((item) => {
-          if (requestedStore && !item.storesWorked.includes(requestedStore)) return false
-          if (!canAllStores && !item.storesWorked.some((k) => allowedSet.has(k))) return false
-          if (staffFilter && !item.displayName.toLowerCase().includes(staffFilter)) return false
+          if (requestedStore && !item.rawStoresWorked.includes(requestedStore)) return false
+          if (!canAllStores && !item.rawStoresWorked.some((k) => allowedSet.has(k))) return false
+          if (staffFilter && !item.output.displayName.toLowerCase().includes(staffFilter)) return false
           return true
         })
+        .map((item) => item.output)
 
       const sortKey = ['salary', 'workedRevenue', 'roi', 'payableHours'].includes(args.sort) ? args.sort : 'salary'
       normalized.sort((a, b) => {
@@ -792,6 +914,7 @@ export function createAiToolRegistry({
       }
 
       if (section === 'pending_shipments') {
+        const storeNameMap = await loadStoreDisplayNameMap(db)
         const data = await listOnlineArchiveOrdersSafe(user, { state: 'PENDING_SHIPMENT', search, limit }, db)
         return {
           ok: true,
@@ -805,7 +928,7 @@ export function createAiToolRegistry({
             orderRef: o.orderRef,
             stateLabel: o.stateLabel,
             deliveryLabel: o.deliveryLabel,
-            storeName: o.storeName,
+            storeName: resolveStoreDisplayName(o.storeKey || o.storeId || o.storeName, storeNameMap, o.storeName, { allowEmpty: true }),
             paidYuan: centsToYuanText(o.paidCents),
             refundYuan: centsToYuanText(o.refundCents),
             carrier: o.carrier,
@@ -905,7 +1028,8 @@ export function createAiToolRegistry({
     },
 
     async get_sweet_card_and_service_queue(user, args = {}) {
-      const store = cleanOptionalStore(args.store)
+      const storeNameMap = await loadStoreDisplayNameMap(db)
+      const store = resolveStoreFilterParam(args.store, storeNameMap)
       const includeSweetCard = args.includeSweetCard !== false
       const includeServices = args.includeServices !== false
       const privacyNotice = '已按隐私白名单剔除收件人姓名、手机号、地址、发票抬头与税号等个人/隐私信息'
@@ -934,19 +1058,54 @@ export function createAiToolRegistry({
       if (!includeServices) {
         storeServices = { skipped: true }
       } else if (servicesRes.status === 'fulfilled') {
+        const mailingRaw = servicesRes.value.mailing
+        const mailing = mailingRaw?.ok
+          ? {
+              ...mailingRaw,
+              byStore: Object.entries(mailingRaw.byStore || {}).reduce((acc, [k, count]) => {
+                const name = resolveStoreDisplayName(k, storeNameMap)
+                acc[name] = (acc[name] || 0) + Number(count || 0)
+                return acc
+              }, {}),
+            }
+          : mailingRaw
         const inv = servicesRes.value.invoices
+        const invoiceByStore = {}
+        if (inv?.ok) {
+          const merged = new Map()
+          for (const [k, v] of Object.entries(inv.byStore || {})) {
+            const name = resolveStoreDisplayName(k, storeNameMap)
+            const prev = merged.get(name) || { count: 0, amountCents: 0n }
+            let delta = 0n
+            try {
+              if (v?.amountCents !== null && v?.amountCents !== undefined && v?.amountCents !== '') {
+                delta = BigInt(v.amountCents)
+              }
+            } catch {
+              delta = 0n
+            }
+            merged.set(name, {
+              count: prev.count + Number(v?.count || 0),
+              amountCents: prev.amountCents + delta,
+            })
+          }
+          for (const [name, agg] of merged.entries()) {
+            invoiceByStore[name] = {
+              count: agg.count,
+              amountYuan: centsToYuanText(agg.amountCents),
+            }
+          }
+        }
         storeServices = {
           ok: true,
-          mailing: servicesRes.value.mailing,
+          mailing,
           invoices: inv?.ok
             ? {
                 ok: true,
                 pendingCount: inv.pendingCount,
                 totalAmountYuan: centsToYuanText(inv.totalAmountCents),
                 oldestPendingAt: inv.oldestPendingAt,
-                byStore: Object.fromEntries(
-                  Object.entries(inv.byStore || {}).map(([k, v]) => [k, { count: v.count, amountYuan: centsToYuanText(v.amountCents) }]),
-                ),
+                byStore: invoiceByStore,
               }
             : inv,
         }
@@ -964,10 +1123,19 @@ export function createAiToolRegistry({
     },
 
     async get_archive_assets_summary(user, args = {}) {
+      const storeNameMap = await loadStoreDisplayNameMap(db)
       const summary = await buildAssetCenterSummarySafe(user, args, db)
       return {
         ok: true,
         ...summary,
+        items: (summary.items || []).map(({ storeKey, ...rest }) => ({
+          ...rest,
+          storeName: resolveStoreDisplayName(storeKey, storeNameMap, '', { allowEmpty: true }),
+        })),
+        reminders: (summary.reminders || []).map(({ storeKey, ...rest }) => ({
+          ...rest,
+          storeName: resolveStoreDisplayName(storeKey, storeNameMap, '', { allowEmpty: true }),
+        })),
       }
     },
   }
