@@ -18,6 +18,7 @@ import { canUseAiAssistant, firstAccessibleModule, hasModuleAccess, hasPageAcces
 import { api } from '../utils/api'
 import { consumeNotificationDeepLink } from '../utils/notificationNavigation'
 import AiAssistantFab from './ai/AiAssistantFab'
+import { useOverlayPresence } from './overlay/OverlayPrimitives'
 
 // 功能页面按需加载（登录后进入对应板块才下载，首屏不再包含它们）
 const BusinessAnalysisPage = lazy(() => import('./BusinessAnalysisPage'))
@@ -79,6 +80,7 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
     (user.bindingComplete === false || (user.bindingComplete === undefined && (!user.storeKeys || user.storeKeys.length === 0))) &&
     user.bindingLegacyExempt !== true
   const [sidebarOpen, setSidebarOpen] = useState(false)
+  const { rendered: sidebarScrimRendered, dataState: sidebarScrimState } = useOverlayPresence(sidebarOpen, 200)
   const [aiOpen, setAiOpen] = useState(false)
   const [aiMounted, setAiMounted] = useState(false)
   const [aiOrigin, setAiOrigin] = useState(null)
@@ -348,9 +350,12 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
     <PullToRefresh onRefresh={handleRefresh}>
       <PublicModeProvider isPublic={user?.role === 'public'} isStore={user?.role === 'store'}>
         <div className="flex min-h-screen min-h-[100dvh] bg-canvas">
-        {sidebarOpen && (
+        {sidebarScrimRendered && (
           <div
-            className="fixed inset-0 z-40 bg-slate-900/40 backdrop-blur-sm lg:hidden"
+            aria-hidden="true"
+            data-testid="mobile-sidebar-scrim"
+            data-state={sidebarScrimState}
+            className="budu-motion-scrim budu-sidebar-scrim fixed inset-0 z-40 lg:hidden"
             onClick={() => setSidebarOpen(false)}
           />
         )}

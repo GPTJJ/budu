@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { OverlayScrim } from './overlay/OverlayPrimitives'
 import {
   BadgePercent,
   BarChart3,
@@ -315,21 +316,60 @@ function MiniTrend({ values, hidden }) {
 }
 
 function BottomSheet({ title, onClose, children }) {
+  const [phase, setPhase] = useState('entering')
+  const exitTimerRef = useRef(null)
+  const closingRef = useRef(false)
+
   useEffect(() => {
-    const onKeyDown = (event) => event.key === 'Escape' && onClose()
+    let raf2 = null
+    const raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => setPhase('open'))
+    })
+    return () => {
+      window.cancelAnimationFrame(raf1)
+      if (raf2 != null) window.cancelAnimationFrame(raf2)
+      if (exitTimerRef.current != null) window.clearTimeout(exitTimerRef.current)
+    }
+  }, [])
+
+  const requestClose = () => {
+    if (closingRef.current) return
+    closingRef.current = true
+    setPhase('closing')
+    const reduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+    exitTimerRef.current = window.setTimeout(() => {
+      exitTimerRef.current = null
+      onClose?.()
+    }, reduced ? 20 : 220)
+  }
+
+  useEffect(() => {
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') requestClose()
+    }
     window.addEventListener('keydown', onKeyDown)
     return () => {
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [onClose])
+  })
 
   return (
-    <div className="budu-overlay-viewport fixed inset-0 z-50 flex items-end justify-center sm:items-center sm:p-4" role="dialog" aria-modal="true" aria-label={title}>
-      <button type="button" className="budu-overlay-backdrop budu-backdrop-enter absolute inset-0 bg-slate-900/35 backdrop-blur-[2px]" onClick={onClose} aria-label="关闭" />
-      <div className="budu-overlay-panel budu-sheet-enter relative flex max-h-[82dvh] w-full max-w-xl flex-col overflow-hidden rounded-t-[28px] bg-surface shadow-modal sm:rounded-[28px]">
+    <div
+      data-budu-overlay-root
+      data-state={phase}
+      className="budu-overlay-viewport budu-motion-backdrop z-50 flex items-end justify-center sm:items-center sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+    >
+      <OverlayScrim state={phase} onClick={requestClose} />
+      <div
+        data-state={phase}
+        className="budu-overlay-panel budu-motion-sheet relative flex max-h-[82dvh] w-full max-w-xl flex-col overflow-hidden rounded-t-[28px] bg-surface shadow-modal sm:rounded-[28px]"
+      >
         <div className="budu-overlay-header flex items-center justify-between border-b border-slate-100 px-5 py-4">
           <h3 className="font-bold text-ink"><BuduBrandText text={title} height={13} wordmarkClassName="text-ink" /></h3>
-          <button type="button" onClick={onClose} className="grid h-11 w-11 place-items-center rounded-xl bg-slate-50 text-ink-secondary hover:bg-slate-100" aria-label="关闭">
+          <button type="button" onClick={requestClose} className="grid h-11 w-11 place-items-center rounded-xl bg-slate-50 text-ink-secondary hover:bg-slate-100" aria-label="关闭">
             <X className="h-4 w-4" />
           </button>
         </div>

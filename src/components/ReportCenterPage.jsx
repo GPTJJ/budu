@@ -485,9 +485,9 @@ function CoverageSheet({ coverage, storeMap, onClose }) {
     </section>
   )
   return (
-    <OverlayViewport className="fixed inset-0 z-[105] flex items-end bg-slate-900/40 backdrop-blur-sm sm:items-center sm:justify-center sm:p-4" role="dialog" aria-modal="true" aria-label="数据覆盖说明">
-      <button type="button" className="absolute inset-0" onClick={onClose} aria-label="关闭覆盖说明" />
-      <OverlayPanel className="relative flex max-h-[82dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-[1.75rem] bg-white shadow-2xl sm:rounded-[1.75rem]">
+    <OverlayViewport data-state="open" className="budu-motion-backdrop z-[105] flex items-end sm:items-center sm:justify-center sm:p-4" role="dialog" aria-modal="true" aria-label="数据覆盖说明">
+      <button type="button" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={onClose} aria-label="关闭覆盖说明" />
+      <OverlayPanel data-state="open" className="budu-motion-sheet relative flex max-h-[82dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-[1.75rem] bg-white shadow-2xl sm:rounded-[1.75rem]">
         <div className="mx-auto mt-2 h-1 w-10 rounded-full bg-slate-200 sm:hidden" />
         <OverlayHeader className="flex items-center border-b border-slate-100 px-5 py-4">
           <div><h3 className="font-bold text-slate-900">数据覆盖说明</h3><p className="mt-0.5 text-xs text-slate-400">缺少事实不会按 0 计入</p></div>
@@ -703,9 +703,9 @@ function OrdersReport({ data, loading, error, reload, storeMap, page, onPage, on
 function ProductDetailSheet({ product, onClose }) {
   if (!product) return null
   return (
-    <OverlayViewport className="fixed inset-0 z-[100] flex items-end bg-slate-900/40 backdrop-blur-sm sm:items-center sm:justify-center sm:p-4" role="dialog" aria-modal="true" aria-label="商品销售详情">
-      <button type="button" className="absolute inset-0" onClick={onClose} aria-label="关闭商品详情" />
-      <OverlayPanel className="relative flex max-h-[86dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-[1.75rem] bg-white shadow-2xl sm:rounded-[1.75rem]">
+    <OverlayViewport data-state="open" className="budu-motion-backdrop z-[100] flex items-end sm:items-center sm:justify-center sm:p-4" role="dialog" aria-modal="true" aria-label="商品销售详情">
+      <button type="button" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={onClose} aria-label="关闭商品详情" />
+      <OverlayPanel data-state="open" className="budu-motion-sheet relative flex max-h-[86dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-[1.75rem] bg-white shadow-2xl sm:rounded-[1.75rem]">
         <div className="mx-auto mt-2 h-1 w-10 rounded-full bg-slate-200 sm:hidden" />
         <OverlayHeader className="flex items-center border-b border-slate-100 px-5 py-4">
           <div className="min-w-0"><h3 className="truncate font-bold text-slate-900">{product.productName}</h3><p className="mt-0.5 font-mono text-[11px] text-slate-400">{product.sku || '无 SKU'}</p></div>
@@ -825,7 +825,12 @@ export default function ReportCenterPage({ currentUser, onBack, onNavigate }) {
       {tab === 'orders' && canSales && <OrdersReport data={data} loading={loading} error={error} reload={() => setReloadKey((value) => value + 1)} storeMap={storeMap} page={page} onPage={setPage} onCoverage={setCoverage} onDetail={openOrder} />}
       {tab === 'products' && canSales && <ProductsReport data={data} loading={loading} error={error} reload={() => setReloadKey((value) => value + 1)} storeMap={storeMap} page={page} onPage={setPage} onCoverage={setCoverage} onDetail={setProductDetail} />}
       {tab === 'profit' && <OperatingProfitPanel currentUser={currentUser} range={range} store={store} allowedStores={allowedStores} comparisonMode={comparisonMode} period={preset} />}
-      {detailLoading && <div className="fixed inset-0 z-[95] grid place-items-center bg-white/70 text-sm font-bold text-slate-500 backdrop-blur-sm">正在读取订单事实…</div>}
+      {detailLoading && (
+        <div data-budu-overlay-root data-state="open" className="budu-overlay-viewport budu-motion-backdrop z-[95] grid place-items-center">
+          <div aria-hidden="true" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" style={{ background: 'rgba(255,255,255,0.62)' }} />
+          <span className="relative z-[1] text-sm font-bold text-slate-600">正在读取订单事实…</span>
+        </div>
+      )}
       <CoverageSheet coverage={coverage} storeMap={storeMap} onClose={() => setCoverage(null)} />
       <OrderDetailSheet order={orderDetail} onClose={() => setOrderDetail(null)} />
       <ProductDetailSheet product={productDetail} onClose={() => setProductDetail(null)} />

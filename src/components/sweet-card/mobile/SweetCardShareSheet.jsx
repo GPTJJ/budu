@@ -6,6 +6,7 @@ import {
   openWeixinScheme, requestClaimQrCode, requestClaimShareLink, shareCopy, shareFailureMessage, SWEET_CARD_DEFAULT_NOTE,
 } from '../../../utils/sweetCardShare'
 import { composeSweetCardPoster } from '../../../utils/sweetCardPoster'
+import { OverlayScrim, useOverlayPresence } from '../../overlay/OverlayPrimitives'
 
 function dataUrlToFile(dataUrl, name) {
   const bytes = Uint8Array.from(atob(dataUrl.split(',')[1] || ''), (c) => c.charCodeAt(0))
@@ -176,11 +177,20 @@ export default function SweetCardShareSheet({ open, card, onClose, onPrepareCred
     onToast?.(ok ? '链接已复制' : '复制失败，请长按链接手动复制')
   }
 
-  if (!open || !card) return null
+  const { rendered, dataState } = useOverlayPresence(Boolean(open && card), 220)
+  if (!rendered || !card) return null
 
   return (
-    <div className="fixed inset-0 z-[150] flex items-end bg-slate-950/55 backdrop-blur-[2px]" role="dialog" aria-modal="true" aria-label="转发甜意卡">
-      <div className="max-h-[92vh] w-full overflow-y-auto rounded-t-[26px] bg-white shadow-modal" style={{ paddingBottom: 'max(14px, env(safe-area-inset-bottom))' }}>
+    <div
+      data-budu-overlay-root
+      data-state={dataState}
+      className="budu-overlay-viewport budu-motion-backdrop z-[150] flex items-end"
+      role="dialog"
+      aria-modal="true"
+      aria-label="转发甜意卡"
+    >
+      <OverlayScrim state={dataState} onClick={onClose} />
+      <div data-state={dataState} className="budu-motion-sheet max-h-[92vh] w-full overflow-y-auto rounded-t-[26px] bg-white shadow-modal" style={{ paddingBottom: 'max(14px, env(safe-area-inset-bottom))' }}>
         <div className="flex items-center justify-between px-4 py-3">
           <h2 className="text-[16px] font-black text-slate-900">转发给微信好友</h2>
           <button type="button" onClick={onClose} aria-label="关闭" className="grid h-9 w-9 place-items-center rounded-xl bg-slate-100 text-slate-400"><X className="h-4 w-4" /></button>

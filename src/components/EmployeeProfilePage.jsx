@@ -119,8 +119,8 @@ function ConfirmDialog({ title, message, confirmText = '确认', danger = false,
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
   return (
-    <div className="fixed inset-0 z-[98] flex items-center justify-center p-4" role="dialog" aria-modal="true">
-      <div className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={onClose} />
+    <div data-budu-overlay-root data-state="open" className="budu-overlay-viewport budu-motion-backdrop z-[98] flex items-center justify-center p-4" role="dialog" aria-modal="true">
+      <div data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={onClose} />
       <div className="relative w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
         <div className="flex items-start gap-3">
           <div className={`grid h-10 w-10 shrink-0 place-items-center rounded-xl ${danger ? 'bg-rose-50 text-rose-500' : 'bg-budu-50 text-budu-600'}`}>

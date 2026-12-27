@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Banknote, FileSpreadsheet, FileText, Image as ImageIcon, Paperclip, Receipt, Upload, X, Zap } from 'lucide-react'
 import { api } from '../../utils/api'
+import { OverlayScrim } from '../overlay/OverlayPrimitives'
 
 /** 状态元数据（保持现有状态枚举，仅 UI 展示） */
 export const STATUS_META = {
@@ -243,8 +244,15 @@ export function AttachmentUploader({ attachments, onChange }) {
 
       {/* 图片附件预览弹窗 */}
       {preview && (
-        <div className="fixed inset-0 z-[120] flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" onClick={() => setPreview(null)}>
-          <div className="relative max-h-[90vh] w-full max-w-3xl" onClick={(e) => e.stopPropagation()}>
+        <div
+          data-budu-overlay-root
+          data-state="open"
+          className="budu-overlay-viewport budu-motion-backdrop z-[120] flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <OverlayScrim state="open" onClick={() => setPreview(null)} />
+          <div data-state="open" className="budu-motion-modal relative max-h-[90vh] w-full max-w-3xl" onClick={(e) => e.stopPropagation()}>
             <img src={preview.dataUrl} alt={preview.name} className="max-h-[86vh] w-full rounded-2xl bg-white object-contain shadow-2xl" />
             <div className="mt-3 flex items-center justify-between">
               <p className="min-w-0 truncate text-xs font-semibold text-white/90">{preview.name}</p>

@@ -17,6 +17,7 @@ import { storeName } from '../utils/selectors'
 import { periodLabel } from '../utils/payrollSlip'
 import { t } from '../utils/text'
 import { notificationTargetView, prepareNotificationRecordFocus } from '../utils/notificationNavigation'
+import { useOverlayPresence } from './overlay/OverlayPrimitives'
 
 const yuan = (cents) => (Number(cents || 0) / 100).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 
@@ -26,6 +27,7 @@ export default function NotificationBell({ variant = 'desktop', user, onNavigate
   const [muted, setMuted] = useState(isAlertMuted())
   const [readBusy, setReadBusy] = useState(false)
   const [readError, setReadError] = useState('')
+  const { rendered: popoverRendered, dataState: popoverState } = useOverlayPresence(open, 140)
 
   useEffect(() => {
     ensurePolling(user)
@@ -132,15 +134,17 @@ export default function NotificationBell({ variant = 'desktop', user, onNavigate
         )}
       </button>
 
-      {open && createPortal(
+      {popoverRendered && createPortal(
         <>
-          <div className="fixed inset-0 z-[129] bg-transparent" onClick={() => setOpen(false)} />
+          <div data-budu-overlay-ignore="true" className="fixed inset-0 z-[129] bg-transparent" onClick={() => setOpen(false)} />
           <div
-            className={`fixed top-[calc(env(safe-area-inset-top)+4.5rem)] z-[130] max-h-[calc(100dvh-env(safe-area-inset-top)-5.5rem)] overflow-hidden rounded-2xl border border-slate-100 bg-white shadow-2xl ${
+            data-testid="notification-bell-popover"
+            data-state={popoverState}
+            style={{ transformOrigin: 'top right' }}
+            className={`budu-motion-popover fixed top-[calc(env(safe-area-inset-top)+4.5rem)] z-[130] max-h-[calc(100dvh-env(safe-area-inset-top)-5.5rem)] overflow-hidden rounded-2xl border border-slate-100 bg-white shadow-2xl ${
               isDesktop ? 'right-8 w-80' : 'right-3 w-[calc(100vw-1.5rem)] max-w-80'
             }`}
             role="dialog"
-            aria-modal="true"
             aria-label={t('通知')}
           >
             <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3">

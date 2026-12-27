@@ -10,6 +10,7 @@ import SweetCardHero from './sweet-card/mobile/SweetCardHero'
 import SweetCardIssueSheet from './sweet-card/mobile/SweetCardIssueSheet'
 import SweetCardConfigSheet from './sweet-card/mobile/SweetCardConfigSheet'
 import SweetCardShareSheet from './sweet-card/mobile/SweetCardShareSheet'
+import { useOverlayPresence, OverlayScrim } from './overlay/OverlayPrimitives'
 
 const SCOPES = [['COMMERCIAL', '商业'], ['ACCEPTANCE_TEST', '测试'], ['ARCHIVED', '归档']]
 
@@ -33,6 +34,9 @@ export default function SweetCardPage({ user, onBack }) {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [toast, setToast] = useState('')
+  const lastToastRef = useRef('')
+  if (toast) lastToastRef.current = toast
+  const { rendered: toastRendered, dataState: toastState } = useOverlayPresence(Boolean(toast), 180)
   const [scope, setScope] = useState('COMMERCIAL')
 
   const [issueOpen, setIssueOpen] = useState(false)
@@ -340,7 +344,13 @@ export default function SweetCardPage({ user, onBack }) {
         onRestore={() => restoreBatch(detail.batchId)}
       />}
 
-      {toast && <div role="status" className="fixed inset-x-0 bottom-24 z-[160] mx-auto w-fit max-w-[86%] rounded-full bg-slate-900/90 px-4 py-2 text-[12px] font-bold text-white shadow-lg">{toast}</div>}
+      {toastRendered && (
+        <div className="pointer-events-none fixed inset-x-0 bottom-24 z-[160] flex justify-center px-4">
+          <div role="status" data-state={toastState} className="budu-motion-toast w-fit max-w-[86%] rounded-full bg-slate-900/90 px-4 py-2 text-[12px] font-bold text-white shadow-lg">
+            {lastToastRef.current}
+          </div>
+        </div>
+      )}
       {detailLoading && <div className="fixed inset-0 z-[120] grid place-items-center bg-slate-950/20"><RefreshCw className="h-6 w-6 animate-spin text-white" /></div>}
     </div>
   )
@@ -360,9 +370,17 @@ function CardDetailSheet({ card, saving, canManage, archived, batchCardCount, on
     ['绑定', sweetCardBindingStatusLabel(card.delivery?.bindingStatus)],
   ]
   return (
-    <div className="fixed inset-0 z-[145] flex items-end bg-slate-950/55 backdrop-blur-[2px]" role="dialog" aria-modal="true" aria-label="甜意卡详情">
-      <div className="max-h-[92dvh] w-full overflow-y-auto rounded-t-[26px] bg-white" style={{ paddingBottom: 'max(14px, env(safe-area-inset-bottom))' }}>
-        <div className="sticky top-0 z-10 flex items-center gap-2 border-b border-slate-100 bg-white/95 px-4 py-3 backdrop-blur">
+    <div
+      data-budu-overlay-root
+      data-state="open"
+      className="budu-overlay-viewport budu-motion-backdrop z-[145] flex items-end"
+      role="dialog"
+      aria-modal="true"
+      aria-label="甜意卡详情"
+    >
+      <OverlayScrim state="open" onClick={onClose} />
+      <div data-state="open" className="budu-motion-sheet max-h-[92dvh] w-full overflow-y-auto rounded-t-[26px] bg-white" style={{ paddingBottom: 'max(14px, env(safe-area-inset-bottom))' }}>
+        <div className="sticky top-0 z-10 flex items-center gap-2 border-b border-slate-100 bg-white px-4 py-3">
           <p className="text-[10px] font-black tracking-[0.2em] text-budu-500">budu SWEET CARD</p>
           <h2 className="ml-auto font-mono text-[12px] text-slate-400">****{String(card.publicCardNo).slice(-4)}</h2>
           <button type="button" onClick={onClose} className="rounded-xl bg-slate-100 px-2.5 py-1.5 text-[11px] font-bold text-slate-500">关闭</button>

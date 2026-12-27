@@ -25,12 +25,14 @@ export default function QrCodeModal({ open, title, description, request, loading
   }
 
   return (
-    <div className="fixed inset-0 z-[160] grid place-items-center bg-slate-950/45 p-3 backdrop-blur-sm sm:p-6" role="presentation">
+    <div data-budu-overlay-root data-state="open" className="budu-overlay-viewport budu-motion-backdrop z-[160] grid place-items-center p-3 sm:p-6" role="presentation">
+      <div aria-hidden="true" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={onClose} />
       <section
         role="dialog"
         aria-modal="true"
         aria-labelledby="customer-request-qr-title"
-        className="max-h-[calc(100dvh-1.5rem)] w-full max-w-md overflow-y-auto rounded-3xl bg-white p-5 shadow-2xl sm:p-7"
+        data-state="open"
+        className="budu-motion-modal max-h-[calc(100dvh-1.5rem)] w-full max-w-md overflow-y-auto rounded-3xl bg-white p-5 shadow-2xl sm:p-7"
       >
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">

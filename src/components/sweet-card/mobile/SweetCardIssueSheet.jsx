@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { ChevronDown, Sparkles, X } from 'lucide-react'
 import { formatCents } from '../../../utils/pos'
 import { SWEET_CARD_DEFAULT_NOTE } from '../../../utils/sweetCardShare'
+import { OverlayScrim, useOverlayPresence } from '../../overlay/OverlayPrimitives'
 
 const PRESETS = [['100.00', '¥100'], ['200.00', '¥200'], ['500.00', '¥500']]
 const fieldClass = 'w-full rounded-2xl border border-slate-200 bg-white px-3.5 py-3 text-[15px] outline-none placeholder:text-slate-300 focus:border-budu-300 focus:ring-2 focus:ring-budu-100'
@@ -54,11 +55,20 @@ export default function SweetCardIssueSheet({ open, onClose, onSubmit, saving, e
     })
   }
 
-  if (!open) return null
+  const { rendered, dataState } = useOverlayPresence(open, 220)
+  if (!rendered) return null
 
   return (
-    <div className="fixed inset-0 z-[130] flex items-end bg-slate-950/55 backdrop-blur-[2px]" role="dialog" aria-modal="true" aria-label="创建甜意卡">
-      <div className="flex max-h-[93dvh] w-full flex-col rounded-t-[26px] bg-[#FBF7F8] shadow-modal" style={{ paddingBottom: 'max(12px, env(safe-area-inset-bottom))' }}>
+    <div
+      data-budu-overlay-root
+      data-state={dataState}
+      className="budu-overlay-viewport budu-motion-backdrop z-[130] flex items-end"
+      role="dialog"
+      aria-modal="true"
+      aria-label="创建甜意卡"
+    >
+      <OverlayScrim state={dataState} onClick={onClose} />
+      <div data-state={dataState} className="budu-motion-sheet flex max-h-[93dvh] w-full flex-col rounded-t-[26px] bg-[#FBF7F8] shadow-modal" style={{ paddingBottom: 'max(12px, env(safe-area-inset-bottom))' }}>
         <div className="flex items-center justify-between border-b border-rose-100/80 px-4 py-3">
           <div>
             <h2 className="text-[17px] font-black text-slate-900">创建甜意卡</h2>

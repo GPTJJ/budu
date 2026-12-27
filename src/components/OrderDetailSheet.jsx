@@ -1,6 +1,6 @@
 import { useEffect } from 'react'
 import { Package, RotateCcw, X } from 'lucide-react'
-import { OverlayHeader, OverlayPanel, OverlayScrollRegion, OverlayViewport } from './overlay/OverlayPrimitives'
+import { OverlayHeader, OverlayPanel, OverlayScrim, OverlayScrollRegion, OverlayViewport, useOverlayPresence } from './overlay/OverlayPrimitives'
 import {
   formatReportCents,
   localReportTime,
@@ -23,6 +23,8 @@ function refundAmount(refund) {
 
 /** Shared, read-only order fact presentation used by POS and Report Center. */
 export default function OrderDetailSheet({ order, onClose, actions = null, onQueryRefund = null }) {
+  const { rendered, dataState } = useOverlayPresence(Boolean(order), 200)
+
   useEffect(() => {
     if (!order) return undefined
     const onKeyDown = (event) => {
@@ -32,7 +34,7 @@ export default function OrderDetailSheet({ order, onClose, actions = null, onQue
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [order, onClose])
 
-  if (!order) return null
+  if (!rendered || !order) return null
   const payable = valueOf(order, 'payableCents', 'payableAmount')
   const refunds = order.refunds || []
   const refunded = refunds
@@ -42,13 +44,18 @@ export default function OrderDetailSheet({ order, onClose, actions = null, onQue
 
   return (
     <OverlayViewport
-      className="budu-backdrop-enter fixed inset-0 z-[90] grid place-items-center bg-slate-900/45 p-0 backdrop-blur-sm sm:p-4"
+      data-state={dataState}
+      data-testid="order-detail-sheet"
+      className="budu-motion-backdrop z-[90] grid place-items-center p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label="订单明细"
-      onClick={(event) => { if (event.target === event.currentTarget) onClose?.() }}
     >
-      <OverlayPanel className="budu-modal-enter flex h-full min-h-0 w-full max-w-3xl flex-col overflow-hidden bg-surface shadow-modal sm:my-6 sm:h-auto sm:max-h-[calc(100dvh-3rem)] sm:rounded-[28px]">
+      <OverlayScrim state={dataState} onClick={() => onClose?.()} />
+      <OverlayPanel
+        data-state={dataState}
+        className="budu-motion-modal flex h-full min-h-0 w-full max-w-3xl flex-col overflow-hidden bg-surface shadow-modal sm:my-6 sm:h-auto sm:max-h-[calc(100dvh-3rem)] sm:rounded-[28px]"
+      >
         <OverlayHeader className="flex items-center border-b border-slate-100 bg-white px-4 py-4 sm:px-6">
           <div className="min-w-0">
             <h3 className="text-lg font-bold text-slate-900">订单明细</h3>
@@ -144,7 +151,7 @@ export default function OrderDetailSheet({ order, onClose, actions = null, onQue
             </section>
           )}
 
-          <footer className="sticky bottom-0 -mx-4 flex flex-col-reverse gap-2 border-t border-slate-100 bg-white/95 px-4 pb-[max(0px,env(safe-area-inset-bottom))] pt-4 backdrop-blur sm:-mx-6 sm:flex-row sm:justify-end sm:px-6">
+          <footer className="sticky bottom-0 -mx-4 flex flex-col-reverse gap-2 border-t border-slate-100 bg-white px-4 pb-[max(0px,env(safe-area-inset-bottom))] pt-4 sm:-mx-6 sm:flex-row sm:justify-end sm:px-6">
             {actions}
             <button type="button" onClick={onClose} className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-bold text-slate-600"><X className="h-4 w-4" />完成</button>
           </footer>

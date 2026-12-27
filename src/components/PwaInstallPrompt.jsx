@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Download, Share, X } from 'lucide-react'
 import { t } from '../utils/text'
+import { useOverlayPresence } from './overlay/OverlayPrimitives'
 
 const DISMISS_KEY = 'budu-pwa-install-dismissed-at'
 const DISMISS_MS = 7 * 24 * 60 * 60 * 1000
@@ -17,6 +18,7 @@ export default function PwaInstallPrompt({ authenticated = false }) {
   const [installEvent, setInstallEvent] = useState(null)
   const [showIosTip, setShowIosTip] = useState(false)
   const [visible, setVisible] = useState(false)
+  const { rendered, dataState } = useOverlayPresence(visible, 180)
 
   useEffect(() => {
     const standalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true
@@ -61,11 +63,13 @@ export default function PwaInstallPrompt({ authenticated = false }) {
     setInstallEvent(null)
   }
 
-  if (!visible) return null
+  if (!rendered) return null
 
   return (
     <aside
-      className={`fixed left-3 right-3 z-[60] mx-auto max-w-md rounded-2xl border border-slate-200/70 bg-white/95 p-3 shadow-lg shadow-slate-200/60 backdrop-blur-xl ${
+      data-testid="pwa-install-prompt"
+      data-state={dataState}
+      className={`budu-motion-toast fixed left-3 right-3 z-[60] mx-auto max-w-md rounded-2xl border border-slate-200/70 bg-white/95 p-3 shadow-lg shadow-slate-200/60 backdrop-blur-xl ${
         authenticated ? 'bottom-[calc(5.2rem+env(safe-area-inset-bottom))] lg:bottom-6' : 'bottom-[calc(1rem+env(safe-area-inset-bottom))]'
       }`}
       aria-label={t('安装 budu 应用')}

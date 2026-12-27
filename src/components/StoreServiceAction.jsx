@@ -62,8 +62,9 @@ function ServiceDialog({ record, type, onClose }) {
     } finally { pending.current = false; if (mounted.current) setBusy(false) }
   }
   const title = isMailing ? (editing ? '更正配送信息' : '发货与顾客提醒') : '确认收到开票申请'
-  return createPortal(<div className="fixed inset-0 z-[210] flex items-end justify-center bg-slate-950/45 p-2 backdrop-blur-sm sm:items-center sm:p-6" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}>
-    <section role="dialog" aria-modal="true" aria-label={title} className="max-h-[calc(100dvh-1rem)] w-full max-w-lg overflow-y-auto overscroll-contain rounded-[28px] bg-white p-4 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-2xl sm:p-6">
+  return createPortal(<div data-budu-overlay-root data-state="open" className="budu-overlay-viewport budu-motion-backdrop z-[210] flex items-end justify-center p-2 sm:items-center sm:p-6" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}>
+    <div aria-hidden="true" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={() => !busy && onClose?.()} />
+    <section role="dialog" aria-modal="true" aria-label={title} data-state="open" className="budu-motion-sheet max-h-[calc(100dvh-1rem)] w-full max-w-lg overflow-y-auto overscroll-contain rounded-[28px] bg-white p-4 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-2xl sm:p-6">
       <div className="flex items-start justify-between gap-3"><div className="min-w-0"><h3 className="text-lg font-bold text-slate-900">{title}</h3><p className="mt-1 text-xs leading-5 text-slate-500">{storeName(record.storeKey)} · 申请 {requestId}</p></div><button type="button" onClick={onClose} disabled={busy} aria-label="关闭申请详情" className="grid h-11 w-11 shrink-0 place-items-center rounded-xl text-slate-500 hover:bg-slate-100"><X className="h-5 w-5" /></button></div>
       <dl className="mt-4 space-y-2 rounded-2xl bg-slate-50 p-3 text-sm leading-6 text-slate-700 [overflow-wrap:anywhere]">
         {isMailing ? <><div><dt className="text-xs text-slate-400">收件资料</dt><dd>{record.recipient} · {record.phone}</dd><dd>{record.address}</dd></div><div><dt className="text-xs text-slate-400">配送方式</dt><dd>{record.method}</dd></div></> : <>

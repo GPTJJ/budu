@@ -675,8 +675,8 @@ function LegacyInventoryRequestPage({ type, currentUser, onBack }) {
         </section>
 
         {!isTransfer && supplierModal && (
-          <OverlayViewport className="fixed inset-0 z-[85] flex items-end justify-center sm:items-center sm:p-4">
-            <div className="budu-overlay-backdrop absolute inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={() => setSupplierModal(false)} />
+          <OverlayViewport data-state="open" className="budu-motion-backdrop z-[85] flex items-end justify-center sm:items-center sm:p-4">
+            <div aria-hidden="true" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={() => setSupplierModal(false)} />
             <OverlayPanel role="dialog" aria-modal="true" aria-label={t('新增供应商')} className="relative flex max-h-[calc(100dvh-env(safe-area-inset-top))] w-full max-w-md flex-col overflow-hidden rounded-t-[28px] bg-white shadow-2xl sm:max-h-[90dvh] sm:rounded-[28px]">
               <OverlayHeader className="border-b border-slate-100 px-5 py-4">
                 <h3 className="text-lg font-bold text-slate-800">{t('新增供应商')}</h3>
@@ -1231,8 +1231,8 @@ function LegacyInventoryRequestPage({ type, currentUser, onBack }) {
       </div>
 
       {optionEdit && canManageOptions && (
-        <OverlayViewport className="fixed inset-0 z-[95] flex items-end justify-center sm:items-center sm:p-4">
-          <div className="budu-overlay-backdrop absolute inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={() => setOptionEdit(null)} />
+        <OverlayViewport data-state="open" className="budu-motion-backdrop z-[95] flex items-end justify-center sm:items-center sm:p-4">
+          <div aria-hidden="true" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={() => setOptionEdit(null)} />
           <OverlayPanel role="dialog" aria-modal="true" aria-label={t('选项设置：{name}', { name: optionEdit.name })} className="relative flex max-h-[calc(100dvh-env(safe-area-inset-top))] w-full max-w-md flex-col overflow-hidden rounded-t-[28px] bg-white shadow-2xl sm:max-h-[90dvh] sm:rounded-[28px]">
             <OverlayHeader className="border-b border-slate-100 px-5 py-4">
               <h3 className="text-lg font-bold text-slate-800">{t('选项设置：{name}', { name: optionEdit.name })}</h3>

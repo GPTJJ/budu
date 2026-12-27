@@ -142,8 +142,9 @@ export default function CameraScanner({ channel, onDetected, onCancel, decoderFa
   }
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label={`${channelLabel[channel] || ''}扫码`}>
-      <div className="grid h-full max-h-[680px] w-full max-w-5xl overflow-hidden rounded-[28px] bg-slate-900 shadow-2xl md:grid-cols-[minmax(0,1fr)_300px]">
+    <div data-budu-overlay-root data-state="open" className="budu-overlay-viewport budu-motion-backdrop z-[100] flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-label={`${channelLabel[channel] || ''}扫码`}>
+      <div aria-hidden="true" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={cancel} />
+      <div data-state="open" className="budu-motion-modal grid h-full max-h-[680px] w-full max-w-5xl overflow-hidden rounded-[28px] bg-slate-900 shadow-2xl md:grid-cols-[minmax(0,1fr)_300px]">
         <div className="relative min-h-[300px] overflow-hidden bg-black">
           <video ref={videoRef} autoPlay muted playsInline className="h-full w-full object-cover" aria-label="摄像头预览" />
           <div className="pointer-events-none absolute inset-0 grid place-items-center p-10">

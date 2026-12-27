@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   AudioLines,
   Check,
@@ -22,7 +23,9 @@ import youbaiOrbImg from '../../assets/youbai-orb.png'
 import {
   OverlayFooter,
   OverlayHeader,
+  OverlayScrim,
   OverlayScrollRegion,
+  useOverlayPresence,
 } from '../overlay/OverlayPrimitives'
 import { api } from '../../utils/api'
 import { compressImageToDataUrl, createWavRecorder, isAudioRecordingSupported } from '../../utils/aiMedia'
@@ -37,7 +40,7 @@ const MAX_ATTACHMENTS = 2
 const MAX_FILE_BYTES = 5 * 1024 * 1024
 const ALLOWED_DOC_EXTS = new Set(['xlsx', 'xls', 'csv', 'tsv', 'txt'])
 const MAX_RECORD_SECONDS = 60
-const EXIT_DURATION_MS = 240
+const EXIT_DURATION_MS = 220
 
 function getFileExt(name) {
   const s = String(name || '').trim()
@@ -371,18 +374,33 @@ function GeneratedFilePreviewModal({ file, onClose }) {
 
   const currentSheet = sheets[activeSheetIdx] || null
 
-  return (
+  const previewModal = (
     <div
       role="dialog"
       aria-modal="true"
       aria-label={`预览 ${file?.filename || '导出文件'}`}
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/55 p-3 backdrop-blur-[2px]"
-      onClick={(event) => {
-        event.stopPropagation()
-        if (event.target === event.currentTarget) onClose?.()
-      }}
+      data-budu-overlay-root
+      data-testid="ai-export-preview-modal"
+      data-state="open"
+      className="budu-overlay-viewport budu-motion-backdrop z-[70] flex items-center justify-center p-3 sm:p-4"
+      onClick={(event) => event.stopPropagation()}
     >
-      <div className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
+      <OverlayScrim
+        state="open"
+        style={{
+          WebkitBackdropFilter: 'none',
+          backdropFilter: 'none',
+          background: 'rgba(18, 22, 28, 0.36)',
+        }}
+        onClick={(event) => {
+          event.stopPropagation()
+          onClose?.()
+        }}
+      />
+      <div
+        data-state="open"
+        className="budu-motion-modal flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl"
+      >
         <div className="flex items-center justify-between gap-2 border-b border-slate-200/80 px-4 py-3">
           <div className="min-w-0">
             <h3 className="truncate text-sm font-semibold text-ink">{file?.filename || file?.title || '导出预览'}</h3>
@@ -490,6 +508,8 @@ function GeneratedFilePreviewModal({ file, onClose }) {
       </div>
     </div>
   )
+
+  return typeof document !== 'undefined' ? createPortal(previewModal, document.body) : previewModal
 }
 
 function toApiPath(rawPath) {
@@ -766,18 +786,33 @@ function ArchivePreviewModal({ card, onClose }) {
     }
   }
 
-  return (
+  const archiveModal = (
     <div
       role="dialog"
       aria-modal="true"
       aria-label={`预览 ${card?.name || '文件'}`}
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/55 p-3 backdrop-blur-[2px]"
-      onClick={(event) => {
-        event.stopPropagation()
-        if (event.target === event.currentTarget) onClose?.()
-      }}
+      data-budu-overlay-root
+      data-testid="ai-archive-preview-modal"
+      data-state="open"
+      className="budu-overlay-viewport budu-motion-backdrop z-[70] flex items-center justify-center p-3 sm:p-4"
+      onClick={(event) => event.stopPropagation()}
     >
-      <div className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
+      <OverlayScrim
+        state="open"
+        style={{
+          WebkitBackdropFilter: 'none',
+          backdropFilter: 'none',
+          background: 'rgba(18, 22, 28, 0.36)',
+        }}
+        onClick={(event) => {
+          event.stopPropagation()
+          onClose?.()
+        }}
+      />
+      <div
+        data-state="open"
+        className="budu-motion-modal flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl bg-white shadow-2xl"
+      >
         <div className="flex items-center justify-between gap-2 border-b border-slate-200/80 px-4 py-3">
           <div className="min-w-0">
             <h3 className="truncate text-sm font-semibold text-ink">{card?.name || '文件预览'}</h3>
@@ -860,6 +895,8 @@ function ArchivePreviewModal({ card, onClose }) {
       </div>
     </div>
   )
+
+  return typeof document !== 'undefined' ? createPortal(archiveModal, document.body) : archiveModal
 }
 
 export default function AiAssistantDrawer({
@@ -874,16 +911,10 @@ export default function AiAssistantDrawer({
   onClose,
   onExited,
 }) {
-  const [rendered, setRendered] = useState(Boolean(open))
-  const [phase, setPhase] = useState('entering')
+  const { rendered, dataState: phase } = useOverlayPresence(open, EXIT_DURATION_MS, { onExited })
   const [transformOrigin, setTransformOrigin] = useState('88% 96%')
   const viewportRef = useRef(null)
   const panelRef = useRef(null)
-  const exitTimerRef = useRef(null)
-  const enterRafRef = useRef(null)
-  const enterRaf2Ref = useRef(null)
-  const onExitedRef = useRef(onExited)
-  onExitedRef.current = onExited
 
   const quickPrompts = [
     ...QUICK_PROMPTS,
@@ -941,55 +972,10 @@ export default function AiAssistantDrawer({
   }
 
   useEffect(() => {
-    const cancelEnter = () => {
-      if (enterRafRef.current != null) {
-        window.cancelAnimationFrame(enterRafRef.current)
-        enterRafRef.current = null
-      }
-      if (enterRaf2Ref.current != null) {
-        window.cancelAnimationFrame(enterRaf2Ref.current)
-        enterRaf2Ref.current = null
-      }
-    }
-
-    if (open) {
-      if (exitTimerRef.current != null) {
-        window.clearTimeout(exitTimerRef.current)
-        exitTimerRef.current = null
-      }
-      setRendered(true)
-      setPhase('entering')
-      cancelEnter()
-      enterRafRef.current = window.requestAnimationFrame(() => {
-        enterRafRef.current = null
-        enterRaf2Ref.current = window.requestAnimationFrame(() => {
-          enterRaf2Ref.current = null
-          setPhase('open')
-        })
-      })
-      return cancelEnter
-    }
-
-    cancelEnter()
-    if (rendered) {
+    if (!open && rendered) {
       abortInFlight()
-      setPhase('closing')
-      const reducedMotion = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
-      if (exitTimerRef.current != null) window.clearTimeout(exitTimerRef.current)
-      exitTimerRef.current = window.setTimeout(() => {
-        exitTimerRef.current = null
-        setRendered(false)
-        onExitedRef.current?.()
-      }, reducedMotion ? 20 : EXIT_DURATION_MS)
     }
-    return undefined
   }, [open, rendered])
-
-  useEffect(() => () => {
-    if (enterRafRef.current != null) window.cancelAnimationFrame(enterRafRef.current)
-    if (enterRaf2Ref.current != null) window.cancelAnimationFrame(enterRaf2Ref.current)
-    if (exitTimerRef.current != null) window.clearTimeout(exitTimerRef.current)
-  }, [])
 
   useLayoutEffect(() => {
     if (!rendered) return

@@ -3,14 +3,15 @@ import { ChevronDown, Image as ImageIcon, KeyRound, Loader2, LogOut, RefreshCw, 
 import { api } from '../utils/api'
 import { t } from '../utils/text'
 import { ROLE_LABELS, canManageAccounts } from '../../shared/accountPermissions'
+import { useOverlayPresence } from './overlay/OverlayPrimitives'
 
 const inputCls = 'input'
 
 function ModalShell({ title, onClose, children }) {
   return (
-    <div data-budu-overlay-root className="fixed inset-0 z-[70] flex items-center justify-center p-4">
-      <div className="budu-overlay-backdrop absolute inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={onClose} />
-      <div role="dialog" aria-modal="true" aria-label={title} className="budu-overlay-scroll relative max-h-[calc(100dvh-2rem)] w-full max-w-md rounded-2xl bg-white p-6 shadow-lg">
+    <div data-budu-overlay-root data-state="open" className="budu-overlay-viewport budu-motion-backdrop z-[70] flex items-center justify-center p-4">
+      <div aria-hidden="true" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={onClose} />
+      <div role="dialog" aria-modal="true" aria-label={title} data-state="open" className="budu-overlay-scroll budu-motion-modal relative max-h-[calc(100dvh-2rem)] w-full max-w-md rounded-2xl bg-white p-6 shadow-lg">
         <div className="flex items-start justify-between gap-4">
           <h3 className="text-lg font-bold text-slate-800">{title}</h3>
           <button
@@ -209,6 +210,7 @@ export default function AccountMenu({ user, onUserChange, onLogout, onManageAcco
   const initial = name.slice(0, 2).toUpperCase()
   const roleText = t(ROLE_LABELS[user?.role] || '账号')
   const avatar = user?.avatar
+  const { rendered: menuRendered, dataState: menuState } = useOverlayPresence(open, 140)
 
   const close = () => setOpen(false)
 
@@ -245,11 +247,14 @@ export default function AccountMenu({ user, onUserChange, onLogout, onManageAcco
         />
       </button>
 
-      {open && (
+      {menuRendered && (
         <>
           <div data-budu-overlay-ignore="true" className="fixed inset-0 z-40" onClick={close} />
           <div
-            className={`absolute z-50 w-56 overflow-hidden rounded-2xl border border-slate-100 bg-white p-1.5 shadow-lg ${
+            data-testid="account-menu-popover"
+            data-state={menuState}
+            style={{ transformOrigin: variant === 'sidebar' ? 'bottom left' : 'top right' }}
+            className={`budu-motion-popover absolute z-50 w-56 overflow-hidden rounded-2xl border border-slate-100 bg-white p-1.5 shadow-lg ${
               variant === 'sidebar' ? 'bottom-full left-0 mb-2' : 'right-0 top-full mt-2'
             }`}
           >

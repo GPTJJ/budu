@@ -196,8 +196,8 @@ export default function ExportSalaryModal({ employees, month, day, weekStart, on
   }
 
   return (
-    <div data-budu-overlay-root className="fixed inset-0 z-[95] flex items-center justify-center p-4">
-      <div className="budu-overlay-backdrop absolute inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={onClose} />
+    <div data-budu-overlay-root data-state="open" className="budu-overlay-viewport budu-motion-backdrop z-[95] flex items-center justify-center p-4">
+      <div data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={onClose} />
       <div role="dialog" aria-modal="true" aria-label={t('导出工资表')} className="budu-overlay-scroll relative max-h-[88dvh] w-full max-w-md rounded-2xl bg-white p-6 shadow-lg">
         <div className="flex items-start justify-between gap-4">
           <div>

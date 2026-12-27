@@ -7,15 +7,22 @@ import { employeeList, storeName } from '../../utils/selectors'
 import { api } from '../../utils/api'
 import { onUserDataUpdated } from '../../utils/userData'
 import { periodLabel } from '../../utils/payrollSlip'
-import { OverlayHeader, OverlayPanel, OverlayScrollRegion, OverlayViewport } from '../overlay/OverlayPrimitives'
+import { OverlayHeader, OverlayPanel, OverlayScrim, OverlayScrollRegion, OverlayViewport, useOverlayPresence } from '../overlay/OverlayPrimitives'
 
-/** 通用底部弹出容器：半透明遮罩 + 取消/确定 + 安全区 */
+/** 通用底部弹出容器：独立兄弟 scrim + 退场延迟卸载 + 安全区 */
 export function BottomSheet({ open, title, onClose, onConfirm, confirmDisabled, children }) {
-  if (!open) return null
+  const { rendered, dataState } = useOverlayPresence(open, 220)
+  if (!rendered) return null
   return createPortal(
-    <OverlayViewport className="fixed inset-0 z-[98]">
-      <div className="budu-overlay-backdrop absolute inset-0 bg-slate-900/40" onClick={onClose} aria-hidden="true" />
-      <OverlayPanel role="dialog" aria-modal="true" aria-label={title} className="sheet-up absolute inset-x-0 bottom-0 mx-auto flex max-h-[calc(100dvh-env(safe-area-inset-top))] w-full max-w-lg flex-col overflow-hidden rounded-t-2xl bg-white shadow-lg">
+    <OverlayViewport data-state={dataState} className="budu-motion-backdrop z-[98]">
+      <OverlayScrim state={dataState} onClick={onClose} />
+      <OverlayPanel
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        data-state={dataState}
+        className="budu-motion-sheet absolute inset-x-0 bottom-0 mx-auto flex max-h-[calc(100dvh-env(safe-area-inset-top))] w-full max-w-lg flex-col overflow-hidden rounded-t-2xl bg-white shadow-lg"
+      >
         <OverlayHeader className="flex items-center justify-between border-b border-slate-100 px-4 py-3">
           <button onClick={onClose} className="min-h-11 px-2 text-sm text-slate-400 active:opacity-60">
             取消

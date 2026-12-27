@@ -4,8 +4,9 @@ const inputClass = 'mt-1.5 w-full rounded-xl border border-slate-200 bg-white px
 
 export default function MaterialEditor({ value, busy, error, onChange, onClose, onSave }) {
   const update = (key, next) => onChange({ ...value, [key]: next })
-  return <div className="fixed inset-0 z-[80] flex items-end justify-center bg-slate-900/45 p-0 backdrop-blur-sm sm:items-center sm:p-4" role="dialog" aria-modal="true" aria-label={value.id ? '编辑物料' : '新增物料'}>
-    <form onSubmit={(event) => { event.preventDefault(); onSave() }} className="flex max-h-[92dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-3xl bg-white shadow-2xl sm:rounded-3xl">
+  return <div data-budu-overlay-root data-state="open" className="budu-overlay-viewport budu-motion-backdrop z-[80] flex items-end justify-center p-0 sm:items-center sm:p-4" role="dialog" aria-modal="true" aria-label={value.id ? '编辑物料' : '新增物料'}>
+    <div aria-hidden="true" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={onClose} />
+    <form onSubmit={(event) => { event.preventDefault(); onSave() }} data-state="open" className="budu-motion-sheet flex max-h-[92dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-3xl bg-white shadow-2xl sm:rounded-3xl">
       <div className="flex shrink-0 items-center border-b border-slate-100 px-5 py-4"><div><h3 className="font-black text-slate-900">{value.id ? '编辑物料' : '新增物料'}</h3><p className="mt-0.5 text-xs text-slate-400">保留历史记录 · 不用于 POS 销售</p></div><button type="button" onClick={onClose} className="ml-auto grid h-10 w-10 place-items-center rounded-xl text-slate-400" aria-label="关闭"><X className="h-5 w-5" /></button></div>
       <div className="min-h-0 space-y-4 overflow-y-auto p-5">
         {error && <p role="alert" className="rounded-xl bg-rose-50 p-3 text-sm font-semibold text-rose-600">{error}</p>}

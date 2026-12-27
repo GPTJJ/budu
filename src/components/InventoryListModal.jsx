@@ -116,8 +116,8 @@ export default function InventoryListModal({ request, onClose }) {
 
   return (
     <>
-      <div className="fixed inset-0 z-[90] flex items-center justify-center p-4">
-      <div className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={onClose} />
+      <div data-budu-overlay-root data-state="open" className="budu-overlay-viewport budu-motion-backdrop z-[90] flex items-center justify-center p-4">
+      <div aria-hidden="true" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={onClose} />
       <div className="relative flex max-h-[90vh] w-full max-w-md flex-col overflow-hidden rounded-2xl bg-white shadow-lg">
         {exportOpen ? (
           /* Excel 导出预览 */
@@ -294,8 +294,9 @@ export default function InventoryListModal({ request, onClose }) {
 
       {/* 移动端长按保存预览 */}
       {previewUrl && (
-        <div className="fixed inset-0 z-[95] flex items-center justify-center bg-slate-900/85 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-sm overflow-hidden rounded-2xl bg-white p-4 shadow-lg">
+        <div data-budu-overlay-root data-state="open" className="budu-overlay-viewport budu-motion-backdrop z-[95] flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-label={t('货品清单')}>
+          <div aria-hidden="true" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={() => setPreviewUrl('')} />
+          <div data-state="open" className="budu-motion-modal w-full max-w-sm overflow-hidden rounded-2xl bg-white p-4 shadow-lg">
             <img src={previewUrl} alt={t('货品清单')} className="max-h-[62vh] w-full rounded-2xl object-contain" />
             <p className="mt-3 text-center text-xs leading-5 text-slate-500">
               {t('长按图片可保存到相册；也可用浏览器打开')}

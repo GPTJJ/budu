@@ -270,8 +270,8 @@ export default function PayrollIssueModal({ onClose, onIssued }) {
   }
 
   return (
-    <div className="budu-overlay-viewport fixed inset-0 z-[96] flex items-center justify-center p-2 sm:p-4" role="dialog" aria-modal="true">
-      <div className="budu-overlay-backdrop absolute inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={onClose} />
+    <div data-budu-overlay-root data-state="open" className="budu-overlay-viewport budu-motion-backdrop z-[96] flex items-center justify-center p-2 sm:p-4" role="dialog" aria-modal="true">
+      <div data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={onClose} />
       <div className="budu-overlay-scroll relative max-h-[94dvh] w-full max-w-3xl rounded-2xl bg-white p-4 shadow-lg sm:p-6">
         <div className="flex items-center gap-3">
           <div className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl bg-budu-50 text-budu-600"><BadgeDollarSign className="h-6 w-6" /></div>
@@ -320,7 +320,7 @@ export default function PayrollIssueModal({ onClose, onIssued }) {
                 <tbody className="divide-y divide-slate-50">{rows.map((row) => renderEmployee(row))}</tbody>
               </table>
             </div>
-            <div className="sticky bottom-0 mt-4 rounded-2xl border border-slate-100 bg-white/95 p-3 shadow-sm backdrop-blur">
+            <div className="sticky bottom-0 mt-4 rounded-2xl border border-slate-100 bg-white p-3 shadow-sm">
               <div className="flex items-center justify-between gap-3"><div><p className="text-xs text-slate-400">已选 {picked.length} 人</p><p className="text-lg font-black tabular-nums text-budu-600">{yuan(pickedTotal)}</p></div><button onClick={send} disabled={sending || preflighting || picked.length === 0 || !selectionPreflight.ok} className="min-h-11 rounded-xl bg-budu-500 px-5 py-2.5 text-sm font-bold text-white disabled:opacity-40">{sending ? '发放中…' : preflighting ? '预检中…' : '确认发放工资条'}</button></div>
             </div>
           </>

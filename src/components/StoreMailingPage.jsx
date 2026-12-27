@@ -1,5 +1,6 @@
 import useOperatingStores from '../hooks/useOperatingStores'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { useOverlayPresence } from './overlay/OverlayPrimitives'
 import * as XLSX from 'xlsx'
 import {
   ArrowLeft, CalendarDays, Check, ClipboardCopy, FileSpreadsheet, Loader2, MessageCircle, PackageCheck, QrCode, WalletCards, X,
@@ -74,8 +75,9 @@ function ChoiceGroup({ label, options, value, onChange }) {
 function ConfirmShipSheet({ record, busy, onConfirm, onClose }) {
   if (!record) return null
   return (
-    <div className="fixed inset-0 z-[175] flex items-end justify-center bg-slate-950/45 backdrop-blur-sm sm:items-center sm:p-6" role="presentation">
-      <section role="dialog" aria-modal="true" aria-label="确认已发货" className="w-full max-w-md rounded-t-[28px] bg-white p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] shadow-2xl sm:rounded-[28px]">
+    <div data-budu-overlay-root data-state="open" className="budu-overlay-viewport budu-motion-backdrop z-[175] flex items-end justify-center sm:items-center sm:p-6" role="presentation">
+      <div aria-hidden="true" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={() => !busy && onClose?.()} />
+      <section role="dialog" aria-modal="true" aria-label="确认已发货" data-state="open" className="budu-motion-sheet w-full max-w-md rounded-t-[28px] bg-white p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] shadow-2xl sm:rounded-[28px]">
         <div className="flex items-start justify-between gap-3">
           <div><h3 className="text-lg font-bold text-slate-900">确认已发货</h3><p className="mt-1 text-sm leading-6 text-slate-500">确认 {record.recipient} 的邮寄任务已经交付物流？</p></div>
           <button type="button" onClick={onClose} aria-label="关闭" className="grid h-11 w-11 place-items-center rounded-xl text-slate-400 hover:bg-slate-100"><X className="h-5 w-5" /></button>
@@ -120,6 +122,9 @@ export default function StoreMailingPage({ currentUser, onBack }) {
   const [toDate, setToDate] = useState('')
   const [exportDone, setExportDone] = useState(false)
   const [toast, setToast] = useState('')
+  const lastToastRef = useRef('')
+  if (toast) lastToastRef.current = toast
+  const { rendered: toastRendered, dataState: toastState } = useOverlayPresence(Boolean(toast), 180)
   const [shipRecord, setShipRecord] = useState(null)
   const [shippingId, setShippingId] = useState('')
   const [notificationFocusId, setNotificationFocusId] = useState(() => takeNotificationRecordFocus('store-mailing'))
@@ -386,7 +391,13 @@ export default function StoreMailingPage({ currentUser, onBack }) {
 
       <StoreServiceConversion currentUser={currentUser} initialType="MAILING" />
 
-      {toast && <div role="status" className="fixed bottom-[max(5rem,calc(env(safe-area-inset-bottom)+4rem))] left-1/2 z-[190] -translate-x-1/2 whitespace-nowrap rounded-full bg-slate-900 px-4 py-2 text-xs font-bold text-white shadow-xl">{toast}</div>}
+      {toastRendered && (
+        <div className="pointer-events-none fixed inset-x-0 bottom-[max(5rem,calc(env(safe-area-inset-bottom)+4rem))] z-[190] flex justify-center px-4">
+          <div role="status" data-state={toastState} className="budu-motion-toast whitespace-nowrap rounded-full bg-slate-900 px-4 py-2 text-xs font-bold text-white shadow-xl">
+            {lastToastRef.current}
+          </div>
+        </div>
+      )}
       <MailingQrSheet
         open={Boolean(sheetKind)}
         kind={sheetKind}

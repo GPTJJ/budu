@@ -175,8 +175,8 @@ function ReviewSheet({ order, onClose, onReviewed }) {
   }
 
   return (
-    <OverlayViewport className="fixed inset-0 z-[80] flex items-end justify-center sm:items-center sm:p-4">
-      <button type="button" aria-label="关闭遮罩" onClick={onClose} className="budu-overlay-backdrop absolute inset-0 bg-slate-950/45 backdrop-blur-[2px]" />
+    <OverlayViewport data-state="open" className="budu-motion-backdrop z-[80] flex items-end justify-center sm:items-center sm:p-4">
+      <button type="button" aria-label="关闭遮罩" data-state="open" onClick={onClose} className="budu-overlay-backdrop budu-motion-scrim" />
       <OverlayPanel role="dialog" aria-modal="true" aria-label={`审核补货单 ${order.orderNo}`} className="relative flex max-h-[calc(100dvh-env(safe-area-inset-top))] w-full min-w-0 max-w-4xl flex-col overflow-hidden rounded-t-[28px] bg-white shadow-2xl sm:max-h-[92dvh] sm:rounded-[28px]">
         <OverlayHeader className="flex items-center justify-between border-b border-slate-100 px-4 py-4 sm:px-6">
           <div className="min-w-0"><p className="truncate text-lg font-black text-slate-900">{order.orderNo}</p><p className="mt-1 text-xs text-slate-400">{order.partnerNameSnapshot} · {order.partnerStore.name}</p></div>

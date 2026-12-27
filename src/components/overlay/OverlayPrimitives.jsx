@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 // Legacy BUDU overlays consistently use Tailwind's fixed + inset-0 pair.
 // Transparent click-away layers used by popovers opt out explicitly: they are not
@@ -117,4 +117,172 @@ export function OverlayScrollRegion({ className = '', children, ...props }) {
 
 export function OverlayFooter({ as: Component = 'footer', className = '', children, ...props }) {
   return <Component className={`budu-overlay-footer ${className}`} {...props}>{children}</Component>
+}
+
+function prefersReducedMotion() {
+  if (typeof window === 'undefined') return false
+  return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+}
+
+/**
+ * Lightweight presence state machine aligned with 柚白:
+ * entering -> (double rAF) -> open -> (exitMs / 20ms reduced) -> unmount.
+ */
+export function useOverlayPresence(open, exitMs = 220, { onExited } = {}) {
+  const [rendered, setRendered] = useState(Boolean(open))
+  const [dataState, setDataState] = useState('entering')
+  const exitTimerRef = useRef(null)
+  const enterRafRef = useRef(null)
+  const enterRaf2Ref = useRef(null)
+  const onExitedRef = useRef(onExited)
+  onExitedRef.current = onExited
+
+  useEffect(() => {
+    const cancelEnter = () => {
+      if (enterRafRef.current != null) {
+        window.cancelAnimationFrame(enterRafRef.current)
+        enterRafRef.current = null
+      }
+      if (enterRaf2Ref.current != null) {
+        window.cancelAnimationFrame(enterRaf2Ref.current)
+        enterRaf2Ref.current = null
+      }
+    }
+
+    if (open) {
+      if (exitTimerRef.current != null) {
+        window.clearTimeout(exitTimerRef.current)
+        exitTimerRef.current = null
+      }
+      setRendered(true)
+      setDataState('entering')
+      cancelEnter()
+      enterRafRef.current = window.requestAnimationFrame(() => {
+        enterRafRef.current = null
+        enterRaf2Ref.current = window.requestAnimationFrame(() => {
+          enterRaf2Ref.current = null
+          setDataState('open')
+        })
+      })
+      return cancelEnter
+    }
+
+    cancelEnter()
+    if (rendered) {
+      setDataState('closing')
+      const delay = prefersReducedMotion() ? 20 : Math.max(0, Number(exitMs) || 220)
+      if (exitTimerRef.current != null) window.clearTimeout(exitTimerRef.current)
+      exitTimerRef.current = window.setTimeout(() => {
+        exitTimerRef.current = null
+        setRendered(false)
+        onExitedRef.current?.()
+      }, delay)
+    }
+    return undefined
+  }, [open, rendered, exitMs])
+
+  useEffect(() => () => {
+    if (enterRafRef.current != null) window.cancelAnimationFrame(enterRafRef.current)
+    if (enterRaf2Ref.current != null) window.cancelAnimationFrame(enterRaf2Ref.current)
+    if (exitTimerRef.current != null) window.clearTimeout(exitTimerRef.current)
+  }, [])
+
+  return { rendered, dataState }
+}
+
+/** Independent sibling backdrop scrim layer (never wraps animated panel content). */
+export function OverlayScrim({ className = '', state, onClick, ...props }) {
+  return (
+    <div
+      aria-hidden="true"
+      data-state={state}
+      className={`budu-overlay-backdrop budu-motion-scrim ${className}`}
+      onClick={onClick}
+      {...props}
+    />
+  )
+}
+
+/** Bottom/side sheet primitive with sibling scrim + exit animation delay. */
+export function OverlaySheet({
+  open,
+  onClose,
+  exitMs = 220,
+  onExited,
+  className = '',
+  scrimClassName = '',
+  panelClassName = '',
+  panelProps = {},
+  children,
+  ...props
+}) {
+  const { rendered, dataState } = useOverlayPresence(open, exitMs, { onExited })
+  if (!rendered) return null
+  return (
+    <OverlayViewport
+      role="dialog"
+      aria-modal="true"
+      data-state={dataState}
+      className={`budu-motion-backdrop flex items-end justify-center sm:items-center ${className}`}
+      {...props}
+    >
+      <OverlayScrim
+        state={dataState}
+        className={scrimClassName}
+        onClick={(event) => {
+          event.stopPropagation()
+          if (open) onClose?.()
+        }}
+      />
+      <OverlayPanel
+        data-state={dataState}
+        className={`budu-motion-sheet ${panelClassName}`}
+        {...panelProps}
+      >
+        {children}
+      </OverlayPanel>
+    </OverlayViewport>
+  )
+}
+
+/** Centered modal primitive with sibling scrim + exit animation delay. */
+export function OverlayModal({
+  open,
+  onClose,
+  exitMs = 200,
+  onExited,
+  className = '',
+  scrimClassName = '',
+  panelClassName = '',
+  panelProps = {},
+  children,
+  ...props
+}) {
+  const { rendered, dataState } = useOverlayPresence(open, exitMs, { onExited })
+  if (!rendered) return null
+  return (
+    <OverlayViewport
+      role="dialog"
+      aria-modal="true"
+      data-state={dataState}
+      className={`budu-motion-backdrop flex items-center justify-center p-3 sm:p-4 ${className}`}
+      {...props}
+    >
+      <OverlayScrim
+        state={dataState}
+        className={scrimClassName}
+        onClick={(event) => {
+          event.stopPropagation()
+          if (open) onClose?.()
+        }}
+      />
+      <OverlayPanel
+        data-state={dataState}
+        className={`budu-motion-modal ${panelClassName}`}
+        {...panelProps}
+      >
+        {children}
+      </OverlayPanel>
+    </OverlayViewport>
+  )
 }

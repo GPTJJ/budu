@@ -20,8 +20,8 @@ function Pill({ status }) {
 
 function Sheet({ title, onClose, children, wide = false }) {
   return (
-    <OverlayViewport className="fixed inset-0 z-[80] flex items-end justify-center sm:items-center sm:p-4">
-      <button type="button" aria-label="关闭遮罩" onClick={onClose} className="budu-overlay-backdrop absolute inset-0 bg-slate-950/45 backdrop-blur-[2px]" />
+    <OverlayViewport data-state="open" className="budu-motion-backdrop z-[80] flex items-end justify-center sm:items-center sm:p-4">
+      <button type="button" aria-label="关闭遮罩" data-state="open" onClick={onClose} className="budu-overlay-backdrop budu-motion-scrim" />
       <OverlayPanel role="dialog" aria-modal="true" aria-label={title} className={`relative flex max-h-[calc(100dvh-env(safe-area-inset-top))] w-full flex-col overflow-hidden rounded-t-[28px] bg-white shadow-2xl sm:max-h-[92dvh] sm:rounded-[28px] ${wide ? 'sm:max-w-4xl' : 'sm:max-w-xl'}`}>
         <OverlayHeader className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
           <h3 className="text-lg font-black text-slate-800">{title}</h3>

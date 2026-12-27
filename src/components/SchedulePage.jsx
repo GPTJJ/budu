@@ -586,10 +586,12 @@ export default function SchedulePage({ onBack, canEdit = true, user, registerNav
       {/* 导出图片预览（移动端不支持分享/下载时，长按保存到相册） */}
       {previewUrl && (
         <div
-          className="fixed inset-0 z-50 grid place-items-center bg-slate-900/70 p-4 backdrop-blur-sm"
-          onClick={() => setPreviewUrl('')}
+          data-budu-overlay-root
+          data-state="open"
+          className="budu-overlay-viewport budu-motion-backdrop z-50 grid place-items-center p-4"
         >
-          <div className="w-full max-w-xl overflow-hidden rounded-2xl bg-white shadow-xl" onClick={(e) => e.stopPropagation()}>
+          <div aria-hidden="true" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={() => setPreviewUrl('')} />
+          <div data-state="open" className="budu-motion-modal w-full max-w-xl overflow-hidden rounded-2xl bg-white shadow-xl" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3">
               <p className="text-sm font-bold text-slate-700">{t('排班表图片')}</p>
               <button
@@ -610,13 +612,20 @@ export default function SchedulePage({ onBack, canEdit = true, user, registerNav
       {discardOpen && (
         <div
           data-testid="schedule-unsaved-dialog"
-          className="fixed inset-0 z-[60] grid place-items-center bg-slate-900/40 p-4 backdrop-blur-sm"
-          onClick={() => {
-            pendingTransitionRef.current = null
-            setDiscardOpen(false)
-          }}
+          data-budu-overlay-root
+          data-state="open"
+          className="budu-overlay-viewport budu-motion-backdrop z-[60] grid place-items-center p-4"
         >
-          <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-xl" onClick={(event) => event.stopPropagation()}>
+          <div
+            aria-hidden="true"
+            data-state="open"
+            className="budu-overlay-backdrop budu-motion-scrim"
+            onClick={() => {
+              pendingTransitionRef.current = null
+              setDiscardOpen(false)
+            }}
+          />
+          <div data-state="open" className="budu-motion-modal w-full max-w-sm rounded-2xl bg-white p-5 shadow-xl" onClick={(event) => event.stopPropagation()}>
             <h3 className="text-base font-bold text-slate-800">{t('排班尚未保存')}</h3>
             <p className="mt-2 text-sm leading-6 text-slate-500">
               {t('离开后本次添加、编辑和删除将不会保存。')}
@@ -645,11 +654,14 @@ export default function SchedulePage({ onBack, canEdit = true, user, registerNav
       {/* 添加/编辑排班弹窗 */}
       {editingDate && (
         <div
-          className="fixed inset-0 z-50 grid place-items-center bg-slate-900/40 p-4 backdrop-blur-sm"
-          onClick={closeEditor}
+          data-budu-overlay-root
+          data-state="open"
+          className="budu-overlay-viewport budu-motion-backdrop z-50 grid place-items-center p-4"
         >
+          <div aria-hidden="true" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={closeEditor} />
           <div
-            className="w-full max-w-md rounded-2xl bg-white p-5 shadow-lg"
+            data-state="open"
+            className="budu-motion-modal w-full max-w-md rounded-2xl bg-white p-5 shadow-lg"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="mb-4 flex items-center justify-between">

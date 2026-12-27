@@ -29,10 +29,10 @@ function StoreModal({ month, store, onClose }) {
   }, [onClose])
 
   return (
-    <div data-budu-overlay-root className="budu-overlay-viewport fixed inset-0 z-50 flex items-center justify-center p-4">
-      <div className="budu-overlay-backdrop absolute inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={onClose} />
+    <div data-budu-overlay-root data-state="open" className="budu-overlay-viewport budu-motion-backdrop z-50 flex items-center justify-center p-4">
+      <div aria-hidden="true" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={onClose} />
 
-      <div role="dialog" aria-modal="true" aria-label={t('门店经营明细')} className="budu-overlay-panel relative flex max-h-[86dvh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl bg-white shadow-lg">
+      <div role="dialog" aria-modal="true" aria-label={t('门店经营明细')} data-state="open" className="budu-overlay-panel budu-motion-modal relative flex max-h-[86dvh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl bg-white shadow-lg">
         {/* 头部 */}
         <div className="budu-overlay-header flex items-start justify-between gap-4 border-b border-slate-100 px-6 py-5">
           <div>

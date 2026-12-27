@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { ArrowLeft, Check, Lock, Search, ShieldCheck } from 'lucide-react'
 import { api } from '../../../utils/api'
 import { buildAuditEntries, buildCardTailIndex } from '../../../utils/sweetCardAudit'
+import { useOverlayPresence } from '../../overlay/OverlayPrimitives'
 
 const SEGMENTS = [['stores', '可用门店'], ['rules', '核销规则'], ['audit', '操作审计']]
 const fieldClass = 'w-full rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5 text-[14px] outline-none placeholder:text-slate-300 focus:border-budu-300 focus:ring-2 focus:ring-budu-100'
@@ -65,12 +66,20 @@ export default function SweetCardConfigSheet({ open, onClose, initialSegment = '
     finally { setBusy(false) }
   }
 
-  if (!open) return null
+  const { rendered, dataState } = useOverlayPresence(open, 220)
+  if (!rendered) return null
   const working = busy || saving
 
   return (
-    <div className="fixed inset-0 z-[140] flex flex-col bg-[#FBF7F8]" role="dialog" aria-modal="true" aria-label="配置中心">
-      <div className="flex items-center gap-2 border-b border-rose-100/80 bg-white/90 px-2.5 py-3 backdrop-blur">
+    <div
+      data-budu-overlay-root
+      data-state={dataState}
+      className="budu-motion-sheet fixed inset-0 z-[140] flex flex-col bg-[#FBF7F8]"
+      role="dialog"
+      aria-modal="true"
+      aria-label="配置中心"
+    >
+      <div className="flex items-center gap-2 border-b border-rose-100/80 bg-white px-2.5 py-3">
         <button type="button" onClick={onClose} aria-label="返回" className="grid h-9 w-9 place-items-center rounded-xl text-slate-500 active:bg-slate-100"><ArrowLeft className="h-[18px] w-[18px]" /></button>
         <h2 className="text-[16px] font-black text-slate-900">配置中心</h2>
         <button type="button" onClick={onReload} className="ml-auto rounded-xl px-3 py-1.5 text-[12px] font-bold text-slate-400">刷新</button>

@@ -39,13 +39,15 @@ function Overlay({ title, subtitle, children, actions, onClose }) {
   }, [])
 
   return createPortal(
-    <div data-testid="developer-safe-delete-overlay" className="fixed inset-x-0 z-[220] flex items-end justify-center overflow-hidden bg-slate-950/55 overscroll-none backdrop-blur-sm sm:items-center sm:p-4" style={{ top: `${viewport.top}px`, height: `${viewport.height}px` }}>
+    <div data-testid="developer-safe-delete-overlay" data-budu-overlay-root data-state="open" className="budu-motion-backdrop fixed inset-x-0 z-[220] flex items-end justify-center overflow-hidden overscroll-none sm:items-center sm:p-4" style={{ top: `${viewport.top}px`, height: `${viewport.height}px` }}>
+      <div aria-hidden="true" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={onClose} />
       <section
         role="dialog"
         aria-modal="true"
         aria-labelledby="developer-safe-delete-title"
         data-testid="developer-safe-delete-sheet"
-        className="relative flex w-full flex-col overflow-hidden rounded-t-[28px] bg-white shadow-2xl sm:max-w-lg sm:rounded-[28px]"
+        data-state="open"
+        className="budu-motion-sheet relative flex w-full flex-col overflow-hidden rounded-t-[28px] bg-white shadow-2xl sm:max-w-lg sm:rounded-[28px]"
         style={{
           maxHeight: `calc(${viewport.height}px - max(0.5rem, env(safe-area-inset-top)))`,
         }}
@@ -64,7 +66,7 @@ function Overlay({ title, subtitle, children, actions, onClose }) {
         <div data-testid="developer-safe-delete-scroll" className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-5 [touch-action:pan-y]">
           {children}
         </div>
-        <footer data-testid="developer-safe-delete-actions" className="grid shrink-0 grid-cols-2 gap-3 border-t border-slate-100 bg-white/95 px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3 backdrop-blur sm:px-5">
+        <footer data-testid="developer-safe-delete-actions" className="grid shrink-0 grid-cols-2 gap-3 border-t border-slate-100 bg-white px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3 sm:px-5">
           {actions}
         </footer>
       </section>

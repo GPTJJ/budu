@@ -74,8 +74,8 @@ function ResetPasswordModal({ user, onClose }) {
   }
 
   return (
-    <div className="fixed inset-0 z-[70] flex items-center justify-center p-4">
-      <div className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={onClose} />
+    <div data-budu-overlay-root data-state="open" className="budu-overlay-viewport budu-motion-backdrop z-[70] flex items-center justify-center p-4">
+      <div data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={onClose} />
       <div className="relative w-full max-w-md rounded-2xl bg-white p-6 shadow-lg">
         <div className="flex items-start justify-between gap-4">
           <h3 className="text-lg font-bold text-slate-800">{t('重置密码：{name}', { name: user.username })}</h3>
@@ -195,8 +195,8 @@ function CreateUserModal({ onClose, onCreated }) {
   }
 
   return (
-    <div role="dialog" aria-modal="true" aria-label={t('创建账号')} className="fixed inset-0 z-[80] flex items-center justify-center p-4">
-      <div className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={onClose} />
+    <div role="dialog" aria-modal="true" aria-label={t('创建账号')} data-budu-overlay-root data-state="open" className="budu-overlay-viewport budu-motion-backdrop z-[80] flex items-center justify-center p-4">
+      <div data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={onClose} />
       <div className="relative w-full max-w-md rounded-2xl bg-white p-6 shadow-lg">
         <div className="flex items-start justify-between gap-4">
           <h3 className="text-lg font-bold text-slate-800">{t('创建账号')}</h3>
@@ -339,8 +339,8 @@ function BindStoresModal({ user, onClose, onSaved }) {
   }
 
   return (
-    <div className="fixed inset-0 z-[80] flex items-center justify-center p-4">
-      <div className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={onClose} />
+    <div data-budu-overlay-root data-state="open" className="budu-overlay-viewport budu-motion-backdrop z-[80] flex items-center justify-center p-4">
+      <div data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={onClose} />
       <div className="relative w-full max-w-md rounded-2xl bg-white p-6 shadow-lg">
         <div className="flex items-start justify-between gap-4">
           <h3 className="text-lg font-bold text-slate-800">{t('绑定门店：{name}', { name: user.username })}</h3>
@@ -408,8 +408,8 @@ function RoleBindingModal({ user, role, onClose, onSaved }) {
     }
   }
   return (
-    <div className="fixed inset-0 z-[80] flex items-center justify-center p-4">
-      <div className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={onClose} />
+    <div data-budu-overlay-root data-state="open" className="budu-overlay-viewport budu-motion-backdrop z-[80] flex items-center justify-center p-4">
+      <div data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={onClose} />
       <div className="relative w-full max-w-md rounded-2xl bg-white p-6 shadow-lg">
         <div className="flex items-start justify-between gap-3">
           <div><h3 className="text-lg font-bold text-slate-800">{t('设置角色：{role}', { role: ROLE_LABELS[role] })}</h3><p className="mt-1 text-xs text-slate-400">{user.displayName || user.username}</p></div>
@@ -508,8 +508,8 @@ function PermissionModal({ user, onClose, onSaved }) {
   }
 
   return (
-    <div className="fixed inset-0 z-[80] flex items-center justify-center p-4">
-      <div className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={onClose} />
+    <div data-budu-overlay-root data-state="open" className="budu-overlay-viewport budu-motion-backdrop z-[80] flex items-center justify-center p-4">
+      <div data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={onClose} />
       <div className="relative max-h-[90dvh] w-full max-w-2xl overflow-y-auto rounded-2xl bg-white p-5 shadow-lg sm:p-6">
         <div className="flex items-start justify-between gap-4">
           <div>

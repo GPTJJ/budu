@@ -944,7 +944,7 @@ export default function StoreEntryPage({ user, onBack, onNavigate, registerNavig
 
       {ledgerDetail && (
         <OverlayViewport data-testid="daily-ledger-detail" className="fixed inset-0 z-[105] flex items-end justify-center p-0 sm:items-center sm:p-4">
-          <button type="button" aria-label="关闭每日事实详情" className="budu-overlay-backdrop absolute inset-0 bg-slate-900/45 backdrop-blur-sm" onClick={() => setLedgerDetail(null)} />
+          <button type="button" aria-label="关闭每日事实详情" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={() => setLedgerDetail(null)} />
           <OverlayPanel role="dialog" aria-modal="true" aria-labelledby="daily-ledger-detail-title" className="relative flex max-h-[min(92dvh,52rem)] w-full min-w-0 flex-col overflow-hidden rounded-t-3xl bg-white shadow-xl sm:max-w-2xl sm:rounded-3xl">
             <div className="flex min-w-0 items-start justify-between gap-3 border-b border-slate-100 px-4 py-4 sm:px-5">
               <div className="min-w-0">
@@ -1027,16 +1027,17 @@ export default function StoreEntryPage({ user, onBack, onNavigate, registerNavig
       )}
 
       {historicalCorrection && <DailyHistoricalCorrection {...historicalCorrection} onClose={() => setHistoricalCorrection(null)} onSaved={async (correctedDate) => { setHistoricalCorrection(null); setLedgerDetail(null); setLedgerRefresh((value) => value + 1); await refreshDailyStoreStaffMonth(correctedDate.slice(0, 7)); await refreshAll(); await reloadCurrentAuthority() }} />}
-      {storeConfirmation && <OverlayViewport className="fixed inset-0 z-[120] flex items-center justify-center p-4"><div className="budu-overlay-backdrop absolute inset-0 bg-slate-900/45" /><OverlayPanel role="dialog" aria-modal="true" aria-label="确认提交门店" className="relative w-full max-w-sm rounded-3xl bg-white p-5"><h3 className="font-bold">你正在提交</h3><p className="my-4 text-lg font-bold text-budu-600">{storeInfo?.name} · {date}</p><p className="text-sm text-slate-500">请确认这是你当天实际值班的门店。</p><div className="mt-4 grid grid-cols-2 gap-3"><button type="button" onClick={() => setStoreConfirmation(false)} className="btn-secondary min-h-11">返回核对</button><button type="button" onClick={() => confirmEntry(true)} className="btn-primary min-h-11">确认门店并提交</button></div></OverlayPanel></OverlayViewport>}
+      {storeConfirmation && <OverlayViewport data-state="open" className="budu-motion-backdrop z-[120] flex items-center justify-center p-4"><div aria-hidden="true" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={() => setStoreConfirmation(false)} /><OverlayPanel data-state="open" role="dialog" aria-modal="true" aria-label="确认提交门店" className="budu-motion-modal relative w-full max-w-sm rounded-3xl bg-white p-5"><h3 className="font-bold">你正在提交</h3><p className="my-4 text-lg font-bold text-budu-600">{storeInfo?.name} · {date}</p><p className="text-sm text-slate-500">请确认这是你当天实际值班的门店。</p><div className="mt-4 grid grid-cols-2 gap-3"><button type="button" onClick={() => setStoreConfirmation(false)} className="btn-secondary min-h-11">返回核对</button><button type="button" onClick={() => confirmEntry(true)} className="btn-primary min-h-11">确认门店并提交</button></div></OverlayPanel></OverlayViewport>}
       {discardOpen && (
-        <OverlayViewport data-testid="daily-entry-unsaved-dialog" className="fixed inset-0 z-[110] grid place-items-center p-4">
+        <OverlayViewport data-testid="daily-entry-unsaved-dialog" data-state="open" className="budu-motion-backdrop z-[110] grid place-items-center p-4">
           <button
             type="button"
             aria-label="关闭未保存提示"
-            className="budu-overlay-backdrop absolute inset-0 bg-slate-900/45 backdrop-blur-sm"
+            data-state="open"
+            className="budu-overlay-backdrop budu-motion-scrim"
             onClick={() => { pendingTransitionRef.current = null; setDiscardOpen(false) }}
           />
-          <OverlayPanel role="dialog" aria-modal="true" aria-labelledby="daily-entry-unsaved-title" className="relative w-full max-w-sm rounded-2xl bg-white p-5 shadow-xl">
+          <OverlayPanel data-state="open" role="dialog" aria-modal="true" aria-labelledby="daily-entry-unsaved-title" className="budu-motion-modal relative w-full max-w-sm rounded-2xl bg-white p-5 shadow-xl">
             <h3 id="daily-entry-unsaved-title" className="text-base font-bold text-slate-800">当前修改尚未确认</h3>
             <p className="mt-2 text-sm leading-6 text-slate-500">离开后，本次营业数据、值班人员与实际工时修改都不会保存。</p>
             <div className="mt-5 grid grid-cols-2 gap-2">

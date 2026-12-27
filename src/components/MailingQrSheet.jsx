@@ -27,8 +27,9 @@ export default function MailingQrSheet({
   const isCustomer = kind === 'customer'
   const title = isCustomer ? '顾客填写收件信息' : kind === 'payment' ? `微信收款 ¥${Number(amountCents || 0) / 100}` : '添加微信沟通闪送费'
   return (
-    <div className="fixed inset-0 z-[170] flex items-end justify-center bg-slate-950/45 backdrop-blur-sm sm:items-center sm:p-6" role="presentation">
-      <section role="dialog" aria-modal="true" aria-label={title} className="max-h-[calc(100dvh-0.75rem)] w-full max-w-md overflow-y-auto rounded-t-[28px] bg-white px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-4 shadow-2xl sm:rounded-[28px] sm:p-6">
+    <div data-budu-overlay-root data-state="open" className="budu-overlay-viewport budu-motion-backdrop z-[170] flex items-end justify-center sm:items-center sm:p-6" role="presentation">
+      <div aria-hidden="true" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={onClose} />
+      <section role="dialog" aria-modal="true" aria-label={title} data-state="open" className="budu-motion-sheet max-h-[calc(100dvh-0.75rem)] w-full max-w-md overflow-y-auto rounded-t-[28px] bg-white px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-4 shadow-2xl sm:rounded-[28px] sm:p-6">
         <div className="mx-auto mb-3 h-1.5 w-10 rounded-full bg-slate-200 sm:hidden" />
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">

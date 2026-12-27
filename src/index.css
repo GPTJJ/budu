@@ -50,6 +50,39 @@
   --duration-instant: 100ms;
   --duration-fast: 200ms;
   --duration-base: 260ms;
+
+  /* ===== Unified Motion Tokens (aligned with 柚白) ===== */
+  --motion-ease-enter: cubic-bezier(0.22, 1, 0.36, 1);
+  --motion-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --motion-ease-press: cubic-bezier(0.25, 1, 0.5, 1);
+
+  --motion-dur-fast: 140ms;
+  --motion-dur-base: 200ms;
+  --motion-dur-slow: 320ms;
+
+  --motion-sheet-in: 340ms;
+  --motion-sheet-fade-in: 280ms;
+  --motion-sheet-out: 220ms;
+  --motion-sheet-fade-out: 200ms;
+
+  --motion-modal-in: 320ms;
+  --motion-modal-fade-in: 240ms;
+  --motion-modal-out: 200ms;
+  --motion-modal-fade-out: 180ms;
+
+  --motion-scrim-in: 320ms;
+  --motion-scrim-out: 220ms;
+
+  --motion-popover-in: 180ms;
+  --motion-popover-out: 140ms;
+
+  --motion-toast-in: 220ms;
+  --motion-toast-out: 180ms;
+
+  --motion-scrim-bg: rgba(18, 22, 28, 0.18);
+  --motion-scrim-blur: 14px;
+  --motion-scrim-sat: 135%;
+  --motion-scrim-bg-fallback: rgba(18, 22, 28, 0.42);
   --control-height: 2.75rem; /* 44px Apple HIG tap target */
 }
 
@@ -422,6 +455,18 @@
 
   .mobile-liquid-nav__item {
     -webkit-tap-highlight-color: transparent;
+    transition: color var(--motion-dur-fast) var(--motion-ease-enter);
+  }
+
+  @keyframes buduNavPillIn {
+    from {
+      opacity: 0.72;
+      transform: scale(0.94);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1);
+    }
   }
 
   .mobile-liquid-nav__selection {
@@ -434,6 +479,178 @@
       0 4px 12px rgba(234, 0, 41, 0.10),
       inset 0 1px 0 rgba(255, 255, 255, 0.92),
       inset 0 -1px 0 rgba(234, 0, 41, 0.08);
+    animation: buduNavPillIn var(--motion-dur-fast) var(--motion-ease-enter) both;
+    will-change: transform, opacity;
+  }
+
+  .budu-sidebar-drawer {
+    transition-property: transform;
+    transition-duration: var(--motion-dur-base);
+    transition-timing-function: var(--motion-ease-exit);
+  }
+
+  .budu-sidebar-drawer[data-open='true'] {
+    transition-duration: 280ms;
+    transition-timing-function: var(--motion-ease-enter);
+  }
+
+  /* ===== 通用统一动效原语（独立 scrim 兄弟层 + GPU transform / opacity） ===== */
+  .budu-motion-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    overflow: hidden;
+    overscroll-behavior: none;
+    touch-action: none;
+    background: transparent;
+  }
+
+  .budu-motion-backdrop[data-state='closing'] {
+    pointer-events: none;
+  }
+
+  .budu-motion-scrim {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    pointer-events: auto;
+    background: var(--motion-scrim-bg);
+    -webkit-backdrop-filter: blur(var(--motion-scrim-blur)) saturate(var(--motion-scrim-sat));
+    backdrop-filter: blur(var(--motion-scrim-blur)) saturate(var(--motion-scrim-sat));
+    transition: opacity var(--motion-scrim-in) var(--motion-ease-enter);
+  }
+
+  .budu-motion-backdrop[data-state='entering'] > .budu-motion-scrim,
+  .budu-motion-scrim[data-state='entering'] {
+    opacity: 0;
+  }
+
+  .budu-motion-backdrop[data-state='open'] > .budu-motion-scrim,
+  .budu-motion-scrim[data-state='open'] {
+    opacity: 1;
+  }
+
+  .budu-motion-backdrop[data-state='closing'] > .budu-motion-scrim,
+  .budu-motion-scrim[data-state='closing'] {
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--motion-scrim-out) var(--motion-ease-exit);
+  }
+
+  .budu-sidebar-scrim {
+    transition-duration: 280ms;
+  }
+
+  .budu-sidebar-scrim[data-state='closing'] {
+    transition-duration: 200ms;
+  }
+
+  .budu-motion-sheet {
+    position: relative;
+    z-index: 1;
+    will-change: transform, opacity;
+  }
+
+  .budu-motion-sheet[data-state='entering'] {
+    opacity: 0;
+    transform: translate3d(0, 28px, 0) scale(0.96);
+  }
+
+  .budu-motion-sheet[data-state='open'] {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+    transition:
+      transform var(--motion-sheet-in) var(--motion-ease-enter),
+      opacity var(--motion-sheet-fade-in) var(--motion-ease-enter);
+  }
+
+  .budu-motion-sheet[data-state='closing'] {
+    opacity: 0;
+    transform: translate3d(0, 28px, 0) scale(0.96);
+    pointer-events: none;
+    transition:
+      transform var(--motion-sheet-out) var(--motion-ease-exit),
+      opacity var(--motion-sheet-fade-out) var(--motion-ease-exit);
+  }
+
+  .budu-motion-modal {
+    position: relative;
+    z-index: 1;
+    will-change: transform, opacity;
+  }
+
+  .budu-motion-modal[data-state='entering'] {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale(0.96);
+  }
+
+  .budu-motion-modal[data-state='open'] {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+    transition:
+      transform var(--motion-modal-in) var(--motion-ease-enter),
+      opacity var(--motion-modal-fade-in) var(--motion-ease-enter);
+  }
+
+  .budu-motion-modal[data-state='closing'] {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale(0.96);
+    pointer-events: none;
+    transition:
+      transform var(--motion-modal-out) var(--motion-ease-exit),
+      opacity var(--motion-modal-fade-out) var(--motion-ease-exit);
+  }
+
+  .budu-motion-popover {
+    will-change: transform, opacity;
+  }
+
+  .budu-motion-popover[data-state='entering'] {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+
+  .budu-motion-popover[data-state='open'] {
+    opacity: 1;
+    transform: scale(1);
+    transition:
+      transform var(--motion-popover-in) var(--motion-ease-enter),
+      opacity var(--motion-popover-in) var(--motion-ease-enter);
+  }
+
+  .budu-motion-popover[data-state='closing'] {
+    opacity: 0;
+    transform: scale(0.96);
+    pointer-events: none;
+    transition:
+      transform var(--motion-popover-out) var(--motion-ease-exit),
+      opacity var(--motion-popover-out) var(--motion-ease-exit);
+  }
+
+  .budu-motion-toast {
+    will-change: transform, opacity;
+  }
+
+  .budu-motion-toast[data-state='entering'] {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale(0.97);
+  }
+
+  .budu-motion-toast[data-state='open'] {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+    transition:
+      transform var(--motion-toast-in) var(--motion-ease-enter),
+      opacity var(--motion-toast-in) var(--motion-ease-enter);
+  }
+
+  .budu-motion-toast[data-state='closing'] {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.97);
+    pointer-events: none;
+    transition:
+      transform var(--motion-toast-out) var(--motion-ease-exit),
+      opacity var(--motion-toast-out) var(--motion-ease-exit);
   }
 
   /* ===== 柚白 · 非全屏毛玻璃悬浮大窗 ===== */
@@ -460,10 +677,10 @@
     inset: 0;
     z-index: 0;
     pointer-events: auto;
-    background: rgba(18, 22, 28, 0.18);
-    -webkit-backdrop-filter: blur(14px) saturate(135%);
-    backdrop-filter: blur(14px) saturate(135%);
-    transition: opacity 320ms cubic-bezier(0.22, 1, 0.36, 1);
+    background: var(--motion-scrim-bg);
+    -webkit-backdrop-filter: blur(var(--motion-scrim-blur)) saturate(var(--motion-scrim-sat));
+    backdrop-filter: blur(var(--motion-scrim-blur)) saturate(var(--motion-scrim-sat));
+    transition: opacity var(--motion-scrim-in) var(--motion-ease-enter);
   }
 
   .youbai-backdrop[data-state='entering'] .youbai-backdrop__scrim {
@@ -481,7 +698,7 @@
   .youbai-backdrop[data-state='closing'] .youbai-backdrop__scrim {
     opacity: 0;
     pointer-events: none;
-    transition: opacity 220ms cubic-bezier(0.4, 0, 1, 1);
+    transition: opacity var(--motion-scrim-out) var(--motion-ease-exit);
   }
 
   .youbai-window {
@@ -515,21 +732,22 @@
     opacity: 1;
     transform: translate3d(0, 0, 0) scale(1);
     transition:
-      transform 340ms cubic-bezier(0.22, 1, 0.36, 1),
-      opacity 280ms cubic-bezier(0.22, 1, 0.36, 1);
+      transform var(--motion-sheet-in) var(--motion-ease-enter),
+      opacity var(--motion-sheet-fade-in) var(--motion-ease-enter);
   }
 
   .youbai-window[data-state='closing'] {
     opacity: 0;
     transform: translate3d(0, 28px, 0) scale(0.94);
+    pointer-events: none;
     transition:
-      transform 220ms cubic-bezier(0.4, 0, 1, 1),
-      opacity 200ms cubic-bezier(0.4, 0, 1, 1);
+      transform var(--motion-sheet-out) var(--motion-ease-exit),
+      opacity var(--motion-sheet-fade-out) var(--motion-ease-exit);
   }
 
   .youbai-fab-transition {
     transition:
-      transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 240ms var(--motion-ease-enter),
       opacity 180ms ease;
   }
 
@@ -660,8 +878,9 @@
       background: rgba(255, 254, 251, 0.96);
     }
 
-    .youbai-backdrop__scrim {
-      background: rgba(18, 22, 28, 0.42);
+    .youbai-backdrop__scrim,
+    .budu-motion-scrim {
+      background: var(--motion-scrim-bg-fallback);
     }
 
     .youbai-window {
@@ -678,8 +897,9 @@
       backdrop-filter: none;
     }
 
-    .youbai-backdrop__scrim {
-      background: rgba(18, 22, 28, 0.42);
+    .youbai-backdrop__scrim,
+    .budu-motion-scrim {
+      background: var(--motion-scrim-bg-fallback);
       -webkit-backdrop-filter: none;
       backdrop-filter: none;
     }
@@ -744,17 +964,6 @@
   input,
   textarea {
     user-select: text;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
   }
 }
 
@@ -845,6 +1054,7 @@
   place-items: center;
   padding: 20px;
   background: rgba(15, 23, 42, 0.35);
+  -webkit-backdrop-filter: blur(3px);
   backdrop-filter: blur(3px);
   transition: opacity 0.22s ease-out;
 }
@@ -1045,21 +1255,32 @@
   color: #334155;
 }
 
-/* 无障碍：减少动画用户不执行完整点头/缩放 */
+/* 无障碍：单一权威 prefers-reduced-motion 降级规则（禁用位移/缩放/漂浮/旋转） */
 @media (prefers-reduced-motion: reduce) {
-  .budu-capy,
-  .budu-capy--animating {
-    animation: none !important;
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
+  .budu-capy,
+  .budu-capy--animating,
   .budu-capy__eye-open,
   .budu-capy__eye-closed,
   .budu-capy__sleep-z,
-  .budu-capy__success-mark {
+  .budu-capy__success-mark,
+  .youbai-fab-float,
+  .youbai-orb-halo,
+  .youbai-orb-spin,
+  .youbai-drawer-orb-halo,
+  .youbai-drawer-orb-spin {
     animation: none !important;
+    transform: none !important;
   }
   .budu-capy__eye-open {
     opacity: 0 !important;
-    transform: none !important;
   }
   .budu-capy__eye-closed {
     opacity: 1 !important;
@@ -1071,15 +1292,15 @@
     transition: none !important;
   }
   .youbai-window[data-state='entering'],
-  .youbai-window[data-state='closing'] {
-    transform: none !important;
-  }
-  .youbai-fab-float,
-  .youbai-orb-halo,
-  .youbai-orb-spin,
-  .youbai-drawer-orb-halo,
-  .youbai-drawer-orb-spin {
-    animation: none !important;
+  .youbai-window[data-state='closing'],
+  .budu-motion-sheet[data-state='entering'],
+  .budu-motion-sheet[data-state='closing'],
+  .budu-motion-modal[data-state='entering'],
+  .budu-motion-modal[data-state='closing'],
+  .budu-motion-popover[data-state='entering'],
+  .budu-motion-popover[data-state='closing'],
+  .budu-motion-toast[data-state='entering'],
+  .budu-motion-toast[data-state='closing'] {
     transform: none !important;
   }
 }

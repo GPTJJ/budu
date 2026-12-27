@@ -38,8 +38,9 @@ export default function SweetCardDelivery({ delivery, onClose, onCopy, onRevoke,
     finally { setBusy(false) }
   }
   const button = 'min-h-11 rounded-xl border border-budu-200 px-3 py-2 font-bold text-budu-600 disabled:opacity-50'
-  return <div className="fixed inset-0 z-[130] flex items-end bg-slate-950/70 backdrop-blur-sm sm:items-center sm:justify-center sm:p-6" role="dialog" aria-modal="true" aria-label="电子卡交付">
-    <div className="max-h-[94dvh] w-full overflow-y-auto rounded-t-[30px] bg-white p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] shadow-2xl sm:max-w-xl sm:rounded-[30px]">
+  return <div data-budu-overlay-root data-state="open" className="budu-overlay-viewport budu-motion-backdrop z-[130] flex items-end sm:items-center sm:justify-center sm:p-6" role="dialog" aria-modal="true" aria-label="电子卡交付">
+    <div aria-hidden="true" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={onClose} />
+    <div data-state="open" className="budu-motion-sheet max-h-[94dvh] w-full overflow-y-auto rounded-t-[30px] bg-white p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] shadow-2xl sm:max-w-xl sm:rounded-[30px]">
       <div className="flex items-start justify-between gap-3"><h2 className="text-xl font-black">{delivery.claimAsset.carrierType === 'ELECTRONIC' ? '电子卡已生成' : '实体卡领取二维码已生成'}</h2><button className={button} onClick={onClose}>关闭</button></div>
       <p className="mt-4 rounded-2xl bg-amber-50 p-4 text-sm leading-6 text-amber-900">管理员保存包包含电子卡图片和独立领取凭证，请妥善保管。向顾客交付时请分渠道发送；卡面领取码不能用于 POS 消费。</p>
       {preview && <div className="mt-4 overflow-auto rounded-2xl border border-rose-100" aria-label="电子卡图片"><img alt="微信扫码领取甜意卡卡面预览" src={preview} className={expanded ? 'max-w-none' : 'w-full'} style={expanded ? { width: '150%' } : undefined} /></div>}

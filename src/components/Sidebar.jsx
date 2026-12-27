@@ -95,7 +95,9 @@ export default function Sidebar({ open, onClose, view, onNavigate, user, onUserC
   return (
     <aside
       data-pull-to-refresh-ignore="true"
-      className={`fixed inset-y-0 left-0 z-50 flex w-64 shrink-0 flex-col border-r border-slate-200/70 bg-surface/95 backdrop-blur-xl transition-transform duration-300 lg:sticky lg:top-0 lg:z-30 lg:h-screen lg:translate-x-0 lg:bg-surface ${
+      data-open={open ? 'true' : 'false'}
+      data-testid="mobile-sidebar-drawer"
+      className={`budu-sidebar-drawer fixed inset-y-0 left-0 z-50 flex w-64 shrink-0 flex-col border-r border-slate-200/70 bg-surface/95 backdrop-blur-xl lg:sticky lg:top-0 lg:z-30 lg:h-screen lg:translate-x-0 lg:bg-surface ${
         open ? 'translate-x-0' : '-translate-x-full'
       }`}
       style={{ paddingTop: 'env(safe-area-inset-top)', paddingBottom: 'env(safe-area-inset-bottom)' }}

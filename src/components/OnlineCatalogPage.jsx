@@ -67,8 +67,9 @@ function MediaThumb({ src, alt = '', className = 'h-14 w-14', rounded = 'rounded
 
 function Modal({ title, children, onClose, wide = false }) {
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-slate-900/40 px-3 py-8">
-      <div className={`w-full ${wide ? 'max-w-4xl' : 'max-w-xl'} rounded-2xl bg-white shadow-xl`}>
+    <div data-budu-overlay-root data-state="open" className="budu-overlay-viewport budu-motion-backdrop z-50 flex items-start justify-center overflow-y-auto px-3 py-8" role="dialog" aria-modal="true" aria-label={title}>
+      <div aria-hidden="true" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={onClose} />
+      <div data-state="open" className={`budu-motion-modal w-full ${wide ? 'max-w-4xl' : 'max-w-xl'} rounded-2xl bg-white shadow-xl`}>
         <div className="flex items-center justify-between border-b border-slate-100 px-5 py-3">
           <h2 className="text-base font-semibold text-slate-800">{title}</h2>
           <button type="button" className="rounded-lg px-2 py-1 text-sm text-slate-400 hover:bg-slate-100" onClick={onClose}>关闭</button>

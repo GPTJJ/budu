@@ -10,6 +10,7 @@ import { isValidAlipayAuthCode, isValidWechatAuthCode } from '../utils/cameraSca
 import OrderRecordsPage from './OrderRecordsPage'
 import useSwipeBack from '../hooks/useSwipeBack'
 import usePosOffer from '../hooks/usePosOffer'
+import { OverlayScrim, useOverlayPresence } from './overlay/OverlayPrimitives'
 import PosOfferPanel from './PosOfferPanel'
 import BuduWordmark from './brand/BuduWordmark'
 import { hasExternalOrderCreate, hasExternalSettlementConfirm } from '../../shared/accountPermissions'
@@ -89,6 +90,7 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
   const [sweetCardPreview, setSweetCardPreview] = useState(null)
   const [sweetCardToken, setSweetCardToken] = useState('')
   const [cartOpen, setCartOpen] = useState(false)
+  const { rendered: cartRendered, dataState: cartState } = useOverlayPresence(cartOpen, 220)
   const [platformCheckout, setPlatformCheckout] = useState(null)
   const [showOrders, setShowOrders] = useState(false)
   const [resumedSession, setResumedSession] = useState(null)
@@ -878,8 +880,16 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
           </div>
         </div>
         {cashConfirm && (
-          <div className="fixed inset-0 z-[110] grid place-items-center bg-slate-950/60 p-6 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="现金收款确认">
-            <div className="w-full max-w-sm rounded-3xl bg-white p-7 text-center shadow-2xl">
+          <div
+            data-budu-overlay-root
+            data-state="open"
+            className="budu-overlay-viewport budu-motion-backdrop z-[110] grid place-items-center p-6"
+            role="dialog"
+            aria-modal="true"
+            aria-label="现金收款确认"
+          >
+            <OverlayScrim state="open" onClick={() => setCashConfirm(false)} />
+            <div data-state="open" className="budu-motion-modal w-full max-w-sm rounded-3xl bg-white p-7 text-center shadow-2xl">
               <div className="mx-auto grid h-14 w-14 place-items-center rounded-full bg-amber-100"><Banknote className="h-7 w-7 text-amber-600" /></div>
               <h3 className="mt-4 text-xl font-black text-slate-900">现金收款确认</h3>
               <p className="mt-2 text-sm text-slate-500">请当面确认已收到顾客现金</p>
@@ -904,7 +914,19 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
             )}
           </>
         )}
-        {sweetCardPreview && <div className="fixed inset-0 z-[125] grid place-items-center bg-slate-950/60 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="甜意卡核销确认"><div className="w-full max-w-md rounded-[28px] bg-white p-6 shadow-2xl" style={{ paddingBottom: 'max(24px, env(safe-area-inset-bottom))' }}><p className="text-xs font-black tracking-[0.16em] text-budu-500">A LITTLE SWEETNESS.</p><h3 className="mt-2 text-2xl font-black text-slate-900">确认甜意卡核销</h3><div className="mt-5 space-y-3 rounded-2xl bg-slate-50 p-4 text-sm"><p className="flex justify-between"><span className="text-slate-400">卡号</span><strong>{sweetCardPreview.publicCardNo}</strong></p><p className="flex justify-between"><span className="text-slate-400">当前余额</span><strong>{formatCents(sweetCardPreview.balanceCents)}</strong></p><p className="flex justify-between"><span className="text-slate-400">本单可用商品</span><strong>{formatCents(sweetCardPreview.eligibleSubtotalCents)}</strong></p><p className="flex justify-between"><span className="text-slate-400">不可用商品</span><strong>{formatCents(sweetCardPreview.ineligibleSubtotalCents)}</strong></p><p className="flex justify-between border-t pt-3"><span className="font-bold text-slate-700">本次抵扣</span><strong className="text-lg text-budu-600">{formatCents(sweetCardPreview.maximumRedeemableCents)}</strong></p></div><div className="mt-5 grid grid-cols-2 gap-3"><button onClick={() => { setSweetCardPreview(null); setSweetCardToken('') }} className="rounded-xl border border-slate-200 py-3 font-bold text-slate-500">取消</button><button disabled={paying === 'sweet-card' || sweetCardPreview.usable !== true || BigInt(sweetCardPreview.maximumRedeemableCents) <= 0n} onClick={confirmSweetCard} className="rounded-xl bg-budu-500 py-3 font-bold text-white disabled:opacity-40">确认抵扣</button></div></div></div>}
+        {sweetCardPreview && (
+          <div
+            data-budu-overlay-root
+            data-state="open"
+            className="budu-overlay-viewport budu-motion-backdrop z-[125] grid place-items-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="甜意卡核销确认"
+          >
+            <OverlayScrim state="open" onClick={() => { setSweetCardPreview(null); setSweetCardToken('') }} />
+            <div data-state="open" className="budu-motion-modal w-full max-w-md rounded-[28px] bg-white p-6 shadow-2xl" style={{ paddingBottom: 'max(24px, env(safe-area-inset-bottom))' }}><p className="text-xs font-black tracking-[0.16em] text-budu-500">A LITTLE SWEETNESS.</p><h3 className="mt-2 text-2xl font-black text-slate-900">确认甜意卡核销</h3><div className="mt-5 space-y-3 rounded-2xl bg-slate-50 p-4 text-sm"><p className="flex justify-between"><span className="text-slate-400">卡号</span><strong>{sweetCardPreview.publicCardNo}</strong></p><p className="flex justify-between"><span className="text-slate-400">当前余额</span><strong>{formatCents(sweetCardPreview.balanceCents)}</strong></p><p className="flex justify-between"><span className="text-slate-400">本单可用商品</span><strong>{formatCents(sweetCardPreview.eligibleSubtotalCents)}</strong></p><p className="flex justify-between"><span className="text-slate-400">不可用商品</span><strong>{formatCents(sweetCardPreview.ineligibleSubtotalCents)}</strong></p><p className="flex justify-between border-t pt-3"><span className="font-bold text-slate-700">本次抵扣</span><strong className="text-lg text-budu-600">{formatCents(sweetCardPreview.maximumRedeemableCents)}</strong></p></div><div className="mt-5 grid grid-cols-2 gap-3"><button onClick={() => { setSweetCardPreview(null); setSweetCardToken('') }} className="rounded-xl border border-slate-200 py-3 font-bold text-slate-500">取消</button><button disabled={paying === 'sweet-card' || sweetCardPreview.usable !== true || BigInt(sweetCardPreview.maximumRedeemableCents) <= 0n} onClick={confirmSweetCard} className="rounded-xl bg-budu-500 py-3 font-bold text-white disabled:opacity-40">确认抵扣</button></div></div>
+          </div>
+        )}
       </>
     )
   }
@@ -1068,10 +1090,18 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
         </div>
       </div>}
 
-      {!isDesktop && cartOpen && (
-        <div className="fixed inset-0 z-[90]" role="dialog" aria-modal="true" aria-label="购物车">
-          <div className="budu-overlay-backdrop absolute inset-0 bg-slate-900/40 backdrop-blur-sm" onClick={closeCartPanel} />
-          <div className="absolute inset-x-0 bottom-0 flex max-h-[85dvh] flex-col rounded-t-3xl bg-white shadow-2xl" style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}>
+      {!isDesktop && cartRendered && (
+        <div
+          data-budu-overlay-root
+          data-state={cartState}
+          data-testid="pos-cart-sheet"
+          className="budu-overlay-viewport budu-motion-backdrop z-[90] flex items-end"
+          role="dialog"
+          aria-modal="true"
+          aria-label="购物车"
+        >
+          <OverlayScrim state={cartState} onClick={closeCartPanel} />
+          <div data-state={cartState} className="budu-motion-sheet relative flex max-h-[85dvh] w-full flex-col rounded-t-3xl bg-white shadow-2xl" style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}>
             <div className="budu-overlay-header flex shrink-0 items-center border-b border-slate-100 px-5 py-4">
               <ShoppingCart className="h-5 w-5 text-budu-600" />
               <h2 className="ml-2 font-bold">当前订单</h2>
@@ -1101,8 +1131,16 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
       )}
 
       {platformCheckout && (
-        <div className="budu-overlay-viewport fixed inset-0 z-[110] flex items-end justify-center bg-slate-950/60 p-0 backdrop-blur-sm sm:items-center sm:p-5" role="dialog" aria-modal="true" aria-label="平台订单">
-          <div className="budu-overlay-panel flex max-h-[92dvh] w-full max-w-md flex-col overflow-hidden rounded-t-3xl bg-white shadow-2xl sm:rounded-3xl">
+        <div
+          data-budu-overlay-root
+          data-state="open"
+          className="budu-overlay-viewport budu-motion-backdrop z-[110] flex items-end justify-center p-0 sm:items-center sm:p-5"
+          role="dialog"
+          aria-modal="true"
+          aria-label="平台订单"
+        >
+          <OverlayScrim state="open" onClick={() => !submitting && setPlatformCheckout(null)} />
+          <div data-state="open" className="budu-overlay-panel budu-motion-modal flex max-h-[92dvh] w-full max-w-md flex-col overflow-hidden rounded-t-3xl bg-white shadow-2xl sm:rounded-3xl">
             <div className="budu-overlay-header flex items-center border-b border-slate-100 px-5 py-4">
               <div className="min-w-0">
                 <h2 className="font-black text-slate-900">{platformCheckout.source ? `记录${orderSourceLabel(platformCheckout.source)}订单` : '平台订单'}</h2>
@@ -1144,9 +1182,16 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
       )}
 
       {variantGroup && (
-        <div className="fixed inset-0 z-[95]" role="dialog" aria-modal="true" aria-label={`选择${variantGroup.group.name}款式`}>
-          <div className="budu-overlay-backdrop absolute inset-0 bg-slate-900/45 backdrop-blur-sm" onClick={() => setVariantGroup(null)} />
-          <div className={`${isDesktop ? 'absolute left-1/2 top-1/2 max-h-[80dvh] max-w-lg -translate-x-1/2 -translate-y-1/2 rounded-3xl' : 'absolute inset-x-0 bottom-0 max-h-[82dvh] rounded-t-3xl'} flex w-full flex-col overflow-hidden bg-white shadow-2xl`} style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}>
+        <div
+          data-budu-overlay-root
+          data-state="open"
+          className={`budu-overlay-viewport budu-motion-backdrop z-[95] flex ${isDesktop ? 'items-center justify-center p-4' : 'items-end'}`}
+          role="dialog"
+          aria-modal="true"
+          aria-label={`选择${variantGroup.group.name}款式`}
+        >
+          <OverlayScrim state="open" onClick={() => setVariantGroup(null)} />
+          <div data-state="open" className={`budu-motion-sheet ${isDesktop ? 'max-h-[80dvh] max-w-lg rounded-3xl' : 'max-h-[82dvh] rounded-t-3xl'} relative flex w-full flex-col overflow-hidden bg-white shadow-2xl`} style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}>
             <div className="flex shrink-0 items-center border-b border-slate-100 px-5 py-4"><div className="min-w-0"><h2 className="truncate font-bold text-ink">{variantGroup.group.name}</h2><p className="mt-0.5 text-xs text-ink-secondary">选择款式</p></div><button onClick={() => setVariantGroup(null)} className="ml-auto grid h-11 w-11 shrink-0 place-items-center rounded-xl text-ink-secondary hover:bg-slate-100" aria-label="关闭款式选择"><X className="h-5 w-5" /></button></div>
             <div className="budu-overlay-scroll space-y-2 p-4">
               {variantGroup.members.map((member) => {
@@ -1160,8 +1205,16 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
 
       {/* Balls 礼盒搭配面板（点单/支付任意阶段可用） */}
       {comboProduct && (
-        <div className="fixed inset-0 z-[105] flex items-end justify-center bg-slate-950/60 p-0 backdrop-blur-sm sm:items-center sm:p-6" role="dialog" aria-modal="true" aria-label="Balls 礼盒搭配">
-          <div className="max-h-[92dvh] w-full max-w-md overflow-y-auto rounded-t-3xl bg-white p-6 shadow-2xl sm:rounded-3xl">
+        <div
+          data-budu-overlay-root
+          data-state="open"
+          className="budu-overlay-viewport budu-motion-backdrop z-[105] flex items-end justify-center p-0 sm:items-center sm:p-6"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Balls 礼盒搭配"
+        >
+          <OverlayScrim state="open" onClick={() => setComboProduct(null)} />
+          <div data-state="open" className="budu-motion-sheet relative max-h-[92dvh] w-full max-w-md overflow-y-auto rounded-t-3xl bg-white p-6 shadow-2xl sm:rounded-3xl">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h3 className="text-lg font-black text-slate-900">Balls-礼盒 · 自由搭配</h3>

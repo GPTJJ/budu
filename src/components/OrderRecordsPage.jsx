@@ -3,6 +3,7 @@ import { AlertTriangle, ArrowLeft, BadgePercent, Ban, Banknote, Download, FileSp
 import * as XLSX from 'xlsx'
 import { api } from '../utils/api'
 import OrderDetailSheet from './OrderDetailSheet'
+import { OverlayScrim } from './overlay/OverlayPrimitives'
 import useStoreDirectory from '../hooks/useStoreDirectory'
 import { centsToYuan, createCheckoutKey, formatCents } from '../utils/pos'
 import {
@@ -507,8 +508,16 @@ export default function OrderRecordsPage({ user, onBack, onPay }) {
       </section>
 
       {refundOrder && (
-        <div className="budu-overlay-viewport fixed inset-0 z-[95] grid place-items-center bg-slate-900/45 p-0 backdrop-blur-sm sm:p-4" role="dialog" aria-modal="true" aria-label={isExternalOrder(refundOrder) ? '记录平台退款' : '订单退款'}>
-          <div className="budu-overlay-panel flex h-full min-h-0 w-full max-w-xl flex-col overflow-hidden bg-white shadow-2xl sm:my-6 sm:h-auto sm:max-h-[calc(100dvh-3rem)] sm:rounded-3xl">
+        <div
+          data-budu-overlay-root
+          data-state="open"
+          className="budu-overlay-viewport budu-motion-backdrop z-[95] grid place-items-center p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={isExternalOrder(refundOrder) ? '记录平台退款' : '订单退款'}
+        >
+          <OverlayScrim state="open" onClick={closeRefund} />
+          <div data-state="open" className="budu-overlay-panel budu-motion-modal flex h-full min-h-0 w-full max-w-xl flex-col overflow-hidden bg-white shadow-2xl sm:my-6 sm:h-auto sm:max-h-[calc(100dvh-3rem)] sm:rounded-3xl">
             <div className="budu-overlay-header flex items-center border-b border-slate-100 bg-white px-4 py-4 sm:px-6">
               <div>
                 <h3 className="text-lg font-bold text-slate-900">{isExternalOrder(refundOrder) ? '记录平台退款' : '订单退款'}</h3>
@@ -582,7 +591,7 @@ export default function OrderRecordsPage({ user, onBack, onPay }) {
 
               {error && <div className="mt-4 rounded-xl bg-rose-50 px-4 py-3 text-sm text-rose-600">{error}</div>}
 
-              <div className="sticky bottom-0 -mx-4 mt-6 grid grid-cols-2 gap-3 border-t border-slate-100 bg-white/95 px-4 pb-[max(0px,env(safe-area-inset-bottom))] pt-4 backdrop-blur sm:-mx-6 sm:flex sm:justify-end sm:px-6">
+              <div className="sticky bottom-0 -mx-4 mt-6 grid grid-cols-2 gap-3 border-t border-slate-100 bg-white px-4 pb-[max(0px,env(safe-area-inset-bottom))] pt-4 sm:-mx-6 sm:flex sm:justify-end sm:px-6">
                 <button onClick={closeRefund} disabled={refunding} className={`${actionButtonClass} border border-slate-200 text-slate-600`}>取消</button>
                 <button onClick={submitRefund} disabled={refunding || (refundMode === 'partial' && partialTotal <= 0n)} className={`${actionButtonClass} ${isExternalOrder(refundOrder) ? 'bg-violet-600 shadow-violet-100' : 'bg-budu-500 shadow-budu-100'} text-white shadow-sm`}>{refunding ? (isExternalOrder(refundOrder) ? '记录中…' : '退款中…') : (isExternalOrder(refundOrder) ? '确认记录' : '确认退款')}</button>
               </div>
@@ -592,8 +601,16 @@ export default function OrderRecordsPage({ user, onBack, onPay }) {
       )}
 
       {cancelOrder && (
-        <div className="budu-overlay-viewport fixed inset-0 z-[110] grid place-items-center bg-slate-950/60 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="作废订单确认">
-          <div className="budu-overlay-scroll w-full max-w-md rounded-3xl bg-white shadow-2xl">
+        <div
+          data-budu-overlay-root
+          data-state="open"
+          className="budu-overlay-viewport budu-motion-backdrop z-[110] grid place-items-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="作废订单确认"
+        >
+          <OverlayScrim state="open" onClick={closeCancelConfirm} />
+          <div data-state="open" className="budu-overlay-scroll budu-motion-modal w-full max-w-md rounded-3xl bg-white shadow-2xl">
             <div className="p-5 sm:p-6">
               <div className="flex items-start gap-4">
                 <div className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-rose-100"><Ban className="h-6 w-6 text-rose-600" /></div>
@@ -631,8 +648,16 @@ export default function OrderRecordsPage({ user, onBack, onPay }) {
       )}
 
       {deleteOrder && (
-        <div className="budu-overlay-viewport fixed inset-0 z-[110] grid place-items-center bg-slate-950/60 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="删除订单确认">
-          <div className="budu-overlay-scroll w-full max-w-md rounded-3xl bg-white shadow-2xl">
+        <div
+          data-budu-overlay-root
+          data-state="open"
+          className="budu-overlay-viewport budu-motion-backdrop z-[110] grid place-items-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="删除订单确认"
+        >
+          <OverlayScrim state="open" onClick={closeDeleteConfirm} />
+          <div data-state="open" className="budu-overlay-scroll budu-motion-modal w-full max-w-md rounded-3xl bg-white shadow-2xl">
             <div className="p-5 sm:p-6">
               <div className="flex items-start gap-4">
                 <div className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-rose-100"><AlertTriangle className="h-6 w-6 text-rose-600" /></div>

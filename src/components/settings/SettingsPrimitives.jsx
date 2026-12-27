@@ -84,8 +84,9 @@ export function SettingsDetailPage({ title, subtitle, onBack, children, actions 
 export function SettingsConfirmDialog({ open, title, description, busy, onCancel, onConfirm }) {
   if (!open) return null
   return createPortal(
-    <OverlayViewport className="fixed inset-0 z-[240] flex items-end justify-center bg-slate-950/35 backdrop-blur-[2px] sm:items-center sm:p-4">
-      <OverlayPanel as="section" role="dialog" aria-modal="true" aria-labelledby="settings-confirm-title" className="flex max-h-[min(92dvh,34rem)] w-full flex-col overflow-hidden rounded-t-[28px] bg-white shadow-2xl sm:max-w-md sm:rounded-[24px]">
+    <OverlayViewport data-state="open" className="budu-motion-backdrop z-[240] flex items-end justify-center sm:items-center sm:p-4">
+      <div aria-hidden="true" data-state="open" className="budu-overlay-backdrop budu-motion-scrim" onClick={() => !busy && onCancel?.()} />
+      <OverlayPanel as="section" role="dialog" aria-modal="true" aria-labelledby="settings-confirm-title" data-state="open" className="budu-motion-sheet flex max-h-[min(92dvh,34rem)] w-full flex-col overflow-hidden rounded-t-[28px] bg-white shadow-2xl sm:max-w-md sm:rounded-[24px]">
         <OverlayHeader className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
           <h3 id="settings-confirm-title" className="text-base font-bold text-slate-900">{title}</h3>
           <button type="button" aria-label="关闭" disabled={busy} onClick={onCancel} className="grid h-10 w-10 place-items-center rounded-full bg-slate-100 text-slate-500 disabled:opacity-40">
