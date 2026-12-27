@@ -379,6 +379,13 @@ test('390×844 WebKit 右下角悬浮卡皮巴拉按钮无白边、不遮挡底�
     ]
     const centerPixel = px(Math.floor(canvas.width / 2), Math.floor(canvas.height / 2))
 
+    const imgStyle = getComputedStyle(imgEl)
+    const allPixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data
+    let lowAlphaPixels = 0
+    for (let i = 3; i < allPixels.length; i += 4) {
+      if (allPixels[i] >= 1 && allPixels[i] <= 23) lowAlphaPixels += 1
+    }
+
     return {
       fabWidth: Number(fabRect.width.toFixed(2)),
       fabHeight: Number(fabRect.height.toFixed(2)),
@@ -392,6 +399,13 @@ test('390×844 WebKit 右下角悬浮卡皮巴拉按钮无白边、不遮挡底�
       gapAboveNav: Number((navRect.top - fabRect.bottom).toFixed(2)),
       fabBg: fabStyle.backgroundColor,
       fabBorderWidth: fabStyle.borderTopWidth,
+      fabBoxShadow: fabStyle.boxShadow,
+      fabOutlineStyle: fabStyle.outlineStyle,
+      fabFilter: fabStyle.filter,
+      fabBackdropFilter: fabStyle.backdropFilter || fabStyle.webkitBackdropFilter,
+      imgFilter: imgStyle.filter,
+      imgBoxShadow: imgStyle.boxShadow,
+      lowAlphaPixels,
       userSelect: fabStyle.userSelect || fabStyle.webkitUserSelect,
       cornersAlpha,
       centerPixel,
@@ -407,8 +421,15 @@ test('390×844 WebKit 右下角悬浮卡皮巴拉按钮无白边、不遮挡底�
   expect(metrics.naturalWidth).toBeGreaterThan(0)
   expect(metrics.cornersAlpha).toEqual([0, 0, 0, 0])
   expect(metrics.centerPixel).toEqual([135, 209, 230, 255])
+  expect(metrics.lowAlphaPixels).toBe(0)
   expect(metrics.fabBg).toBe('rgba(0, 0, 0, 0)')
   expect(metrics.fabBorderWidth).toBe('0px')
+  expect(metrics.fabBoxShadow).toBe('none')
+  expect(metrics.fabOutlineStyle).toBe('none')
+  expect(metrics.fabFilter).toBe('none')
+  expect(metrics.fabBackdropFilter).toBe('none')
+  expect(metrics.imgFilter).toBe('none')
+  expect(metrics.imgBoxShadow).toBe('none')
   expect(metrics.userSelect).toBe('none')
   expect(metrics.fabBottom).toBeLessThanOrEqual(metrics.navTop - 6)
   expect(metrics.fabRight).toBeLessThanOrEqual(390)
