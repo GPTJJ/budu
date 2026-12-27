@@ -614,3 +614,59 @@ test('POS 连点防选字、赠/删除间距热区及手机抽屉滚动隔离（
   await drawer.getByRole('button', { name: /^删除 / }).click()
   await expect(drawer.getByText('点击商品加入购物车', { exact: true })).toBeVisible()
 })
+
+for (const viewport of [{ width: 375, height: 812 }, { width: 390, height: 844 }]) {
+  test(`${viewport.width}px 手机端 POS 商品网格为 4 列方形缩略图且无溢出可加购`, async ({ page }) => {
+    await page.setViewportSize(viewport)
+    await page.goto(`/tests/pos-harness.html?user=mobile-4col-${viewport.width}`)
+    const grid = page.getByTestId('pos-product-grid')
+    await expect(grid).toBeVisible()
+    const metrics = await grid.evaluate((gridEl) => {
+      const cards = [...gridEl.querySelectorAll('[data-testid="pos-product-card"]')]
+      const first = cards[0]
+      const thumb = first.querySelector(':scope > div')
+      const nameEl = first.querySelector('[data-testid="pos-product-name"]')
+      const priceEl = first.querySelector('[data-testid="pos-product-price"]')
+      const cardRects = cards.slice(0, 5).map((c) => c.getBoundingClientRect().toJSON())
+      const thumbRect = thumb.getBoundingClientRect().toJSON()
+      const priceRect = priceEl.getBoundingClientRect().toJSON()
+      const firstStyle = getComputedStyle(first)
+      const nameStyle = getComputedStyle(nameEl)
+      const priceStyle = getComputedStyle(priceEl)
+      return {
+        columns: getComputedStyle(gridEl).gridTemplateColumns.trim().split(/\s+/).length,
+        cardCount: cards.length,
+        cardWidth: Number(cardRects[0].width.toFixed(2)),
+        cardHeight: Number(cardRects[0].height.toFixed(2)),
+        thumbWidth: Number(thumbRect.width.toFixed(2)),
+        thumbHeight: Number(thumbRect.height.toFixed(2)),
+        row1Ys: cardRects.slice(0, 4).map((r) => Math.round(r.y)),
+        card5Y: cardRects[4] ? Math.round(cardRects[4].y) : null,
+        card1Bottom: Math.round(cardRects[0].bottom),
+        nameFontSize: nameStyle.fontSize,
+        priceFontSize: priceStyle.fontSize,
+        priceHeight: Number(priceRect.height.toFixed(2)),
+        userSelect: firstStyle.userSelect || firstStyle.webkitUserSelect,
+        overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        maxRight: Number(Math.max(...cardRects.slice(0, 4).map((r) => r.right)).toFixed(2)),
+        unitHidden: [...first.querySelectorAll('span')].some((s) => s.textContent.startsWith('/') && getComputedStyle(s).display === 'none'),
+      }
+    })
+    console.log('[POS_MOBILE_METRICS]', JSON.stringify({ viewport: viewport.width, ...metrics }))
+    expect(metrics.columns).toBe(4)
+    expect(metrics.cardCount).toBeGreaterThanOrEqual(4)
+    expect(Math.max(...metrics.row1Ys) - Math.min(...metrics.row1Ys)).toBeLessThanOrEqual(1)
+    if (metrics.card5Y !== null) {
+      expect(metrics.card5Y).toBeGreaterThan(metrics.card1Bottom - 1)
+    }
+    expect(Math.abs(metrics.thumbWidth - metrics.thumbHeight)).toBeLessThanOrEqual(1.5)
+    expect(metrics.nameFontSize).toBe('11px')
+    expect(metrics.priceHeight).toBeLessThanOrEqual(22)
+    expect(metrics.userSelect).toBe('none')
+    expect(metrics.overflow).toBe(0)
+    expect(metrics.maxRight).toBeLessThanOrEqual(viewport.width + 1)
+
+    await grid.getByTestId('pos-product-card').first().click()
+    await expect(page.getByText('合计 · 1 件', { exact: true })).toBeVisible()
+  })
+}

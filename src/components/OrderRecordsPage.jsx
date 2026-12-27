@@ -466,19 +466,41 @@ export default function OrderRecordsPage({ user, onBack, onPay }) {
                 <tr className="block xl:table-row"><td colSpan="9" className="block px-5 py-14 text-center text-slate-400 xl:table-cell">正在加载订单…</td></tr>
               ) : rows.length === 0 ? (
                 <tr className="block xl:table-row"><td colSpan="9" className="block px-5 py-14 text-center text-slate-400 xl:table-cell"><ReceiptText className="mx-auto mb-2 h-8 w-8 text-slate-300" />暂无符合条件的订单</td></tr>
-              ) : rows.map((order) => (
-                <tr key={order.id} className="block overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm transition hover:border-budu-200 hover:shadow-md xl:table-row xl:rounded-none xl:border-0 xl:shadow-none xl:hover:bg-slate-50/70 xl:hover:shadow-none">
-                  <td className="block border-b border-slate-100 px-4 py-3.5 font-mono text-xs font-bold text-ink xl:table-cell xl:border-0 xl:px-5"><span className="mb-1 block font-sans text-[11px] font-semibold text-ink-secondary xl:hidden">订单号</span><span>{order.orderNo}</span><span className={`ml-2 inline-flex rounded-full px-2 py-0.5 font-sans text-[11px] font-bold ${isExternalOrder(order) ? 'bg-violet-50 text-violet-700' : 'bg-budusky-50 text-budusky-700'}`}>{orderSourceLabel(order.orderSource)}</span></td>
-                  <td className="block px-4 pt-3 text-xs text-slate-500 xl:table-cell xl:px-4 xl:py-3.5 xl:text-sm"><span className="mr-2 font-semibold text-slate-400 xl:hidden">下单</span>{localTime(order.createdAt)}</td>
-                  <td className="block px-4 pt-2 text-sm font-semibold text-slate-700 xl:table-cell xl:px-4 xl:py-3.5 xl:font-normal"><span className="mr-2 text-xs font-semibold text-slate-400 xl:hidden">门店</span>{order.storeName}</td>
+              ) : rows.map((order) => {
+                const orderItems = Array.isArray(order.items) ? order.items : []
+                const totalItemQty = orderItems.reduce((sum, item) => sum + Number(item.quantity || 0), 0)
+                const previewItems = orderItems.slice(0, 3)
+                return (
+                <tr key={order.id} className="grid grid-cols-[auto_minmax(0,1fr)_minmax(0,44%)] items-start overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm transition hover:border-budu-200 hover:shadow-md xl:table-row xl:rounded-none xl:border-0 xl:shadow-none xl:hover:bg-slate-50/70 xl:hover:shadow-none">
+                  <td className="col-span-3 row-start-1 block border-b border-slate-100 px-4 py-3.5 font-mono text-xs font-bold text-ink xl:table-cell xl:border-0 xl:px-5"><span className="mb-1 block font-sans text-[11px] font-semibold text-ink-secondary xl:hidden">订单号</span><span>{order.orderNo}</span><span className={`ml-2 inline-flex rounded-full px-2 py-0.5 font-sans text-[11px] font-bold ${isExternalOrder(order) ? 'bg-violet-50 text-violet-700' : 'bg-budusky-50 text-budusky-700'}`}>{orderSourceLabel(order.orderSource)}</span></td>
+                  <td className="col-span-2 col-start-1 row-start-2 block min-w-0 px-4 pt-3 text-[11px] text-slate-500 min-[390px]:text-xs xl:table-cell xl:px-4 xl:py-3.5 xl:text-sm"><span className="mr-2 font-semibold text-slate-400 xl:hidden">下单</span>{localTime(order.createdAt)}</td>
+                  <td className="col-span-2 col-start-1 row-start-3 block min-w-0 px-4 pt-2 text-sm font-semibold text-slate-700 xl:table-cell xl:px-4 xl:py-3.5 xl:font-normal"><span className="mr-2 text-xs font-semibold text-slate-400 xl:hidden">门店</span>{order.storeName}</td>
                   <td className="hidden px-4 py-3.5 text-slate-600 xl:table-cell">{order.cashierNameSnapshot}</td>
-                  <td className="hidden px-4 py-3.5 text-right text-slate-600 xl:table-cell">{order.items.reduce((sum, item) => sum + item.quantity, 0)} 件</td>
-                  <td className="block px-4 pt-3 text-2xl font-black tabular-nums text-slate-900 xl:table-cell xl:px-4 xl:py-3.5 xl:text-right xl:text-sm xl:font-semibold"><span className="mr-2 text-xs font-semibold text-slate-400 xl:hidden">应付</span>¥{Number(centsToYuan(order.payableAmount)).toFixed(2)}</td>
-                  <td className="inline-block px-4 pb-3 pt-2 xl:table-cell xl:px-4 xl:py-3.5">{isExternalOrder(order) ? <span className="rounded-full bg-violet-50 px-2.5 py-1 text-xs font-semibold text-violet-700">平台结算</span> : order.paymentMethod ? <span className="rounded-full bg-budu-50 px-2.5 py-1 text-xs font-semibold text-budu-600">{paymentLabels[order.paymentMethod] || order.paymentMethod}</span> : <span className="text-xs text-slate-400">未支付</span>}</td>
-                  <td className="inline-block px-0 pb-3 pt-2 xl:table-cell xl:px-4 xl:py-3.5"><span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${order.status === 'completed' ? 'bg-emerald-50 text-emerald-700' : order.status === 'cancelled' || order.status === 'refunded' ? 'bg-slate-100 text-ink-secondary' : 'bg-amber-50 text-amber-700'}`}>{statusLabels[order.status] || order.status}</span></td>
-                  <td className="block border-t border-slate-100 p-3 text-right xl:table-cell xl:border-0 xl:px-5 xl:py-3.5">{renderOrderActions(order, true)}</td>
+                  <td className="col-start-3 row-start-2 row-span-4 block min-w-0 self-stretch border-l border-slate-100 px-3 py-3 text-left xl:table-cell xl:border-0 xl:px-4 xl:py-3.5 xl:text-right xl:text-slate-600">
+                    <span className="hidden xl:inline">{totalItemQty} 件</span>
+                    <div data-testid="order-card-items-summary" className="flex h-full min-w-0 flex-col justify-between gap-1.5 xl:hidden">
+                      <div className="min-w-0 space-y-1">
+                        {previewItems.map((item, idx) => (
+                          <div key={item.id || `${order.id}-item-${idx}`} data-testid="order-card-item-line" className="flex min-w-0 items-baseline justify-between gap-1.5 text-xs leading-snug text-slate-700">
+                            <span className="min-w-0 flex-1 truncate font-medium" title={item.productNameSnapshot}>
+                              {item.productNameSnapshot}{item.isGift ? '（赠）' : ''}
+                            </span>
+                            <span className="shrink-0 font-semibold tabular-nums text-slate-500">×{item.quantity}</span>
+                          </div>
+                        ))}
+                      </div>
+                      <p data-testid="order-card-items-total" className="truncate text-[11px] font-semibold tabular-nums text-slate-400">
+                        {orderItems.length === 0 ? '暂无商品明细' : orderItems.length > 3 ? `共 ${totalItemQty} 件 · 等 ${orderItems.length} 项` : `共 ${totalItemQty} 件`}
+                      </p>
+                    </div>
+                  </td>
+                  <td className="col-span-2 col-start-1 row-start-4 block min-w-0 whitespace-nowrap px-4 pt-2.5 text-xl font-black tabular-nums text-slate-900 min-[390px]:text-2xl xl:table-cell xl:px-4 xl:py-3.5 xl:text-right xl:text-sm xl:font-semibold"><span className="mr-2 text-xs font-semibold text-slate-400 xl:hidden">应付</span>¥{Number(centsToYuan(order.payableAmount)).toFixed(2)}</td>
+                  <td className="col-start-1 row-start-5 block whitespace-nowrap pb-3 pl-4 pr-2 pt-2 xl:table-cell xl:px-4 xl:py-3.5">{isExternalOrder(order) ? <span className="rounded-full bg-violet-50 px-2.5 py-1 text-xs font-semibold text-violet-700">平台结算</span> : order.paymentMethod ? <span className="rounded-full bg-budu-50 px-2.5 py-1 text-xs font-semibold text-budu-600">{paymentLabels[order.paymentMethod] || order.paymentMethod}</span> : <span className="text-xs text-slate-400">未支付</span>}</td>
+                  <td className="col-start-2 row-start-5 block whitespace-nowrap pb-3 pl-0 pr-2 pt-2 xl:table-cell xl:px-4 xl:py-3.5"><span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${order.status === 'completed' ? 'bg-emerald-50 text-emerald-700' : order.status === 'cancelled' || order.status === 'refunded' ? 'bg-slate-100 text-ink-secondary' : 'bg-amber-50 text-amber-700'}`}>{statusLabels[order.status] || order.status}</span></td>
+                  <td className="col-span-3 row-start-6 block border-t border-slate-100 p-3 text-right xl:table-cell xl:border-0 xl:px-5 xl:py-3.5">{renderOrderActions(order, true)}</td>
                 </tr>
-              ))}
+                )
+              })}
             </tbody>
           </table>
         </div>

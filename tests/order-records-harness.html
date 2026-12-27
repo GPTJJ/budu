@@ -63,6 +63,22 @@
       orders[1].status = 'failed'
       orders[1].paymentStatus = 'failed'
     }
+    if (testParams.get('richItems') === '1') {
+      orders.push({
+        id: 'order-rich', orderNo: 'POS-TEST-ORDER-RICH', storeId: 'store-1', storeName: '太古坊',
+        cashierId: 'user-1', cashierNameSnapshot: '测试收银员', subtotal: '36800', discountAmount: '0', payableAmount: '36800',
+        status: 'completed', paymentStatus: 'paid', paymentMethod: 'cash', paymentMode: 'cash',
+        createdAt: '2026-08-11T07:00:00.000Z', updatedAt: '2026-08-11T07:00:00.000Z', completedAt: '2026-08-11T07:00:05.000Z',
+        payments: [{ id: 'pay-rich', paymentNo: 'PAY-TEST-RICH', channel: 'cash', amount: '36800', status: 'success', paidAt: '2026-08-11T07:00:05.000Z', createdAt: '2026-08-11T07:00:00.000Z' }],
+        refunds: [],
+        items: [
+          { id: 'oi-rich-1', productId: 'p-rich-1', productNameSnapshot: '超长商品名法式焦糖海盐榛果巧克力礼盒装', skuSnapshot: 'BUDU-R1', unitPrice: '15900', quantity: 1, lineAmount: '15900' },
+          { id: 'oi-rich-2', productId: 'p-rich-2', productNameSnapshot: '冰淇淋-双球', skuSnapshot: 'BUDU-R2', unitPrice: '5600', quantity: 2, lineAmount: '11200' },
+          { id: 'oi-rich-3', productId: 'p-rich-3', productNameSnapshot: '12号少女日记首饰包', skuSnapshot: 'BUDU-R3', unitPrice: '6100', quantity: 1, lineAmount: '6100' },
+          { id: 'oi-rich-4', productId: 'p-rich-4', productNameSnapshot: '冰淇淋-单球', skuSnapshot: 'BUDU-R4', unitPrice: '1800', quantity: 2, lineAmount: '3600' },
+        ],
+      })
+    }
 
     window.fetch = async (url, options = {}) => {
       const path = new URL(url, location.origin).pathname

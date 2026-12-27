@@ -215,3 +215,71 @@ test('订单明细支持点击遮罩与 Escape 关闭，点击面板内部不关
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
 })
+
+for (const viewport of [{ width: 375, height: 812 }, { width: 390, height: 844 }]) {
+  test(`${viewport.width}px 手机端订单记录卡片右侧展示商品摘要且无重叠与溢出`, async ({ page }) => {
+    await page.setViewportSize(viewport)
+    await page.goto('/tests/order-records-harness.html?richItems=1')
+    await expect(page.getByText('共 4 笔订单', { exact: true })).toBeVisible()
+
+    const cards = page.locator('tbody tr')
+    const cardCount = await cards.count()
+    expect(cardCount).toBe(4)
+    for (let i = 0; i < cardCount; i += 1) {
+      await expect(cards.nth(i).getByTestId('order-card-items-summary')).toBeVisible()
+    }
+
+    const richCard = page.getByRole('row').filter({ hasText: 'POS-TEST-ORDER-RICH' })
+    await expect(richCard.getByTestId('order-card-item-line')).toHaveCount(3)
+    await expect(richCard.getByTestId('order-card-items-total')).toHaveText('共 6 件 · 等 4 项')
+
+    const metrics = await richCard.evaluate((row) => {
+      const cardRect = row.getBoundingClientRect().toJSON()
+      const tds = [...row.querySelectorAll(':scope > td')]
+      const summaryTd = tds[4]
+      const summaryBox = summaryTd.getBoundingClientRect().toJSON()
+      const leftIndices = [1, 2, 5, 6, 7]
+      const leftRects = leftIndices.map((idx) => tds[idx].getBoundingClientRect().toJSON())
+      const leftMaxRight = Math.max(...leftRects.map((r) => r.right))
+      const priceRect = tds[5].getBoundingClientRect().toJSON()
+      const payRect = tds[6].getBoundingClientRect().toJSON()
+      const statusRect = tds[7].getBoundingClientRect().toJSON()
+      const firstItemName = row.querySelector('[data-testid="order-card-item-line"] span')
+      const buttons = [...tds[8].querySelectorAll('button')].map((b) => ({
+        text: b.textContent.trim(),
+        ...b.getBoundingClientRect().toJSON(),
+      }))
+      return {
+        cardWidth: Number(cardRect.width.toFixed(2)),
+        cardHeight: Number(cardRect.height.toFixed(2)),
+        cardRight: Number(cardRect.right.toFixed(2)),
+        leftMaxRight: Number(leftMaxRight.toFixed(2)),
+        leftWidth: Number((summaryBox.x - cardRect.x).toFixed(2)),
+        summaryX: Number(summaryBox.x.toFixed(2)),
+        summaryWidth: Number(summaryBox.width.toFixed(2)),
+        summaryRight: Number(summaryBox.right.toFixed(2)),
+        payRight: Number(payRect.right.toFixed(2)),
+        statusX: Number(statusRect.x.toFixed(2)),
+        statusRight: Number(statusRect.right.toFixed(2)),
+        priceHeight: Number(priceRect.height.toFixed(2)),
+        longNameTruncated: firstItemName ? (firstItemName.scrollWidth > firstItemName.clientWidth && getComputedStyle(firstItemName).textOverflow === 'ellipsis') : false,
+        longNameHeight: firstItemName ? Number(firstItemName.getBoundingClientRect().height.toFixed(2)) : 0,
+        buttons: buttons.map((b) => ({ text: b.text, h: Number(b.height.toFixed(2)), right: Number(b.right.toFixed(2)) })),
+        overflow: document.documentElement.scrollWidth - window.innerWidth,
+      }
+    })
+    console.log('[ORDER_MOBILE_METRICS]', JSON.stringify({ viewport: viewport.width, ...metrics }))
+    expect(metrics.summaryX).toBeGreaterThanOrEqual(metrics.leftMaxRight - 1)
+    expect(metrics.summaryRight).toBeLessThanOrEqual(metrics.cardRight + 1)
+    expect(metrics.statusX).toBeGreaterThanOrEqual(metrics.payRight - 1)
+    expect(metrics.statusRight).toBeLessThanOrEqual(metrics.summaryX + 1)
+    expect(metrics.longNameTruncated).toBe(true)
+    expect(metrics.longNameHeight).toBeLessThanOrEqual(22)
+    expect(metrics.overflow).toBeLessThanOrEqual(1)
+    expect(metrics.buttons.length).toBeGreaterThanOrEqual(2)
+    for (const btn of metrics.buttons) {
+      expect(btn.h).toBeGreaterThanOrEqual(44)
+      expect(btn.right).toBeLessThanOrEqual(metrics.cardRight + 1)
+    }
+  })
+}

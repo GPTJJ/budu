@@ -981,7 +981,7 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
             {isDesktop && <span className="ml-3 shrink-0 text-xs font-semibold tabular-nums text-ink-tertiary">{catalogItems.length} 项{catalogItems.length === visibleProducts.length ? '' : ` · ${visibleProducts.length} 个 SKU`}</span>}
           </div>
           {error && <div className={`shrink-0 rounded-xl bg-rose-50 px-4 py-2.5 text-sm text-rose-700 ${isDesktop ? 'mx-4 mt-3' : 'mx-3 mt-2'}`}>{error}</div>}
-          <div className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-3.5">
+          <div className="min-h-0 flex-1 overflow-y-auto p-2 sm:p-3.5">
             {loadingProducts ? (
               <div className="grid h-full place-items-center text-sm text-ink-tertiary">正在加载商品…</div>
             ) : catalogItems.length === 0 ? (
@@ -994,7 +994,7 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
             ) : (
               <div
                 data-testid="pos-product-grid"
-                className={`grid gap-2.5 ${isIpad ? 'grid-cols-3' : (isDesktop ? '' : 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4')}`}
+                className={`grid ${isIpad ? 'gap-2.5 grid-cols-3' : (isDesktop ? 'gap-2.5' : 'grid-cols-4 gap-1.5 sm:grid-cols-3 sm:gap-2.5 md:grid-cols-4')}`}
                 style={isDesktop && !isIpad ? { gridTemplateColumns: 'repeat(auto-fill, minmax(176px, 1fr))' } : undefined}
               >
                 {catalogItems.map((item) => {
@@ -1015,31 +1015,31 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
                       data-product-id={product?.productId}
                       data-product-group-id={isGroup ? item.group.id : undefined}
                       onClick={() => isGroup ? setVariantGroup(item) : addProduct(product)}
-                      className={`relative select-none overflow-hidden border border-slate-200/70 bg-surface text-left shadow-card hover:border-budu-300 active:scale-[0.98] active:border-budu-500 ${isDesktop || isIpad ? `flex items-center ${isIpad ? 'min-h-24 rounded-2xl p-3' : 'min-h-[84px] rounded-2xl p-2.5'}` : 'flex h-full flex-col rounded-2xl'}`}
+                      className={`relative select-none overflow-hidden border border-slate-200/70 bg-surface text-left shadow-card hover:border-budu-300 active:scale-[0.98] active:border-budu-500 ${isDesktop || isIpad ? `flex items-center ${isIpad ? 'min-h-24 rounded-2xl p-3' : 'min-h-[84px] rounded-2xl p-2.5'}` : 'flex h-full flex-col rounded-xl sm:rounded-2xl'}`}
                     >
-                      <div className={isDesktop || isIpad ? `${isIpad ? 'h-16 w-16 rounded-xl' : 'h-14 w-14 rounded-xl'} shrink-0 overflow-hidden bg-canvas` : 'aspect-[4/3] w-full shrink-0 bg-canvas'}>
+                      <div className={isDesktop || isIpad ? `${isIpad ? 'h-16 w-16 rounded-xl' : 'h-14 w-14 rounded-xl'} shrink-0 overflow-hidden bg-canvas` : 'aspect-square w-full shrink-0 bg-canvas'}>
                         {imageSrc ? (
                           <LazyImage src={imageSrc} alt="" onError={(e) => { e.currentTarget.style.display = 'none' }} className="h-full w-full object-cover" />
                         ) : (
-                          <div className="grid h-full place-items-center"><Package className={`${isDesktop || isIpad ? 'h-5 w-5' : 'h-6 w-6'} text-slate-300`} /></div>
+                          <div className="grid h-full place-items-center"><Package className={`${isDesktop || isIpad ? 'h-5 w-5' : 'h-5 w-5 sm:h-6 sm:w-6'} text-slate-300`} /></div>
                         )}
                       </div>
                       {quantity > 0 && (
-                        <span className="absolute right-2 top-2 grid min-w-5 place-items-center rounded-full bg-budu-500 px-1.5 py-0.5 text-[11px] font-bold leading-none text-white shadow-sm">
+                        <span className={`absolute grid place-items-center rounded-full bg-budu-500 py-0.5 font-bold leading-none text-white shadow-sm ${isDesktop || isIpad ? 'right-2 top-2 min-w-5 px-1.5 text-[11px]' : 'right-1 top-1 min-w-[18px] px-1 text-[10px] sm:right-2 sm:top-2 sm:min-w-5 sm:px-1.5 sm:text-[11px]'}`}>
                           {quantity}
                         </span>
                       )}
-                      <div className={isDesktop || isIpad ? `min-w-0 flex-1 ${isIpad ? 'pl-3' : 'pl-2.5'}` : 'flex flex-1 flex-col justify-between p-2.5'}>
+                      <div className={isDesktop || isIpad ? `min-w-0 flex-1 ${isIpad ? 'pl-3' : 'pl-2.5'}` : 'flex flex-1 flex-col justify-between p-1.5 sm:p-2.5'}>
                         <p
                           data-testid="pos-product-name"
                           title={displayName}
-                          className={`font-semibold text-ink ${isIpad ? 'line-clamp-2 pr-5 text-[13px] leading-[1.35]' : (isDesktop ? 'line-clamp-2 pr-4 text-[13px] leading-[1.35]' : 'line-clamp-2 text-[13px] leading-[1.35]')}`}
+                          className={`font-semibold text-ink ${isIpad ? 'line-clamp-2 pr-5 text-[13px] leading-[1.35]' : (isDesktop ? 'line-clamp-2 pr-4 text-[13px] leading-[1.35]' : 'line-clamp-2 text-[11px] leading-tight sm:text-[13px] sm:leading-[1.35]')}`}
                         >
                           {displayName}
                         </p>
-                        <div className="mt-1.5 flex items-baseline justify-between gap-1">
-                          <span className={`${isDesktop || isIpad ? 'text-sm' : 'text-[14px]'} truncate font-bold tabular-nums text-budu-600`}>{formatCents(minimumPrice)}{isGroup && prices.length > 1 ? ' 起' : ''}</span>
-                          <span className="shrink-0 text-[11px] text-ink-tertiary">{isGroup ? `${members.length} 款` : `/${product.unit}`}</span>
+                        <div className={`${isDesktop || isIpad ? 'mt-1.5 gap-1' : 'mt-1 gap-0.5 sm:mt-1.5 sm:gap-1'} flex items-baseline justify-between`}>
+                          <span data-testid="pos-product-price" className={`${isDesktop || isIpad ? 'text-sm' : 'text-[12px] tracking-tight sm:text-[14px] sm:tracking-normal'} whitespace-nowrap truncate font-bold tabular-nums text-budu-600`}>{formatCents(minimumPrice)}{isGroup && prices.length > 1 ? ' 起' : ''}</span>
+                          <span className={`${isDesktop || isIpad ? 'shrink-0' : 'hidden shrink-0 sm:inline'} text-[11px] text-ink-tertiary`}>{isGroup ? `${members.length} 款` : `/${product.unit}`}</span>
                         </div>
                       </div>
                     </button>
