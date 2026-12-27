@@ -2,7 +2,7 @@
 // 挂载在 /api/v2 下：GET /api/v2/ai/status、POST /api/v2/ai/chat
 import { Router } from 'express'
 import crypto from 'node:crypto'
-import { canUseAiAssistant } from '../shared/accountPermissions.js'
+import { canUseAiAssistant, canUseAiPayrollTool } from '../shared/accountPermissions.js'
 import { getShanghaiNow as defaultGetShanghaiNow } from './daily-inventory.js'
 import { createAiToolRegistry } from './ai-tools.js'
 
@@ -88,7 +88,8 @@ function buildSystemPrompt(user, todayStr) {
     '2. 金额统一按“元”展示（保留必要小数）；太妃糖（candy_box）工厂在途与盘点统一按“2500g = 1 箱”口径展示。',
     '3. 若工具返回的 coverage.state 不是 COMPLETE 或仅覆盖 POS 门店日，必须在回答中简要说明数据覆盖范围。',
     '4. 若某工具返回 ok=false 或权限不足，如实说明无法查询该项及原因，不得伪造数据，也不得建议绕过权限。',
-    '5. 你是只读助手，不支持直接审批、修改库存、改价或下单。',
+    '5. 排班工具返回的是门店排班计划表（含计划班次时间），不等同于日录实际出勤考勤；薪酬与人效工具中的 ROI 定义为“按值班人数均摊的门店营业额 ÷ 个人应发工资”，不含商品成本、房租水电及企业社保/公积金，若 calculationReady=false 须如实说明存在未就绪项与 blockers。',
+    '6. 你是只读助手，不支持直接审批、修改库存、改价或下单。',
   ].join('\n')
 }
 
@@ -234,6 +235,7 @@ export function createAiAssistantRouter({
       model: allowed && config.enabled && config.configured ? config.model : '',
       dailyLimit: allowed ? config.dailyLimit : 0,
       remainingToday,
+      canViewPayroll: allowed ? canUseAiPayrollTool(req.user) : false,
     })
   })
 

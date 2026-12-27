@@ -535,3 +535,13 @@ export function canUseAiAssistant(user, { allowBoundManager = false } = {}) {
   }
   return false
 }
+
+/** 管理层 AI 助手薪酬/人效工具权限：严格 fail-closed，仅在职 developer 或同时具备工资条与人工成本查看权限的 admin。 */
+export function canUseAiPayrollTool(user) {
+  if (!user || user.status !== 'active') return false
+  if (user.role === 'developer') return true
+  if (user.role === 'admin') {
+    return hasModuleAccess(user, MODULE_KEYS.STAFF_PAYROLL) && hasReportLaborView(user)
+  }
+  return false
+}

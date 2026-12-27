@@ -3,9 +3,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import express from 'express'
 import http from 'node:http'
-import { canUseAiAssistant } from '../shared/accountPermissions.js'
+import { canUseAiAssistant, canUseAiPayrollTool } from '../shared/accountPermissions.js'
 import { createAiToolRegistry } from '../server/ai-tools.js'
 import { createAiAssistantRouter, sanitizeChatMessages } from '../server/ai-assistant.js'
+import { listScheduleShifts } from '../server/schedule.js'
 
 const FAKE_KEY = 'sk-test-placeholder-never-log-me-9999'
 
@@ -418,5 +419,250 @@ test('DeepSeek 超时 504、上游 401 脱敏 502、并发锁 429 与轮次上�
     assert.equal(body.reply, '已达轮次上限，直接总结')
     assert.equal(maxRoundAudits[0].toolRounds, 4)
     assert.equal(loopCalls, 5)
+  })
+})
+
+test('v1.1 薪酬权限矩阵：仅 developer 或双权限 admin 放行，manager 等其余角色一律拒绝', () => {
+  assert.equal(canUseAiPayrollTool({ role: 'developer', status: 'active' }), true)
+  assert.equal(canUseAiPayrollTool({ role: 'developer', status: 'disabled' }), false)
+  // 普通 admin（默认 reportLaborView=false）必须拒绝
+  assert.equal(canUseAiPayrollTool({ role: 'admin', status: 'active', permissions: { modules: { 'staff-payroll': true } } }), false)
+  // 只有 reportLaborView 但无 staff-payroll 模块也必须拒绝
+  assert.equal(canUseAiPayrollTool({ role: 'admin', status: 'active', permissions: { modules: { 'staff-payroll': false }, reportLaborView: true } }), false)
+  // 同时具备 staff-payroll 与 reportLaborView 的在职 admin 放行
+  assert.equal(canUseAiPayrollTool({
+    role: 'admin',
+    status: 'active',
+    permissions: { modules: { 'staff-payroll': true }, reportLaborView: true },
+  }), true)
+  // 其他角色一律拒绝（包括 manager / finance / staff / cashier / public）
+  assert.equal(canUseAiPayrollTool({ role: 'manager', status: 'active', storeKeys: ['guanshe'], permissions: { modules: { 'staff-payroll': true }, reportLaborView: true } }), false)
+  assert.equal(canUseAiPayrollTool({ role: 'finance', status: 'active' }), false)
+  assert.equal(canUseAiPayrollTool({ role: 'staff', status: 'active', storeKeys: ['guanshe'] }), false)
+  assert.equal(canUseAiPayrollTool({ role: 'cashier', status: 'active', storeKeys: ['guanshe'] }), false)
+  assert.equal(canUseAiPayrollTool({ role: 'public', status: 'active' }), false)
+})
+
+test('v1.1 排班工具：跨周区间、门店隔离、员工姓名筛选、超 31 天拦截', async () => {
+  const capturedWhere = []
+  const mockDb = {
+    schedule: {
+      findMany: async ({ where }) => {
+        capturedWhere.push(where)
+        return [
+          {
+            id: 'sc-1',
+            weekStart: '2026-12-21',
+            storeKey: 'guanshe',
+            date: '2026-12-26',
+            shifts: [
+              { employeeId: 'e1', staff: '小王', time: '10:00-18:00', note: '早班' },
+              { employeeId: 'e2', staff: '小李', time: '14:00-22:00', note: '晚班' },
+            ],
+            updatedAt: new Date('2026-12-26T00:00:00Z'),
+          },
+          {
+            id: 'sc-2',
+            weekStart: '2026-12-28',
+            storeKey: 'tongying',
+            date: '2026-12-28',
+            shifts: [{ employeeId: 'e3', staff: '小张', time: '11:00-20:00', note: '' }],
+            updatedAt: new Date('2026-12-27T00:00:00Z'),
+          },
+        ]
+      },
+    },
+    store: {
+      findMany: async () => [
+        { key: 'guanshe', name: '官舍店' },
+        { key: 'tongying', name: '通盈店' },
+      ],
+    },
+  }
+
+  const registry = createAiToolRegistry({
+    getShanghaiNow: () => ({ dateStr: '2026-12-27', timeStr: '14:00' }),
+    db: mockDb,
+  })
+  const devUser = { id: 'u-dev', username: 'dev', role: 'developer', status: 'active' }
+  const mgrUser = { id: 'u-mgr', username: 'mgr', role: 'manager', status: 'active', storeKeys: ['guanshe'], bindingComplete: true }
+
+  const crossWeek = JSON.parse(await registry.execute('get_schedule_shifts', '{"from":"2026-12-26","to":"2026-12-28","staffName":"小王"}', devUser))
+  assert.equal(crossWeek.ok, true)
+  assert.equal(crossWeek.source, 'SCHEDULE_PLAN')
+  assert.equal(crossWeek.rows.length, 1)
+  assert.equal(crossWeek.rows[0].storeName, '官舍店')
+  assert.deepEqual(crossWeek.rows[0].shifts.map((s) => s.staff), ['小王'])
+
+  const tooLong = JSON.parse(await registry.execute('get_schedule_shifts', '{"from":"2026-11-01","to":"2026-12-27"}', devUser))
+  assert.equal(tooLong.ok, false)
+  assert.equal(tooLong.status, 400)
+
+  // manager 未传 store 时应被强制限定在绑定门店
+  await listScheduleShifts(mgrUser, { from: '2026-12-26', to: '2026-12-27', restrictManagerToBoundStores: true }, mockDb)
+  assert.deepEqual(capturedWhere.at(-1).storeKey, { in: ['guanshe'] })
+
+  // manager 请求未绑定门店应被 403 拦截
+  const mgrForbidden = JSON.parse(await registry.execute('get_schedule_shifts', '{"from":"2026-12-26","to":"2026-12-27","store":"tongying"}', mgrUser))
+  assert.equal(mgrForbidden.ok, false)
+  assert.equal(mgrForbidden.status, 403)
+})
+
+test('v1.1 薪酬与人效工具：fail-closed、门店隔离、ROI 口径、脱敏白名单与审计红线', async () => {
+  const SECRET_PHONE = '13800138000'
+  const SECRET_ID = '110101199001011234'
+  const SECRET_CARD = '6222021234567890123'
+  const SECRET_ADDR = '北京市朝阳区测试小区88号'
+  const SECRET_REASON = '私密调薪原因-内部确认'
+
+  const registry = createAiToolRegistry({
+    getShanghaiNow: () => ({ dateStr: '2026-12-27', timeStr: '14:00' }),
+    listScheduleShifts: async () => ({ rows: [{ id: 's1', weekStart: '2026-12-21', storeKey: 'guanshe', date: '2026-12-27', shifts: [{ staff: '测试员工A', time: '10:00-18:00', note: '' }] }] }),
+    loadAuthoritativePayrollRange: async (_db, periodInput) => ({
+      period: { periodType: 'month', periodKey: periodInput.month || '2026-12', periodStart: '2026-12-01', periodEnd: '2026-12-31' },
+      employees: [
+        { id: 'emp-1', employeeNo: 'E001', name: '测试员工A', status: 'ACTIVE', type: 'FULL_TIME', storeKey: 'guanshe', phone: SECRET_PHONE, idNumber: SECRET_ID, address: SECRET_ADDR },
+        { id: 'emp-2', employeeNo: 'E002', name: '测试员工B', status: 'ACTIVE', type: 'PART_TIME', storeKey: 'tongying', cardNumber: SECRET_CARD },
+      ],
+      result: {
+        mode: 'EMPLOYEE_ID',
+        calculationReady: false,
+        issueReady: false,
+        blockers: [{ reason: 'UNCONFIRMED_DAILY_ENTRY', detail: '12-27 未确认' }],
+        payroll: {
+          employees: [
+            {
+              employeeId: 'emp-1',
+              displayName: '测试员工A',
+              storesWorked: ['guanshe'],
+              days: 20,
+              payableHours: 160,
+              basePay: 4480,
+              commission: 800,
+              transferSubsidy: 320,
+              bigBonus: 200,
+              salaryAdjustment: 100,
+              salary: 5900,
+              workedRevenue: 29500,
+              orders: 120,
+              phone: SECRET_PHONE,
+              idNumber: SECRET_ID,
+              cardNumber: SECRET_CARD,
+              address: SECRET_ADDR,
+              emergency: { phone: SECRET_PHONE },
+              dailyExplanations: [{ reason: SECRET_REASON, detail: SECRET_ADDR }],
+            },
+            {
+              employeeId: 'emp-2',
+              displayName: '测试员工B',
+              storesWorked: ['tongying'],
+              days: 1,
+              payableHours: 4,
+              basePay: 0,
+              commission: 0,
+              transferSubsidy: 0,
+              bigBonus: 0,
+              salaryAdjustment: 0,
+              salary: 0,
+              workedRevenue: 1200,
+              orders: 5,
+            },
+          ],
+        },
+      },
+    }),
+    db: {
+      payrollNotice: {
+        findMany: async () => [
+          { employeeId: 'emp-1', status: 'confirmed' },
+          { employeeId: 'emp-2', status: 'pending' },
+        ],
+      },
+      store: { findMany: async () => [{ key: 'guanshe', name: '官舍店' }] },
+    },
+  })
+
+  const devUser = { id: 'u-dev', username: 'dev', role: 'developer', status: 'active' }
+  const plainAdmin = { id: 'u-adm1', username: 'adm1', role: 'admin', status: 'active', storeKeys: ['guanshe'], permissions: { modules: { 'staff-payroll': true }, reportLaborView: false } }
+  const storeScopedPayrollAdmin = {
+    id: 'u-adm2',
+    username: 'adm2',
+    role: 'admin',
+    status: 'active',
+    storeKeys: ['guanshe'],
+    permissions: { modules: { 'staff-payroll': true }, reportLaborView: true, reportAllStores: false },
+  }
+
+  // 普通 admin 问薪资 403，但不影响查排班
+  const denied = JSON.parse(await registry.execute('get_staff_payroll_and_roi', '{"month":"2026-12"}', plainAdmin))
+  assert.equal(denied.ok, false)
+  assert.equal(denied.status, 403)
+  const scheduleOk = JSON.parse(await registry.execute('get_schedule_shifts', '{"from":"2026-12-27","to":"2026-12-27"}', plainAdmin))
+  assert.equal(scheduleOk.ok, true)
+
+  // 双权限 admin 无 reportAllStores 时不能跨店查
+  const crossStoreDenied = JSON.parse(await registry.execute('get_staff_payroll_and_roi', '{"month":"2026-12","store":"tongying"}', storeScopedPayrollAdmin))
+  assert.equal(crossStoreDenied.ok, false)
+  assert.equal(crossStoreDenied.status, 403)
+  const ownStoreOk = JSON.parse(await registry.execute('get_staff_payroll_and_roi', '{"month":"2026-12"}', storeScopedPayrollAdmin))
+  assert.equal(ownStoreOk.ok, true)
+  assert.equal(ownStoreOk.totals.employeeCount, 1)
+  assert.equal(ownStoreOk.employees[0].displayName, '测试员工A')
+
+  // developer 查全量：ROI、salary=0 -> null、calculationReady=false、blockers、脱敏强断言
+  const rawDevJson = await registry.execute('get_staff_payroll_and_roi', '{"month":"2026-12"}', devUser)
+  const devData = JSON.parse(rawDevJson)
+  assert.equal(devData.ok, true)
+  assert.equal(devData.calculationReady, false)
+  assert.equal(devData.blockers[0].reason, 'UNCONFIRMED_DAILY_ENTRY')
+  assert.equal(devData.totals.employeeCount, 2)
+  assert.equal(devData.employees[0].revenueToSalaryRoi, 5)
+  assert.equal(devData.employees[0].revenuePerHour, 184.38)
+  assert.equal(devData.employees[0].noticeStatus, 'confirmed')
+  assert.equal(devData.employees[1].revenueToSalaryRoi, null)
+  assert.equal(rawDevJson.includes(SECRET_PHONE), false)
+  assert.equal(rawDevJson.includes(SECRET_ID), false)
+  assert.equal(rawDevJson.includes(SECRET_CARD), false)
+  assert.equal(rawDevJson.includes(SECRET_ADDR), false)
+  assert.equal(rawDevJson.includes(SECRET_REASON), false)
+  assert.equal(rawDevJson.includes('dailyExplanations'), false)
+  assert.equal(rawDevJson.includes('emergency'), false)
+
+  // /ai/status 返回 canViewPayroll 且 [ai-audit] 不含员工姓名或薪资数字
+  const audits = []
+  const router = createAiAssistantRouter({
+    env: { AI_ASSISTANT_ENABLED: '1', DEEPSEEK_API_KEY: FAKE_KEY },
+    toolRegistry: registry,
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body)
+      if (!body.messages.some((m) => m.role === 'tool')) {
+        return new Response(JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: '', tool_calls: [{ id: 'p1', type: 'function', function: { name: 'get_staff_payroll_and_roi', arguments: '{"month":"2026-12"}' } }] } }],
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: '本月测试员工A 应发 5900 元' } }],
+      }), { status: 200 })
+    },
+    emitAudit: (e) => audits.push(e),
+  })
+  const usersByRole = { dev: devUser, plainAdmin }
+  await withServer(router, (req) => usersByRole[req.headers['x-role']], async (baseUrl) => {
+    const devStatus = await (await fetch(`${baseUrl}/api/v2/ai/status`, { headers: { 'x-role': 'dev' } })).json()
+    const admStatus = await (await fetch(`${baseUrl}/api/v2/ai/status`, { headers: { 'x-role': 'plainAdmin' } })).json()
+    assert.equal(devStatus.canViewPayroll, true)
+    assert.equal(admStatus.canViewPayroll, false)
+
+    const chatRes = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-role': 'dev' },
+      body: JSON.stringify({ messages: [{ role: 'user', content: '查本月测试员工A薪资' }] }),
+    })
+    assert.equal(chatRes.status, 200)
+    const auditText = JSON.stringify(audits[0])
+    assert.deepEqual(audits[0].toolNames, ['get_staff_payroll_and_roi'])
+    assert.equal(auditText.includes('测试员工A'), false)
+    assert.equal(auditText.includes('5900'), false)
+    assert.equal(auditText.includes(SECRET_PHONE), false)
   })
 })

@@ -178,34 +178,84 @@ export async function replaceScheduleStoresAtomic(prismaClient, { weekStart, sto
   })
 }
 
-/** 读取某周排班（按周返回全部门店；store 可选过滤） */
-scheduleRouter.get('/schedules', wrap(async (req, res) => {
-  if (!dbReady()) throw httpError('数据库未配置', 503)
-  const weekStart = String(req.query.weekStart || '')
-  const store = String(req.query.store || '')
-  if (!DATE_RE.test(weekStart)) throw httpError('周起始日期格式不正确')
-  if (store && !canStore(req.user, store)) throw httpError('无权限', 403)
-  const where = { weekStart }
-  if (store) where.storeKey = store
-  else if (!isSuperUser(req.user) && req.user.role !== 'manager') {
-    // 员工仅可查看绑定门店
-    const keys = Array.isArray(req.user.storeKeys) ? req.user.storeKeys : []
+/** 只读查询排班计划：支持单周 weekStart 或跨周 from/to 区间（上限 31 天），以及门店/员工过滤 */
+export async function listScheduleShifts(
+  user,
+  { weekStart = '', from = '', to = '', store = '', staffName = '', restrictManagerToBoundStores = false } = {},
+  db = prisma,
+) {
+  if (!user || user.status === 'disabled' || user.role === 'cashier' || user.role === 'public') {
+    throw httpError('无权限', 403)
+  }
+  const storeKey = String(store || '').trim()
+  if (storeKey && !canStore(user, storeKey)) throw httpError('无权限', 403)
+  const where = {}
+  const ws = String(weekStart || '').trim()
+  if (ws) {
+    if (!DATE_RE.test(ws)) throw httpError('周起始日期格式不正确')
+    where.weekStart = ws
+  } else {
+    const startStr = String(from || '').trim()
+    const endStr = String(to || startStr).trim()
+    if (!DATE_RE.test(startStr) || !DATE_RE.test(endStr)) {
+      throw httpError('日期格式应为 YYYY-MM-DD')
+    }
+    const startDate = new Date(`${startStr}T00:00:00Z`)
+    const endDate = new Date(`${endStr}T00:00:00Z`)
+    if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime()) || startStr > endStr) {
+      throw httpError('排班开始日期不能晚于结束日期')
+    }
+    const spanDays = Math.round((endDate - startDate) / 86400000) + 1
+    if (spanDays > 31) throw httpError('排班查询范围不能超过 31 天')
+    where.date = { gte: startStr, lte: endStr }
+  }
+  if (storeKey) {
+    where.storeKey = storeKey
+  } else if (!isSuperUser(user) && (restrictManagerToBoundStores || user.role !== 'manager')) {
+    const keys = Array.isArray(user.storeKeys) ? user.storeKeys : []
     where.storeKey = { in: keys }
   }
-  const rows = await prisma.schedule.findMany({ where, orderBy: [{ storeKey: 'asc' }, { date: 'asc' }] })
+  const rawRows = await db.schedule.findMany({ where, orderBy: [{ storeKey: 'asc' }, { date: 'asc' }] })
+  const filterName = String(staffName || '').trim().slice(0, 30).toLowerCase()
+  const rows = []
+  for (const r of rawRows) {
+    const shifts = Array.isArray(r.shifts) ? r.shifts : []
+    const matchedShifts = filterName
+      ? shifts.filter((s) => String(s?.staff || '').toLowerCase().includes(filterName))
+      : shifts
+    if (filterName && matchedShifts.length === 0) continue
+    rows.push({
+      id: r.id,
+      weekStart: r.weekStart,
+      storeKey: r.storeKey,
+      date: r.date,
+      shifts: matchedShifts,
+      updatedAt: r.updatedAt,
+    })
+  }
   const rowsByStore = new Map()
   for (const row of rows) {
     const storeRows = rowsByStore.get(row.storeKey) || []
     storeRows.push(row)
     rowsByStore.set(row.storeKey, storeRows)
   }
-  const versions = Object.fromEntries([...rowsByStore].map(([storeKey, storeRows]) => [storeKey, scheduleVersion(storeRows)]))
-  res.json({
-    ok: true,
-    rows: rows.map((r) => ({ id: r.id, weekStart: r.weekStart, storeKey: r.storeKey, date: r.date, shifts: r.shifts, updatedAt: r.updatedAt })),
+  const versions = Object.fromEntries([...rowsByStore].map(([key, storeRows]) => [key, scheduleVersion(storeRows)]))
+  return {
+    rows,
     versions,
     emptyVersion: EMPTY_SCHEDULE_VERSION,
+  }
+}
+
+/** 读取某周排班（按周返回全部门店；store 可选过滤） */
+scheduleRouter.get('/schedules', wrap(async (req, res) => {
+  if (!dbReady()) throw httpError('数据库未配置', 503)
+  const result = await listScheduleShifts(req.user, {
+    weekStart: String(req.query.weekStart || ''),
+    store: String(req.query.store || ''),
+    restrictManagerToBoundStores: false,
   })
+  res.json({ ok: true, ...result })
 }))
 
 /** 单次保存当前周内一个或多个门店；同一事务 + 乐观并发版本。 */

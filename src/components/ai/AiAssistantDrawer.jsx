@@ -18,23 +18,30 @@ const QUICK_PROMPTS = [
   '昨日各门店营收对比',
   '近 7 天热销单品 TOP 10',
   '今日盘点进度与糖果缺货/在途',
+  '今天各门店排班与值班时间',
   '当前待审批事项与库存预警',
 ]
+
+const PAYROLL_QUICK_PROMPT = '本月员工薪酬与人效汇总'
 
 const TOOL_LABELS = {
   get_sales_summary: '门店营收汇总',
   get_daily_inventory_status: '每日盘点与糖果在途',
   get_pending_approvals_and_alerts: '待审批与库存预警',
   get_top_selling_products: '热销单品排行',
+  get_schedule_shifts: '门店排班与值班',
+  get_staff_payroll_and_roi: '员工薪酬与人效',
 }
 
 export default function AiAssistantDrawer({
   open = true,
   remainingToday = null,
   dailyLimit = null,
+  canViewPayroll = false,
   onRemainingChange,
   onClose,
 }) {
+  const quickPrompts = canViewPayroll ? [...QUICK_PROMPTS, PAYROLL_QUICK_PROMPT] : QUICK_PROMPTS
   const { effectivePrivacy } = usePrivacyMode()
   const [messages, setMessages] = useState([])
   const [input, setInput] = useState('')
@@ -219,7 +226,7 @@ export default function AiAssistantDrawer({
                 </p>
               </div>
               <div className="flex flex-col gap-2">
-                {QUICK_PROMPTS.map((prompt) => (
+                {quickPrompts.map((prompt) => (
                   <button
                     key={prompt}
                     type="button"

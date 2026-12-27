@@ -8,10 +8,20 @@ import {
 } from './daily-inventory.js'
 import { listApprovalRequests as defaultListApprovalRequests } from './approvals.js'
 import { listStockAlerts as defaultListStockAlerts } from './v2.js'
-import { isSuperUser } from '../shared/accountPermissions.js'
+import { listScheduleShifts as defaultListScheduleShifts } from './schedule.js'
+import { loadAuthoritativePayrollRange as defaultLoadAuthoritativePayrollRange } from './payroll-authority.js'
+import { canUseAiPayrollTool, hasReportAllStores, isSuperUser } from '../shared/accountPermissions.js'
+import { fixedStoreName } from '../shared/storeDirectory.js'
 
 const MAX_TOOL_OUTPUT_CHARS = 16000
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/
+
+function round2(value) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return 0
+  return Math.round(n * 100) / 100
+}
 
 function centsToYuanText(value) {
   if (value === null || value === undefined || value === '') return null
@@ -158,6 +168,48 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'get_schedule_shifts',
+      description: '查询门店排班计划表（含值班员工姓名、计划班次时间与备注）。支持单周 weekStart 或跨周 from/to 区间（上限 31 天），以及按门店/员工筛选。注意：此数据源为排班计划表，区别于日录实际出勤考勤。',
+      parameters: {
+        type: 'object',
+        properties: {
+          from: { type: 'string', description: '开始日期 YYYY-MM-DD，默认北京时间今日' },
+          to: { type: 'string', description: '结束日期 YYYY-MM-DD，默认等于 from，最长 31 天' },
+          weekStart: { type: 'string', description: '可选，周一日期 YYYY-MM-DD（传入时按该整周查询）' },
+          store: { type: 'string', description: '可选，门店 key，留空查权限内全部门店' },
+          staffName: { type: 'string', description: '可选，员工姓名关键词模糊筛选' },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_staff_payroll_and_roi',
+      description: '查询指定月份或日期区间的权威员工薪酬构成与毛营收人效（仅开发者或同时具备工资条与人工成本查看权限的管理员可用）。注意：人效 ROI = 值班人数均摊营业额 ÷ 个人应发工资，不含商品成本、房租水电及企业承担的社保/公积金。',
+      parameters: {
+        type: 'object',
+        properties: {
+          month: { type: 'string', description: '月份 YYYY-MM，默认北京时间当前月（传 from/to 时忽略）' },
+          from: { type: 'string', description: '可选，自定义开始日期 YYYY-MM-DD（最长 92 天）' },
+          to: { type: 'string', description: '可选，自定义结束日期 YYYY-MM-DD' },
+          store: { type: 'string', description: '可选，门店 key 筛选' },
+          staffName: { type: 'string', description: '可选，员工姓名关键词模糊筛选' },
+          sort: {
+            type: 'string',
+            enum: ['salary', 'workedRevenue', 'roi', 'payableHours'],
+            description: '排序维度：salary（应发工资，默认）/ workedRevenue（值班均摊营收）/ roi（人效倍数）/ payableHours（计薪工时）',
+          },
+          limit: { type: 'integer', minimum: 1, maximum: 50, description: '返回人数上限 1–50，默认 30' },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
 ])
 
 export function createAiToolRegistry({
@@ -165,6 +217,8 @@ export function createAiToolRegistry({
   buildDailyInventoryOverview = defaultBuildDailyInventoryOverview,
   listApprovalRequests = defaultListApprovalRequests,
   listStockAlerts = defaultListStockAlerts,
+  listScheduleShifts = defaultListScheduleShifts,
+  loadAuthoritativePayrollRange = defaultLoadAuthoritativePayrollRange,
   getShanghaiNow = defaultGetShanghaiNow,
   db = prisma,
 } = {}) {
@@ -402,6 +456,225 @@ export function createAiToolRegistry({
           productRevenueSharePct: bpsToPctText(row.productRevenueShareBps),
           orderRatePct: bpsToPctText(row.orderRateBps),
         })),
+      }
+    },
+
+    async get_schedule_shifts(user, args = {}) {
+      const today = getShanghaiNow().dateStr
+      const weekStart = cleanOptionalDate(args.weekStart, '')
+      if (args.weekStart && !weekStart) return { ok: false, status: 400, error: '周起始日期格式应为 YYYY-MM-DD' }
+      const from = weekStart ? '' : cleanOptionalDate(args.from, today)
+      const to = weekStart ? '' : cleanOptionalDate(args.to, from || today)
+      if (!weekStart && (!from || !to)) return { ok: false, status: 400, error: '日期格式应为 YYYY-MM-DD' }
+      const store = cleanOptionalStore(args.store)
+      const staffName = String(args.staffName ?? '').trim().slice(0, 30)
+
+      const result = await listScheduleShifts(
+        user,
+        { weekStart, from, to, store, staffName, restrictManagerToBoundStores: true },
+        db,
+      )
+      const storeNameMap = new Map()
+      if (db?.store?.findMany) {
+        try {
+          const stores = await db.store.findMany({ select: { key: true, name: true } })
+          for (const s of stores || []) {
+            if (s?.key) storeNameMap.set(s.key, s.name || s.key)
+          }
+        } catch {
+          /* 门店名称查询失败时回退默认映射 */
+        }
+      }
+      const rows = (result.rows || []).slice(0, 120).map((r) => ({
+        date: r.date,
+        storeKey: r.storeKey,
+        storeName: storeNameMap.get(r.storeKey) || fixedStoreName(r.storeKey, r.storeKey),
+        shifts: (Array.isArray(r.shifts) ? r.shifts : []).map((s) => ({
+          staff: String(s?.staff || ''),
+          time: String(s?.time || ''),
+          note: String(s?.note || ''),
+        })),
+      }))
+      return {
+        ok: true,
+        source: 'SCHEDULE_PLAN',
+        sourceNote: '来自门店排班计划表（含计划班次时段），区别于日录实际出勤考勤',
+        range: weekStart ? { weekStart } : { from, to },
+        totalShiftDays: (result.rows || []).length,
+        rows,
+      }
+    },
+
+    async get_staff_payroll_and_roi(user, args = {}) {
+      if (!canUseAiPayrollTool(user)) {
+        return {
+          ok: false,
+          status: 403,
+          error: '当前账号未开通全员薪酬/人工成本查看权限（仅开发者或同时具备工资条与人工成本查看权限的管理员可查）',
+        }
+      }
+      const canAllStores = hasReportAllStores(user)
+      const requestedStore = cleanOptionalStore(args.store)
+      const allowedStores = Array.isArray(user?.storeKeys)
+        ? user.storeKeys.map((k) => String(k || '').trim()).filter(Boolean)
+        : []
+      const allowedSet = new Set(allowedStores)
+      if (!canAllStores) {
+        if (allowedStores.length === 0) {
+          return { ok: false, status: 403, error: '当前账号未绑定可查看门店，无权查看员工薪酬' }
+        }
+        if (requestedStore && !allowedSet.has(requestedStore)) {
+          return { ok: false, status: 403, error: '无权查看所选门店员工薪酬' }
+        }
+      }
+
+      const today = getShanghaiNow().dateStr
+      const hasCustomRange = Boolean(args.from || args.to)
+      let periodInput
+      if (hasCustomRange) {
+        const from = cleanOptionalDate(args.from, args.to ? String(args.to).trim() : today)
+        const to = cleanOptionalDate(args.to, from || today)
+        if (!from || !to) return { ok: false, status: 400, error: '日期格式应为 YYYY-MM-DD' }
+        if (from > to) return { ok: false, status: 400, error: '开始日期不能晚于结束日期' }
+        const spanDays = Math.round((new Date(`${to}T00:00:00Z`) - new Date(`${from}T00:00:00Z`)) / 86400000) + 1
+        if (spanDays > 92) return { ok: false, status: 400, error: '薪酬查询范围不能超过 92 天' }
+        periodInput = { periodType: 'custom', periodStart: from, periodEnd: to }
+      } else {
+        const month = String(args.month || today.slice(0, 7)).trim()
+        if (!MONTH_RE.test(month)) return { ok: false, status: 400, error: '月份格式应为 YYYY-MM' }
+        periodInput = { month }
+      }
+
+      const authority = await loadAuthoritativePayrollRange(db, periodInput)
+      const period = authority?.period || periodInput
+      const result = authority?.result || {}
+      const employeeMetaById = new Map((authority?.employees || []).map((e) => [e.id, e]))
+
+      // 可选：工资条发放/签收状态计数（严禁读取 snapshot 快照）
+      const noticeStatusByEmpId = new Map()
+      const noticeSummary = { pending: 0, confirmed: 0, recalled: 0 }
+      if (db?.payrollNotice?.findMany && period?.periodStart && period?.periodEnd) {
+        try {
+          const notices = await db.payrollNotice.findMany({
+            where: {
+              status: { not: 'deleted' },
+              periodStart: { lte: new Date(`${period.periodEnd}T00:00:00.000Z`) },
+              periodEnd: { gte: new Date(`${period.periodStart}T00:00:00.000Z`) },
+            },
+            select: { employeeId: true, status: true },
+          })
+          for (const n of notices || []) {
+            if (n?.status === 'pending' || n?.status === 'confirmed' || n?.status === 'recalled') {
+              noticeSummary[n.status] += 1
+            }
+            if (n?.employeeId) {
+              const prev = noticeStatusByEmpId.get(n.employeeId)
+              if (!prev || n.status === 'confirmed' || (prev === 'recalled' && n.status === 'pending')) {
+                noticeStatusByEmpId.set(n.employeeId, n.status)
+              }
+            }
+          }
+        } catch {
+          /* 工资条状态查询失败不阻断薪酬核算返回 */
+        }
+      }
+
+      const staffFilter = String(args.staffName ?? '').trim().slice(0, 30).toLowerCase()
+      const rawEmployees = Array.isArray(result?.payroll?.employees) ? result.payroll.employees : []
+      // 严格脱敏白名单：只提取聚合薪酬与人效字段，严禁透传身份证/银行卡/手机号/住址/备注/逐日明细。
+      const normalized = rawEmployees
+        .map((rec) => {
+          const empId = String(rec?.employeeId || '')
+          const meta = empId ? employeeMetaById.get(empId) : null
+          const storesWorked = Array.isArray(rec?.storesWorked)
+            ? rec.storesWorked
+            : Array.isArray(rec?.stores)
+              ? rec.stores
+              : []
+          const displayName = String(rec?.displayName || rec?.name || '')
+          const days = Number(rec?.days ?? rec?.workedDays ?? 0)
+          const payableHours = round2(rec?.payableHours ?? rec?.hours ?? 0)
+          const basePay = round2(rec?.basePay ?? 0)
+          const commission = round2(rec?.commission ?? 0)
+          const transferSubsidy = round2(rec?.transferSubsidy ?? 0)
+          const bigBonus = round2(rec?.bigBonus ?? 0)
+          const salaryAdjustment = round2(rec?.salaryAdjustment ?? 0)
+          const salary = round2(rec?.salary ?? 0)
+          const workedRevenue = round2(rec?.workedRevenue ?? 0)
+          const orders = round2(rec?.orders ?? 0)
+          const revenueToSalaryRoi = salary > 0 ? round2(workedRevenue / salary) : null
+          const revenuePerHour = payableHours > 0 ? round2(workedRevenue / payableHours) : null
+          return {
+            employeeNo: String(meta?.employeeNo || ''),
+            displayName,
+            employmentType: String(meta?.type || ''),
+            status: String(meta?.status || ''),
+            storesWorked: storesWorked.map((k) => String(k || '')).filter(Boolean),
+            days,
+            payableHours,
+            basePay,
+            commission,
+            transferSubsidy,
+            bigBonus,
+            salaryAdjustment,
+            salary,
+            workedRevenue,
+            orders,
+            revenueToSalaryRoi,
+            revenuePerHour,
+            noticeStatus: empId ? (noticeStatusByEmpId.get(empId) || 'none') : 'none',
+          }
+        })
+        .filter((item) => {
+          if (requestedStore && !item.storesWorked.includes(requestedStore)) return false
+          if (!canAllStores && !item.storesWorked.some((k) => allowedSet.has(k))) return false
+          if (staffFilter && !item.displayName.toLowerCase().includes(staffFilter)) return false
+          return true
+        })
+
+      const sortKey = ['salary', 'workedRevenue', 'roi', 'payableHours'].includes(args.sort) ? args.sort : 'salary'
+      normalized.sort((a, b) => {
+        if (sortKey === 'roi') return (b.revenueToSalaryRoi ?? -1) - (a.revenueToSalaryRoi ?? -1)
+        if (sortKey === 'workedRevenue') return b.workedRevenue - a.workedRevenue
+        if (sortKey === 'payableHours') return b.payableHours - a.payableHours
+        return b.salary - a.salary
+      })
+
+      const rawLimit = Number(args.limit)
+      const limit = Number.isInteger(rawLimit) ? Math.min(Math.max(rawLimit, 1), 50) : 30
+      const totalSalaryYuan = round2(normalized.reduce((sum, e) => sum + e.salary, 0))
+      const totalWorkedRevenueYuan = round2(normalized.reduce((sum, e) => sum + e.workedRevenue, 0))
+      const totalPayableHours = round2(normalized.reduce((sum, e) => sum + e.payableHours, 0))
+      const blockers = (Array.isArray(result?.blockers) ? result.blockers : [])
+        .slice(0, 10)
+        .map((b) => ({
+          reason: String(b?.reason || ''),
+          detail: String(b?.detail || '').slice(0, 120),
+        }))
+
+      return {
+        ok: true,
+        unit: '元（yuan）',
+        period: {
+          periodType: period?.periodType || '',
+          periodKey: period?.periodKey || '',
+          periodStart: period?.periodStart || '',
+          periodEnd: period?.periodEnd || '',
+        },
+        mode: String(result?.mode || ''),
+        calculationReady: Boolean(result?.calculationReady),
+        issueReady: Boolean(result?.issueReady),
+        blockers,
+        roiDefinition: 'revenueToSalaryRoi = 按当日值班人数均摊的门店营业额(workedRevenue) ÷ 个人应发工资(salary)；不含商品成本、房租水电及企业承担社保/公积金，且并非按 POS 收银员下单归属。',
+        noticeSummary,
+        totals: {
+          employeeCount: normalized.length,
+          totalSalaryYuan,
+          totalWorkedRevenueYuan,
+          totalPayableHours,
+          overallRevenueToSalaryRoi: totalSalaryYuan > 0 ? round2(totalWorkedRevenueYuan / totalSalaryYuan) : null,
+        },
+        employees: normalized.slice(0, limit),
       }
     },
   }

@@ -79,7 +79,7 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
     user.bindingLegacyExempt !== true
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [aiOpen, setAiOpen] = useState(false)
-  const [aiStatus, setAiStatus] = useState({ allowed: false, enabled: false, remainingToday: null, dailyLimit: null })
+  const [aiStatus, setAiStatus] = useState({ allowed: false, enabled: false, remainingToday: null, dailyLimit: null, canViewPayroll: false })
   const [month, setMonth] = useState(() => {
     const d = new Date()
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
@@ -211,7 +211,7 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
   // 仅对可能具备 AI 权限的管理层账号探测一次 /v2/ai/status；staff/cashier/public/finance 彻底静默
   useEffect(() => {
     if (!canUseAiAssistant(user, { allowBoundManager: true })) {
-      setAiStatus({ allowed: false, enabled: false, remainingToday: null, dailyLimit: null })
+      setAiStatus({ allowed: false, enabled: false, remainingToday: null, dailyLimit: null, canViewPayroll: false })
       setAiOpen(false)
       return undefined
     }
@@ -224,10 +224,11 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
           enabled: Boolean(res.enabled),
           remainingToday: typeof res.remainingToday === 'number' ? res.remainingToday : null,
           dailyLimit: typeof res.dailyLimit === 'number' ? res.dailyLimit : null,
+          canViewPayroll: Boolean(res.canViewPayroll),
         })
       })
       .catch(() => {
-        if (!cancelled) setAiStatus({ allowed: false, enabled: false, remainingToday: null, dailyLimit: null })
+        if (!cancelled) setAiStatus({ allowed: false, enabled: false, remainingToday: null, dailyLimit: null, canViewPayroll: false })
       })
     return () => {
       cancelled = true
@@ -510,6 +511,7 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
               open={aiOpen}
               remainingToday={aiStatus.remainingToday}
               dailyLimit={aiStatus.dailyLimit}
+              canViewPayroll={Boolean(aiStatus.canViewPayroll)}
               onRemainingChange={(remainingToday) => setAiStatus((prev) => ({ ...prev, remainingToday }))}
               onClose={() => setAiOpen(false)}
             />
