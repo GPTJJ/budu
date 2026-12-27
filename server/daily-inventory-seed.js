@@ -134,12 +134,12 @@ export const DEFAULT_DAILY_INVENTORY_CATEGORIES = Object.freeze([
     name: '糖果-整盒',
     sortOrder: 10,
     showSum: true,
-    hintText: '整箱重量在2500g以上都视作1盒，盒子上会以✅标记',
+    hintText: '整箱重量在2500g以上都视作1箱，箱子上会以✅标记',
     items: [
       'No.1树莓', 'No.2柠檬', 'No.3百香果', 'No.4橙子',
       'No.5英式伯爵', 'No.6泰式奶茶', 'No.7抹茶', 'No.8榛子',
       'No.9海盐焦糖', 'No.10香草', 'No.11生椰拿铁', 'No.12巧克力',
-    ].map((name, i) => ({ name, unit: '盒', inputType: 'integer', lowThreshold: 0, sortOrder: (i + 1) * 10 })),
+    ].map((name, i) => ({ name, unit: '箱', inputType: 'integer', lowThreshold: 0, sortOrder: (i + 1) * 10 })),
   },
   {
     code: 'gift_box',

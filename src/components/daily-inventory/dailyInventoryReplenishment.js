@@ -1,5 +1,12 @@
 // 每日盘点前端补货建议计算与门店调拨预填载荷构造（与后端 server/daily-inventory.js 口径完全一致）
 
+export function normalizeDailyItemUnit(item) {
+  const raw = String(item?.unit || '').trim()
+  const catCode = item?.categoryCode || item?.category?.code || ''
+  if (catCode === 'candy_box' && (!raw || raw === '盒')) return '箱'
+  return raw
+}
+
 export function computeLiveReplenishment(item, entry) {
   if (!item || !entry) return null
   let urgency = null
@@ -36,8 +43,9 @@ export function computeLiveReplenishment(item, entry) {
     suggestedQty = Math.max(1, item.targetStock - actualValue)
   }
 
+  const effectiveUnit = normalizeDailyItemUnit(item)
   const prefix = urgency === 'out' ? '缺货' : '偏低'
-  const unitSuffix = item.unit ? ` ${item.unit}` : ''
+  const unitSuffix = effectiveUnit ? ` ${effectiveUnit}` : ''
   const suggestionLabel = suggestedQty !== null
     ? `${prefix} · 建议补 ${suggestedQty}${unitSuffix}`
     : (urgency === 'out' ? '缺货 · 急补' : '偏低 · 建议补')
@@ -52,9 +60,10 @@ export function computeLiveReplenishment(item, entry) {
   }
 }
 
-export function formatCountHintForTransfer({ inputType, value, unit, replenishment }) {
+export function formatCountHintForTransfer({ inputType, value, unit, categoryCode, replenishment }) {
   if (!replenishment) return ''
-  const unitSuffix = unit ? ` ${unit}` : ''
+  const effectiveUnit = normalizeDailyItemUnit({ unit, categoryCode })
+  const unitSuffix = effectiveUnit ? ` ${effectiveUnit}` : ''
   if (inputType === 'level') {
     const stateText = value === 0 ? '缺货' : '偏低'
     const actionText = replenishment.urgency === 'out' ? '急补' : '建议补'

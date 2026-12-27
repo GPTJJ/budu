@@ -475,7 +475,7 @@ test('每日库存盘点 Phase 1 全链路回归测试', async (t) => {
         earlyConfirmed: true,
         records: [
           { itemId: candy1.id, intValue: 5 },
-          { itemId: candy2.id, intValue: 0 }, // 糖果包装品，targetStock=3 -> 缺货 · 建议补 3 盒，可调拨
+          { itemId: candy2.id, intValue: 0 }, // 糖果包装品，targetStock=1 -> 缺货 · 建议补 1 箱，可调拨
           { itemId: sampleItem.id, intValue: 0 }, // 生巧试吃，isActive=false, transferEnabled=true, targetStock=2 -> 可调拨
           { itemId: mat1.id, levelValue: 0 }, // 物料三档 -> 缺货 · 急补，可调拨
           { itemId: senxingItem.id, intValue: 0 }, // 森醒 -> 非调拨合作品
@@ -492,7 +492,7 @@ test('每日库存盘点 Phase 1 全链路回归测试', async (t) => {
     assert.equal(gsSummary.nonTransferableAlertCount, 2)
 
     const alertByItemId = new Map(ov.json.alerts.map((a) => [a.itemId, a]))
-    assert.equal(alertByItemId.get(candy2.id).replenishment.suggestionLabel, '缺货 · 建议补 1 盒')
+    assert.equal(alertByItemId.get(candy2.id).replenishment.suggestionLabel, '缺货 · 建议补 1 箱')
     assert.equal(alertByItemId.get(candy2.id).replenishment.transferable, true)
     assert.equal(alertByItemId.get(sampleItem.id).replenishment.suggestionLabel, '缺货 · 建议补 1 盒')
     assert.equal(alertByItemId.get(sampleItem.id).replenishment.transferable, true)

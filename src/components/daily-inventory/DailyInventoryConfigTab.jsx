@@ -600,7 +600,7 @@ export default function DailyInventoryConfigTab({ storeKey: controlledStoreKey, 
                   </select>
                 </label>
                 <label className="block">
-                  <span className="mb-1 block text-xs font-semibold text-slate-500">单位（如 盒/包/盆）</span>
+                  <span className="mb-1 block text-xs font-semibold text-slate-500">单位（如 箱/盒/包/盆）</span>
                   <input
                     value={itemModal.unit || ''}
                     onChange={(e) => setItemModal((s) => ({ ...s, unit: e.target.value }))}

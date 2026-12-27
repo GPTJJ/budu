@@ -44,6 +44,8 @@
 
       const storeName = (key) => stores.find((s) => s.key === key)?.name || stores[0].name
 
+      const scenario = new URLSearchParams(location.search).get('scenario') || ''
+
       window.fetch = async (url, options = {}) => {
         const parsed = new URL(String(url), location.origin)
         window.__requests.push({ path: parsed.pathname, search: parsed.search, method: options.method || 'GET' })
@@ -51,6 +53,125 @@
         if (parsed.pathname === '/api/v2/daily-inventory/sheet') {
           const storeKey = parsed.searchParams.get('storeKey') || stores[0].key
           const date = parsed.searchParams.get('date') || '2026-12-26'
+          if (scenario === 'candy-in-transit') {
+            return json({
+              ok: true,
+              storeKey,
+              storeName: storeName(storeKey),
+              date,
+              earliestTime: '20:45',
+              previousDate: '2026-12-25',
+              stores,
+              sheet: {
+                id: 'sheet-preview',
+                storeKey,
+                date,
+                status: 'submitted',
+                counterUserId: 'dev-1',
+                counterName: '测试管理员',
+                submittedAt: '2026-12-26T13:10:00.000Z',
+                version: 1,
+                updatedAt: '2026-12-26T13:10:00.000Z',
+              },
+              permissions: {
+                canEdit: true,
+                canSubmit: true,
+                canRevise: true,
+                isLockedByDate: false,
+                isSubmitted: true,
+                lockReason: '',
+              },
+              categories: [
+                {
+                  id: 'dic-candy_box',
+                  code: 'candy_box',
+                  name: '糖果-整盒',
+                  sortOrder: 10,
+                  showSum: true,
+                  hintText: '整箱重量在2500g以上都视作1箱，箱子上会以✅标记',
+                  items: [
+                    {
+                      id: 'dii-candy_box-01',
+                      categoryCode: 'candy_box',
+                      name: 'No.1树莓',
+                      unit: '箱',
+                      inputType: 'integer',
+                      lowThreshold: 0,
+                      targetStock: 1,
+                      transferable: true,
+                      inventoryItem: { id: 'sku-01', name: 'NO.1树莓', category: 'product' },
+                      inTransitQty: 5,
+                      inTransitQtyText: '5',
+                      inTransitUnit: '箱',
+                      inTransitOrderCount: 1,
+                      intValue: 3,
+                      prevIntValue: 2,
+                      levelValue: null,
+                      note: '',
+                    },
+                    {
+                      id: 'dii-candy_box-06',
+                      categoryCode: 'candy_box',
+                      name: 'No.6泰式奶茶',
+                      unit: '箱',
+                      inputType: 'integer',
+                      lowThreshold: 0,
+                      targetStock: 1,
+                      transferable: true,
+                      inventoryItem: { id: 'sku-06', name: 'NO.6泰式奶茶', category: 'product' },
+                      inTransitQty: 0,
+                      inTransitQtyText: '',
+                      inTransitUnit: '',
+                      inTransitOrderCount: 0,
+                      intValue: 0,
+                      prevIntValue: 1,
+                      levelValue: null,
+                      note: '',
+                    },
+                    {
+                      id: 'dii-candy_box-11',
+                      categoryCode: 'candy_box',
+                      name: 'No.11生椰拿铁',
+                      unit: '盒', // 故意验证前端单位兜底（旧值“盒”->“箱”）
+                      inputType: 'integer',
+                      lowThreshold: 0,
+                      targetStock: 1,
+                      transferable: true,
+                      inventoryItem: { id: 'sku-11', name: 'NO.11生椰拿铁', category: 'product' },
+                      inTransitQty: 10,
+                      inTransitQtyText: '10',
+                      inTransitUnit: '箱',
+                      inTransitOrderCount: 2,
+                      intValue: 0,
+                      prevIntValue: 0,
+                      levelValue: null,
+                      note: '',
+                    },
+                    {
+                      id: 'dii-candy_box-12',
+                      categoryCode: 'candy_box',
+                      name: 'No.12巧克力',
+                      unit: '箱',
+                      inputType: 'integer',
+                      lowThreshold: 0,
+                      targetStock: 1,
+                      transferable: true,
+                      inventoryItem: { id: 'sku-12', name: 'NO.0 巧克力', category: 'product' },
+                      inTransitQty: 2.5,
+                      inTransitQtyText: '2.5',
+                      inTransitUnit: '箱',
+                      inTransitOrderCount: 1,
+                      intValue: 2,
+                      prevIntValue: 2,
+                      levelValue: null,
+                      note: '',
+                    },
+                  ],
+                },
+              ],
+              audits: [],
+            })
+          }
           return json({
             storeKey,
             storeName: storeName(storeKey),

@@ -192,6 +192,145 @@ export function evaluateTransferability(item) {
   return { transferable: true, nonTransferReason: '' }
 }
 
+const CANDY_OLD_HINT_TEXT = '整箱重量在2500g以上都视作1盒，盒子上会以✅标记'
+const CANDY_NEW_HINT_TEXT = '整箱重量在2500g以上都视作1箱，箱子上会以✅标记'
+
+export function normalizeDailyInventoryUnit(categoryCode, unit) {
+  const raw = String(unit || '').trim()
+  if (categoryCode === 'candy_box' && (!raw || raw === '盒')) return '箱'
+  return raw
+}
+
+export function normalizeDailyInventoryHintText(categoryCode, hintText) {
+  const raw = String(hintText || '')
+  if (categoryCode === 'candy_box' && raw === CANDY_OLD_HINT_TEXT) return CANDY_NEW_HINT_TEXT
+  return raw
+}
+
+const QTY_SCALE = 1000n
+
+function decimalToScaledBigInt(val) {
+  if (val === null || val === undefined || val === '') return 0n
+  const s = typeof val === 'object' && typeof val.toString === 'function' ? val.toString().trim() : String(val).trim()
+  if (!s) return 0n
+  const match = /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(s)
+  if (!match) {
+    const num = Number(s)
+    if (!Number.isFinite(num) || num <= 0) return 0n
+    return BigInt(Math.round(num * 1000))
+  }
+  const [, sign, whole, frac = ''] = match
+  if (sign === '-') return 0n
+  const paddedFrac = frac.slice(0, 3).padEnd(3, '0')
+  const scaled = BigInt(whole) * QTY_SCALE + BigInt(paddedFrac)
+  return scaled > 0n ? scaled : 0n
+}
+
+function formatScaledBigInt(scaled) {
+  if (scaled <= 0n) return '0'
+  const whole = scaled / QTY_SCALE
+  const frac = (scaled % QTY_SCALE).toString().padStart(3, '0').replace(/0+$/, '')
+  return frac ? `${whole}.${frac}` : whole.toString()
+}
+
+const IN_TRANSIT_ORDER_STATUSES = Object.freeze(['ORDERED', 'RECEIVING'])
+
+/**
+ * 纯函数：按工厂采购单计算某门店各 SKU 的在途数量。
+ * 仅计入 status IN ('ORDERED', 'RECEIVING') 且 storeKey 匹配的 ProcurementOrder；
+ * 仅扣减 receipt.status === 'APPROVED' 的已核准收货量；
+ * 按每条明细行 max(0, orderedQty - approvedReceivedQty) 独立扣减，不跨单冲抵。
+ */
+export function computeProcurementInTransitByItem(orders, { storeKey = '' } = {}) {
+  const agg = new Map()
+  for (const order of orders || []) {
+    if (!order || !IN_TRANSIT_ORDER_STATUSES.includes(order.status)) continue
+    if (storeKey && order.storeKey !== storeKey) continue
+
+    const approvedByLineId = new Map()
+    for (const receipt of order.receipts || []) {
+      if (!receipt || receipt.status !== 'APPROVED') continue
+      for (const rl of receipt.lines || []) {
+        if (!rl?.orderLineId) continue
+        const qty = decimalToScaledBigInt(rl.receivedQty)
+        if (qty <= 0n) continue
+        approvedByLineId.set(rl.orderLineId, (approvedByLineId.get(rl.orderLineId) || 0n) + qty)
+      }
+    }
+
+    for (const line of order.lines || []) {
+      if (!line?.inventoryItemId) continue
+      const orderedScaled = decimalToScaledBigInt(line.orderedQty)
+      const receivedScaled = approvedByLineId.get(line.id) || 0n
+      const remainingScaled = orderedScaled > receivedScaled ? orderedScaled - receivedScaled : 0n
+      if (remainingScaled <= 0n) continue
+
+      let entry = agg.get(line.inventoryItemId)
+      if (!entry) {
+        entry = { totalScaled: 0n, orderIds: new Set(), units: new Set() }
+        agg.set(line.inventoryItemId, entry)
+      }
+      entry.totalScaled += remainingScaled
+      if (order.id) entry.orderIds.add(order.id)
+      const u = String(line.unitSnapshot || '').trim()
+      if (u) entry.units.add(u)
+    }
+  }
+
+  const out = new Map()
+  for (const [inventoryItemId, entry] of agg.entries()) {
+    if (entry.totalScaled <= 0n) continue
+    const quantityText = formatScaledBigInt(entry.totalScaled)
+    out.set(inventoryItemId, {
+      quantity: Number(quantityText),
+      quantityText,
+      unit: entry.units.size === 1 ? [...entry.units][0] : '',
+      orderCount: entry.orderIds.size,
+    })
+  }
+  return out
+}
+
+export async function loadStoreProcurementInTransit(storeKey, inventoryItemIds, db = prisma) {
+  const key = String(storeKey || '').trim()
+  const uniqueIds = [...new Set((inventoryItemIds || []).map((id) => String(id || '').trim()).filter(Boolean))]
+  if (!key || uniqueIds.length === 0) return new Map()
+  const orders = await db.procurementOrder.findMany({
+    where: {
+      storeKey: key,
+      status: { in: [...IN_TRANSIT_ORDER_STATUSES] },
+      lines: { some: { inventoryItemId: { in: uniqueIds } } },
+    },
+    select: {
+      id: true,
+      storeKey: true,
+      status: true,
+      lines: {
+        select: {
+          id: true,
+          inventoryItemId: true,
+          unitSnapshot: true,
+          orderedQty: true,
+        },
+      },
+      receipts: {
+        where: { status: 'APPROVED' },
+        select: {
+          id: true,
+          status: true,
+          lines: {
+            select: {
+              orderLineId: true,
+              receivedQty: true,
+            },
+          },
+        },
+      },
+    },
+  })
+  return computeProcurementInTransitByItem(orders, { storeKey: key })
+}
+
 /** 计算缺货/偏低记录的统一补货建议与可调拨状态 */
 export function computeReplenishment(item, record) {
   const flag = isLowOrOut(item, record)
@@ -207,8 +346,9 @@ export function computeReplenishment(item, record) {
   ) {
     suggestedQty = Math.max(1, item.targetStock - record.intValue)
   }
+  const effectiveUnit = normalizeDailyInventoryUnit(item?.category?.code || item?.categoryCode, item.unit)
   const prefix = urgency === 'out' ? '缺货' : '偏低'
-  const unitSuffix = item.unit ? ` ${item.unit}` : ''
+  const unitSuffix = effectiveUnit ? ` ${effectiveUnit}` : ''
   const suggestionLabel = suggestedQty !== null
     ? `${prefix} · 建议补 ${suggestedQty}${unitSuffix}`
     : (urgency === 'out' ? '缺货 · 急补' : '偏低 · 建议补')
@@ -628,31 +768,35 @@ dailyInventoryRouter.get('/daily-inventory/status', wrap(async (req, res) => {
 }))
 
 // ---------------- 2. 获取门店盘点单与品项清单 ----------------
-dailyInventoryRouter.get('/daily-inventory/sheet', wrap(async (req, res) => {
-  if (!dbReady()) throw makeError('数据库未配置', 503)
-  await ensureTemplatesReady()
-  const now = getShanghaiNow()
-  const stores = await accessibleStoresFor(req.user)
-  const defaultStore = stores[0]?.key || ''
-  const storeKey = assertStoreAccess(req.user, req.query.storeKey || defaultStore)
-  const { dateStr, dateObj } = parseDateStr(req.query.date, now.dateStr)
-
-  const [enabledItems, storeConfig, sheet, prevSheet] = await Promise.all([
-    loadEnabledStoreItems(storeKey),
-    prisma.dailyInventoryStoreConfig.findUnique({ where: { storeKey } }),
-    prisma.dailyInventorySheet.findUnique({
+export async function buildDailyInventorySheetPayload({
+  user,
+  storeKey,
+  dateStr,
+  dateObj,
+  now = getShanghaiNow(),
+  stores = null,
+  db = prisma,
+}) {
+  const [resolvedStores, enabledItems, storeConfig, sheet, prevSheet] = await Promise.all([
+    stores ? Promise.resolve(stores) : accessibleStoresFor(user, db),
+    loadEnabledStoreItems(storeKey, db),
+    db.dailyInventoryStoreConfig.findUnique({ where: { storeKey } }),
+    db.dailyInventorySheet.findUnique({
       where: { storeKey_date: { storeKey, date: dateObj } },
       include: {
         records: true,
         audits: { orderBy: { createdAt: 'desc' }, take: 20 },
       },
     }),
-    prisma.dailyInventorySheet.findFirst({
+    db.dailyInventorySheet.findFirst({
       where: { storeKey, status: 'submitted', date: { lt: dateObj } },
       orderBy: { date: 'desc' },
       include: { records: true },
     }),
   ])
+
+  const inventoryItemIds = enabledItems.map((it) => it.inventoryItemId).filter(Boolean)
+  const inTransitMap = await loadStoreProcurementInTransit(storeKey, inventoryItemIds, db)
 
   const recordMap = new Map((sheet?.records || []).map((r) => [r.itemId, r]))
   const prevMap = new Map((prevSheet?.records || []).map((r) => [r.itemId, r]))
@@ -667,20 +811,26 @@ dailyInventoryRouter.get('/daily-inventory/sheet', wrap(async (req, res) => {
         name: cat.name,
         sortOrder: cat.sortOrder,
         showSum: cat.showSum,
-        hintText: cat.hintText,
+        hintText: normalizeDailyInventoryHintText(cat.code, cat.hintText),
         items: [],
       })
     }
     const rec = recordMap.get(it.id) || null
     const prev = prevMap.get(it.id) || null
+    const effectiveUnit = normalizeDailyInventoryUnit(cat.code, it.unit)
     const transferMeta = evaluateTransferability(it)
-    const replenishment = computeReplenishment(it, rec)
+    const replenishment = computeReplenishment({ ...it, unit: effectiveUnit }, rec)
+    const inTransit = it.inventoryItemId ? inTransitMap.get(it.inventoryItemId) : null
+    const hasInTransit = Boolean(inTransit && inTransit.quantity > 0)
+    const inTransitUnit = hasInTransit
+      ? normalizeDailyInventoryUnit(cat.code, inTransit.unit || effectiveUnit)
+      : ''
     catGroups.get(cat.id).items.push({
       id: it.id,
       categoryId: it.categoryId,
       categoryCode: cat.code,
       name: it.name,
-      unit: it.unit,
+      unit: effectiveUnit,
       inputType: it.inputType,
       lowThreshold: it.lowThreshold,
       targetStock: it.targetStock ?? null,
@@ -689,6 +839,10 @@ dailyInventoryRouter.get('/daily-inventory/sheet', wrap(async (req, res) => {
       transferable: transferMeta.transferable,
       nonTransferReason: transferMeta.nonTransferReason,
       replenishment,
+      inTransitQty: hasInTransit ? inTransit.quantity : 0,
+      inTransitQtyText: hasInTransit ? inTransit.quantityText : '',
+      inTransitUnit,
+      inTransitOrderCount: hasInTransit ? inTransit.orderCount : 0,
       sortOrder: it.effectiveSortOrder,
       intValue: rec ? rec.intValue : null,
       levelValue: rec ? rec.levelValue : null,
@@ -698,16 +852,16 @@ dailyInventoryRouter.get('/daily-inventory/sheet', wrap(async (req, res) => {
     })
   }
 
-  const permissions = evaluateSheetPermissions(req.user, dateStr, sheet, now.dateStr)
-  res.json({
+  const permissions = evaluateSheetPermissions(user, dateStr, sheet, now.dateStr)
+  return {
     ok: true,
     storeKey,
-    storeName: stores.find((s) => s.key === storeKey)?.name || fixedStoreName(storeKey, storeKey),
+    storeName: resolvedStores.find((s) => s.key === storeKey)?.name || fixedStoreName(storeKey, storeKey),
     date: dateStr,
     serverTime: now,
     earliestTime: storeConfig?.earliestTime || STORE_EARLIEST_TIMES[storeKey] || '21:45',
     previousDate: prevSheet ? formatDateOnly(prevSheet.date) : null,
-    stores,
+    stores: resolvedStores,
     permissions,
     sheet: sheet
       ? {
@@ -732,7 +886,26 @@ dailyInventoryRouter.get('/daily-inventory/sheet', wrap(async (req, res) => {
       afterJson: a.afterJson,
       createdAt: a.createdAt.toISOString(),
     })),
+  }
+}
+
+dailyInventoryRouter.get('/daily-inventory/sheet', wrap(async (req, res) => {
+  if (!dbReady()) throw makeError('数据库未配置', 503)
+  await ensureTemplatesReady()
+  const now = getShanghaiNow()
+  const stores = await accessibleStoresFor(req.user)
+  const defaultStore = stores[0]?.key || ''
+  const storeKey = assertStoreAccess(req.user, req.query.storeKey || defaultStore)
+  const { dateStr, dateObj } = parseDateStr(req.query.date, now.dateStr)
+  const payload = await buildDailyInventorySheetPayload({
+    user: req.user,
+    storeKey,
+    dateStr,
+    dateObj,
+    now,
+    stores,
   })
+  res.json(payload)
 }))
 
 // ---------------- 3. 一键沿用最近一次已提交数据（仅预填/存草稿，不自动提交） ----------------
@@ -1176,7 +1349,8 @@ dailyInventoryRouter.get('/daily-inventory/overview', wrap(async (req, res) => {
         if (flag.isOut) outCount += 1
         if (flag.isLow) lowCount += 1
         if (flag.isOut || flag.isLow) {
-          const replenishment = computeReplenishment(it, rec)
+          const effectiveUnit = normalizeDailyInventoryUnit(it.category.code, it.unit)
+          const replenishment = computeReplenishment({ ...it, unit: effectiveUnit }, rec)
           if (replenishment?.transferable) transferableAlertCount += 1
           else nonTransferableAlertCount += 1
           alerts.push({
@@ -1186,13 +1360,13 @@ dailyInventoryRouter.get('/daily-inventory/overview', wrap(async (req, res) => {
             categoryName: it.category.name,
             itemId: it.id,
             itemName: it.name,
-            unit: it.unit,
+            unit: effectiveUnit,
             inputType: it.inputType,
             targetStock: it.targetStock ?? null,
             inventoryItemId: it.inventoryItemId || null,
             inventoryItem: serializeInventoryItemSummary(it.inventoryItem),
             value: it.inputType === 'level' ? rec.levelValue : rec.intValue,
-            valueText: it.inputType === 'level' ? levelLabel(rec.levelValue) : `${rec.intValue}${it.unit}`,
+            valueText: it.inputType === 'level' ? levelLabel(rec.levelValue) : `${rec.intValue}${effectiveUnit}`,
             severity: flag.isOut ? 'out' : 'low',
             replenishment,
           })
@@ -1287,7 +1461,7 @@ dailyInventoryRouter.get('/daily-inventory/export', wrap(async (req, res) => {
       matrix.push([
         cat.name,
         it.name,
-        it.inputType === 'level' ? '三档' : it.unit,
+        it.inputType === 'level' ? '三档' : normalizeDailyInventoryUnit(cat.code, it.unit),
         ...dates.map((d) => {
           const sh = sheetByDate.get(d)
           const rec = sh?.records?.find((r) => r.itemId === it.id)
@@ -1438,7 +1612,7 @@ dailyInventoryRouter.get('/daily-inventory/history-preview', wrap(async (req, re
         name: cat.name,
         sortOrder: cat.sortOrder,
         showSum: Boolean(cat.showSum),
-        hintText: cat.hintText || '',
+        hintText: normalizeDailyInventoryHintText(cat.code, cat.hintText),
         items: [],
         sumsByDate: cat.showSum ? {} : undefined,
       })
@@ -1465,7 +1639,7 @@ dailyInventoryRouter.get('/daily-inventory/history-preview', wrap(async (req, re
     catGroups.get(cat.id).items.push({
       id: it.id,
       name: it.name,
-      unit: it.unit || '',
+      unit: normalizeDailyInventoryUnit(cat.code, it.unit),
       inputType: it.inputType,
       lowThreshold: it.lowThreshold ?? null,
       hasAlertInRange,
@@ -1566,7 +1740,7 @@ dailyInventoryRouter.get('/daily-inventory/config', wrap(async (req, res) => {
       id: it.id,
       categoryId: it.categoryId,
       name: it.name,
-      unit: it.unit,
+      unit: normalizeDailyInventoryUnit(it.category?.code, it.unit),
       inputType: it.inputType,
       lowThreshold: it.lowThreshold,
       targetStock: it.targetStock ?? null,
@@ -1584,7 +1758,10 @@ dailyInventoryRouter.get('/daily-inventory/config', wrap(async (req, res) => {
   res.json({
     ok: true,
     stores,
-    categories,
+    categories: categories.map((cat) => ({
+      ...cat,
+      hintText: normalizeDailyInventoryHintText(cat.code, cat.hintText),
+    })),
     items: serializedItems,
     masterItems,
     storeConfigs: freshStoreConfigs,

@@ -23,7 +23,11 @@ import { t } from '../../utils/text'
 import { hasInventoryTransferAll } from '../../../shared/accountPermissions'
 import BuduSuccessFeedback from '../feedback/BuduSuccessFeedback'
 import { OverlayPanel, OverlayViewport } from '../overlay/OverlayPrimitives'
-import { buildTransferPrefillPayload, computeLiveReplenishment } from './dailyInventoryReplenishment'
+import {
+  buildTransferPrefillPayload,
+  computeLiveReplenishment,
+  normalizeDailyItemUnit,
+} from './dailyInventoryReplenishment'
 
 const LEVEL_OPTIONS = [
   { value: 2, label: '充足', activeCls: 'border-slate-700 bg-slate-700 text-white shadow-sm', idleCls: 'border-slate-200 bg-white text-slate-600' },
@@ -821,12 +825,17 @@ export default function DailyInventoryCountTab({
                       const prevRefText = isLevel
                         ? (it.prevLevelValue !== null && it.prevLevelValue !== undefined ? `昨日 ${levelText(it.prevLevelValue)}` : '')
                         : (it.prevIntValue !== null && it.prevIntValue !== undefined ? `昨日 ${it.prevIntValue}` : '')
+                      const displayUnit = normalizeDailyItemUnit(it)
+                      const inTransitQty = Number(it.inTransitQty || 0)
+                      const hasInTransit = Number.isFinite(inTransitQty) && inTransitQty > 0
+                      const inTransitText = it.inTransitQtyText || String(inTransitQty)
+                      const inTransitUnit = it.inTransitUnit || displayUnit
 
                       return (
                         <div
                           key={it.id}
                           data-testid={`daily-inv-row-${it.id}`}
-                          className={`flex min-h-[60px] items-center justify-between gap-2 px-3.5 py-2.5 transition ${
+                          className={`flex min-h-[60px] items-center justify-between gap-2 px-3.5 py-3 transition ${
                             alert === 'out'
                               ? 'bg-rose-50/50'
                               : alert === 'low'
@@ -836,43 +845,59 @@ export default function DailyInventoryCountTab({
                                   : ''
                           }`}
                         >
-                          {/* 左侧品项信息 */}
+                          {/* 左侧品项信息：品名 / 状态标签（缺货建议 + 采购在途）/ 辅助参考行分层避免 390px 裁切遮挡 */}
                           <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
+                            <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
                               <span className="break-words text-[15px] font-semibold leading-5 text-slate-800">
                                 {it.name}
                               </span>
-                              {it.unit && (
-                                <span className="shrink-0 text-[11px] text-slate-400">({it.unit})</span>
+                              {displayUnit && (
+                                <span className="shrink-0 text-[11px] leading-4 text-slate-400">({displayUnit})</span>
                               )}
                               {!filled && (
-                                <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-400">
+                                <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium leading-4 text-slate-400">
                                   未填
                                 </span>
                               )}
-                              {liveRep && (
-                                <span
-                                  data-testid={`daily-inv-suggestion-${it.id}`}
-                                  className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                                    alert === 'out'
-                                      ? 'bg-rose-100 text-rose-600'
-                                      : 'bg-sky-100 text-sky-700'
-                                  }`}
-                                >
-                                  {liveRep.suggestionLabel}
-                                </span>
-                              )}
                             </div>
+                            {(liveRep || hasInTransit) && (
+                              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                                {liveRep && (
+                                  <span
+                                    data-testid={`daily-inv-suggestion-${it.id}`}
+                                    className={`inline-flex shrink-0 items-center whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-bold leading-4 ${
+                                      alert === 'out'
+                                        ? 'bg-rose-100 text-rose-600'
+                                        : 'bg-sky-100 text-sky-700'
+                                    }`}
+                                  >
+                                    {liveRep.suggestionLabel}
+                                  </span>
+                                )}
+                                {hasInTransit && (
+                                  <span
+                                    data-testid={`daily-inv-intransit-${it.id}`}
+                                    className="inline-flex shrink-0 items-center whitespace-nowrap rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-bold leading-4 tabular-nums text-indigo-700 ring-1 ring-inset ring-indigo-200/80"
+                                  >
+                                    在途 {inTransitText}{inTransitUnit ? ` ${inTransitUnit}` : ''}
+                                  </span>
+                                )}
+                              </div>
+                            )}
                             {(prevRefText || diffText || (liveRep && !liveRep.transferable)) && (
-                              <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
-                                {prevRefText && <span className="tabular-nums">{prevRefText}</span>}
+                              <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] leading-4 text-slate-400">
+                                {prevRefText && (
+                                  <span data-testid={`daily-inv-prev-${it.id}`} className="tabular-nums">
+                                    {prevRefText}
+                                  </span>
+                                )}
                                 {diffText && (
-                                  <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${diffCls}`}>
+                                  <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold leading-4 tabular-nums ${diffCls}`}>
                                     {diffText}
                                   </span>
                                 )}
                                 {liveRep && !liveRep.transferable && (
-                                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-400">
+                                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium leading-4 text-slate-400">
                                     {liveRep.nonTransferReason}
                                   </span>
                                 )}
