@@ -23,7 +23,15 @@ import {
   canUseAiAssetCenterTool,
   loadArchiveCardsByIds as defaultLoadArchiveCardsByIds,
 } from './asset-center.js'
-import { canUseAiPayrollTool, hasReportAllStores, isSuperUser } from '../shared/accountPermissions.js'
+import {
+  MODULE_KEYS,
+  canUseAiPayrollTool,
+  hasInventoryTransferAll,
+  hasModuleAccess,
+  hasReportAllStores,
+  isSuperUser,
+} from '../shared/accountPermissions.js'
+import { createAiExportStore } from './ai-export.js'
 import { FIXED_STORES, fixedStoreName } from '../shared/storeDirectory.js'
 
 const MAX_TOOL_OUTPUT_CHARS = 16000
@@ -393,6 +401,75 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'get_store_transfers',
+      description: '查询真实门店库存调拨记录（来自 TransferRequest，含调出/调入中文门店名、状态、货品明细与数量汇总）。支持按门店（中文名或 key）、日期区间（默认本月）、方向（all/in/out）、状态和关键词筛选（权限由服务端实时校验，请直接调用）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          store: { type: 'string', description: '可选，门店中文名或 key（留空查权限内全部门店）' },
+          from: { type: 'string', description: '可选，开始日期 YYYY-MM-DD，默认北京时间本月 1 日' },
+          to: { type: 'string', description: '可选，结束日期 YYYY-MM-DD，默认北京时间今日，最长 180 天' },
+          direction: {
+            type: 'string',
+            enum: ['all', 'in', 'out'],
+            description: '可选，调拨方向：all（全部，默认）/ in（调入）/ out（调出）',
+          },
+          status: {
+            type: 'string',
+            enum: ['pending', 'shipped', 'received', 'withdrawn'],
+            description: '可选，状态筛选：pending / shipped / received / withdrawn',
+          },
+          search: { type: 'string', description: '可选，按货品名称或备注关键词筛选（限 50 字）' },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'generate_export_file',
+      description: '将已查到的真实经营/调拨/排班/销售等数据生成可预览、可下载的真实 Excel（.xlsx）或中文 PDF（.pdf）文件卡片。系统会自动将文件卡片附在回答下方供用户预览或下载；请先调用查询工具拿到真实数据后再调用本工具。',
+      parameters: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: '文件标题（用于文件名与报表表头，如：2026年12月通盈店调拨记录）' },
+          format: {
+            type: 'string',
+            enum: ['xlsx', 'pdf'],
+            description: '导出格式：xlsx（Excel 表格，默认）或 pdf（中文排版 PDF）',
+          },
+          sheetName: { type: 'string', description: '可选，主工作表名称，默认「明细」' },
+          columns: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '必填，表头列名数组（1–30 列）',
+          },
+          rows: {
+            type: 'array',
+            items: {
+              type: 'array',
+              items: { type: ['string', 'number', 'null'] },
+            },
+            description: '必填，数据行二维数组（1–500 行，列顺序须与 columns 对应）',
+          },
+          summaryRows: {
+            type: 'array',
+            items: {
+              type: 'array',
+              items: { type: ['string', 'number', 'null'] },
+            },
+            description: '可选，汇总表二维数组（Excel 将生成独立的「汇总」Sheet）',
+          },
+        },
+        required: ['title', 'columns', 'rows'],
+        additionalProperties: false,
+      },
+    },
+  },
 ])
 
 export function createAiToolRegistry({
@@ -411,9 +488,11 @@ export function createAiToolRegistry({
   summarizePendingStoreServices = defaultSummarizePendingStoreServices,
   buildAssetCenterSummarySafe = defaultBuildAssetCenterSummarySafe,
   loadArchiveCardsByIds = defaultLoadArchiveCardsByIds,
+  exportStore = null,
   getShanghaiNow = defaultGetShanghaiNow,
   db = prisma,
 } = {}) {
+  const activeExportStore = exportStore || createAiExportStore()
   const handlers = {
     async get_sales_summary(user, args = {}) {
       const today = getShanghaiNow().dateStr
@@ -1194,6 +1273,179 @@ export function createAiToolRegistry({
           ...rest,
           storeName: resolveStoreDisplayName(storeKey, storeNameMap, rest.storeName, { allowEmpty: true }),
         })),
+      }
+    },
+
+    async get_store_transfers(user, args = {}) {
+      if (!user || user.status !== 'active' || user.role === 'manager' || !['developer', 'admin'].includes(user.role)) {
+        return { ok: false, status: 403, error: '当前账号无权通过 AI 查询门店调拨记录' }
+      }
+      if (!hasModuleAccess(user, MODULE_KEYS.INVENTORY_TRANSFER)) {
+        return { ok: false, status: 403, error: '当前账号未开通库存调拨查看权限' }
+      }
+      if (!db?.transferRequest?.findMany) {
+        return { ok: false, status: 503, error: '调拨查询服务暂不可用' }
+      }
+
+      const storeNameMap = await loadStoreDisplayNameMap(db)
+      const requestedStore = resolveStoreFilterParam(args.store, storeNameMap)
+      const canAll = user.role === 'developer'
+        || user.permissions?.inventoryTransferAll === true
+        || (hasInventoryTransferAll(user) && hasReportAllStores(user))
+      const allowedStores = Array.isArray(user?.storeKeys)
+        ? user.storeKeys.map((k) => String(k || '').trim()).filter(Boolean)
+        : []
+      const allowedSet = new Set(allowedStores)
+      if (!canAll) {
+        if (allowedStores.length === 0) {
+          return { ok: false, status: 403, error: '当前账号未绑定可查看门店，无权查询调拨记录' }
+        }
+        if (requestedStore && !allowedSet.has(requestedStore)) {
+          return { ok: false, status: 403, error: '无权查看所选门店调拨记录' }
+        }
+      }
+
+      const today = getShanghaiNow().dateStr
+      const defaultFrom = `${today.slice(0, 7)}-01`
+      const from = cleanOptionalDate(args.from, defaultFrom)
+      const to = cleanOptionalDate(args.to, today)
+      if (!from || !to) return { ok: false, status: 400, error: '日期格式应为 YYYY-MM-DD' }
+      if (from > to) return { ok: false, status: 400, error: '开始日期不能晚于结束日期' }
+      const spanDays = Math.round((new Date(`${to}T00:00:00Z`) - new Date(`${from}T00:00:00Z`)) / 86400000) + 1
+      if (spanDays > 180) return { ok: false, status: 400, error: '调拨查询时间范围不能超过 180 天' }
+
+      const direction = ['all', 'in', 'out'].includes(args.direction) ? args.direction : 'all'
+      const statusFilter = ['pending', 'shipped', 'received', 'withdrawn'].includes(args.status) ? args.status : ''
+      const search = String(args.search ?? '').trim().slice(0, 50).toLowerCase()
+
+      const where = {
+        deletedAt: null,
+        purpose: 'REAL',
+        createdAt: {
+          gte: new Date(`${from}T00:00:00+08:00`),
+          lte: new Date(`${to}T23:59:59.999+08:00`),
+        },
+      }
+      if (statusFilter) where.status = statusFilter
+      if (requestedStore) {
+        if (direction === 'in') where.toStoreKey = requestedStore
+        else if (direction === 'out') where.fromStoreKey = requestedStore
+        else where.OR = [{ fromStoreKey: requestedStore }, { toStoreKey: requestedStore }]
+      } else if (!canAll) {
+        if (direction === 'in') where.toStoreKey = { in: allowedStores }
+        else if (direction === 'out') where.fromStoreKey = { in: allowedStores }
+        else where.OR = [{ fromStoreKey: { in: allowedStores } }, { toStoreKey: { in: allowedStores } }]
+      }
+
+      const rawRows = await db.transferRequest.findMany({
+        where,
+        include: {
+          items: { include: { item: { select: { name: true, unit: true } } } },
+          fromStore: { select: { key: true, name: true } },
+          toStore: { select: { key: true, name: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+      })
+
+      const STATUS_LABELS = {
+        pending: '待备货',
+        shipped: '已发出',
+        received: '已签收',
+        withdrawn: '已撤回',
+      }
+
+      const rows = []
+      const byStatus = {}
+      let totalItemQuantity = 0
+
+      for (const r of rawRows || []) {
+        const fromStoreName = resolveStoreDisplayName(
+          r.fromStoreKey,
+          storeNameMap,
+          r.fromLocationName || r.fromStore?.name || '',
+        )
+        const toStoreName = resolveStoreDisplayName(
+          r.toStoreKey,
+          storeNameMap,
+          r.toLocationName || r.toStore?.name || '',
+        )
+        const items = (Array.isArray(r.items) ? r.items : []).map((it) => {
+          const itemName = String(it?.itemNameSnapshot || it?.item?.name || '未命名货品')
+          const unit = String(it?.quantityUnit && it.quantityUnit !== 'legacy' ? it.quantityUnit : (it?.item?.unit || ''))
+          const quantity = Number(it?.quantity || 0)
+          const shippedQuantity = it?.shippedQuantity !== null && it?.shippedQuantity !== undefined
+            ? Number(it.shippedQuantity)
+            : null
+          return {
+            itemName,
+            quantity,
+            shippedQuantity,
+            unit,
+            note: String(it?.note || '').slice(0, 80),
+          }
+        })
+        const note = String(r?.note || '').slice(0, 120)
+        if (search) {
+          const haystack = [
+            fromStoreName,
+            toStoreName,
+            note,
+            ...items.map((it) => it.itemName),
+          ].join(' ').toLowerCase()
+          if (!haystack.includes(search)) continue
+        }
+
+        const rowQty = items.reduce((sum, it) => sum + (Number.isFinite(it.quantity) ? it.quantity : 0), 0)
+        totalItemQuantity += rowQty
+        const st = String(r?.status || 'unknown')
+        byStatus[st] = (byStatus[st] || 0) + 1
+
+        rows.push({
+          transferNo: String(r?.id || '').slice(0, 20),
+          date: r?.createdAt ? new Date(r.createdAt).toISOString().slice(0, 10) : '',
+          fromStoreName,
+          toStoreName,
+          status: st,
+          statusLabel: STATUS_LABELS[st] || st,
+          itemCount: items.length,
+          totalQuantity: rowQty,
+          items,
+          note,
+        })
+      }
+
+      return {
+        ok: true,
+        range: { from, to },
+        direction,
+        summary: {
+          totalCount: rows.length,
+          byStatus,
+          totalItemQuantity,
+          cappedAt100: (rawRows || []).length >= 100,
+        },
+        rows,
+      }
+    },
+
+    async generate_export_file(user, args = {}, context = null) {
+      if (context && Array.isArray(context.generatedFiles) && context.generatedFiles.length >= 3) {
+        return { ok: false, status: 400, error: '单次回复最多生成 3 份导出文件' }
+      }
+      const meta = await activeExportStore.generate(user, args)
+      if (context && Array.isArray(context.generatedFiles)) {
+        context.generatedFiles.push(meta)
+      }
+      return {
+        ok: true,
+        message: '文件已生成，系统会自动在回答下方附带可预览与下载的文件卡片。',
+        file: {
+          filename: meta.filename,
+          format: meta.format,
+          rowCount: meta.rowCount,
+          sizeBytes: meta.sizeBytes,
+        },
       }
     },
   }

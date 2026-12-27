@@ -7,6 +7,7 @@ import { getShanghaiNow as defaultGetShanghaiNow } from './daily-inventory.js'
 import { createAiToolRegistry } from './ai-tools.js'
 import { canUseAiAssetCenterTool } from './asset-center.js'
 import { sanitizeAndParseChatFiles } from './ai-file-parser.js'
+import { createAiExportStore } from './ai-export.js'
 
 const DEFAULT_BASE_URL = 'https://api.deepseek.com'
 const DEFAULT_MODEL = 'deepseek-chat'
@@ -146,7 +147,7 @@ function buildSystemPrompt(user, todayStr) {
     storeScope,
     capabilityLine,
     '核心规则：',
-    '1. 涉及营收、订单、热销单品、每日盘点、缺货、糖果工厂在途、待审批、库存预警、排班、员工薪酬与人效、小程序、甜意卡、budu 档案馆的数据问题，必须先调用对应只读工具，严禁编造或猜测数字。',
+    '1. 涉及营收、订单、热销单品、每日盘点、缺货、糖果工厂在途、门店调拨记录、待审批、库存预警、排班、员工薪酬与人效、小程序、甜意卡、budu 档案馆的数据问题，必须先调用对应只读工具，严禁编造或猜测数字。',
     '2. 金额统一按“元”展示（保留必要小数）；太妃糖（candy_box）工厂在途与盘点统一按“2500g = 1 箱”口径展示。',
     '3. 若工具返回的 coverage.state 不是 COMPLETE 或仅覆盖 POS 门店日，必须在回答中简要说明数据覆盖范围。',
     '4. 严禁在未调用工具前自行猜测权限不足而拒答，一切权限裁决以服务端工具返回为准；若某工具返回 ok=false 或权限不足，再如实说明无法查询该项及原因，不得伪造数据，也不得建议绕过权限。',
@@ -157,7 +158,9 @@ function buildSystemPrompt(user, todayStr) {
     '9. 手机端排版要求：优先用简短编号或要点列表（例如「1. **12颗礼盒**：9件 · ¥621（5.96%）」），不要输出宽 Markdown 表格，避免使用竖线 `|` 表格语法。',
     '10. 门店名称必须原样使用工具返回的中文名称，严禁自行音译英文 key（如将通盈写成桐樱），也不要输出 store-xxx / emp-xxx 等内部 ID。',
     '11. 用户上传表格/文件时，严格基于解析出的表头与数据回答；若标记已截断，先告知当前仅分析前 N 行。',
-    '12. 你是只读助手，不支持直接审批、修改库存、改价、发货、同步订单或下单。',
+    '12. 当用户要求生成 Excel / 表格 / PDF 文件（如「把这个月通盈店的调拨记录生成表格给我」）时，必须先调用对应查询工具拿真实数据，再调用 generate_export_file；系统会自动把可预览/可下载卡片附在回答下方，严禁声称「无法生成/发送 Excel 或 PDF 文件」，也不要只甩纯文本 TSV。',
+    '13. 严禁在未调用工具的情况下凭记忆编造 budu 商品口味编号（NO.0–NO.11）、价格、配料或库存；系统没有对应数据时直接说明「当前系统未查到该项数据」。',
+    '14. 你是只读助手，不支持直接审批、修改库存、改价、发货、同步订单或下单。',
   ].join('\n')
 }
 
@@ -238,12 +241,14 @@ export function createAiAssistantRouter({
   fetchImpl = globalThis.fetch,
   toolRegistry = null,
   toolDeps = undefined,
+  exportStore = null,
   getShanghaiNow = defaultGetShanghaiNow,
   emitAudit = defaultEmitAudit,
   nowMs = () => Date.now(),
 } = {}) {
   const router = Router()
-  const tools = toolRegistry || createAiToolRegistry({ ...toolDeps, getShanghaiNow })
+  const activeExportStore = exportStore || createAiExportStore({ nowMs })
+  const tools = toolRegistry || createAiToolRegistry({ ...toolDeps, exportStore: activeExportStore, getShanghaiNow })
   const dailyCounts = new Map()
   const dailyTranscribeCounts = new Map()
   const inFlightUsers = new Set()
@@ -282,7 +287,7 @@ export function createAiAssistantRouter({
     return next
   }
 
-  function writeAudit({ requestId, user, model, toolNames, toolRounds, status, startedAt, promptTokens = 0, completionTokens = 0, imageCount = 0, fileCount = 0, fileExts = [] }) {
+  function writeAudit({ requestId, user, model, toolNames, toolRounds, status, startedAt, promptTokens = 0, completionTokens = 0, imageCount = 0, fileCount = 0, fileExts = [], exportCount = 0, exportFormats = [] }) {
     try {
       // 白名单审计字段：严禁记录提问原文、回答原文、工具参数/结果、图片 base64、文件内容、表头业务数据、转写正文与任何密钥。
       emitAudit({
@@ -296,6 +301,8 @@ export function createAiAssistantRouter({
         imageCount: Number(imageCount) || 0,
         fileCount: Number(fileCount) || 0,
         fileExts: Array.isArray(fileExts) ? fileExts.slice(0, 5) : [],
+        exportCount: Number(exportCount) || 0,
+        exportFormats: Array.isArray(exportFormats) ? exportFormats.slice(0, 5) : [],
         status: String(status || 'unknown'),
         durationMs: Math.max(0, nowMs() - startedAt),
         promptTokens: Number(promptTokens) || 0,
@@ -470,6 +477,25 @@ export function createAiAssistantRouter({
     },
   )
 
+  router.get('/ai/exports/:exportId', (req, res) => {
+    const config = getConfig()
+    if (!canUseAiAssistant(req.user, { allowBoundManager: config.allowBoundManager })) {
+      return res.status(403).json({ error: '仅管理员或开发者可下载导出文件' })
+    }
+    const result = activeExportStore.get(req.params.exportId, req.user)
+    if (!result.ok) {
+      return res.status(result.status).json({ error: result.error })
+    }
+    const { entry } = result
+    const fallbackName = `export.${entry.format}`
+    const encodedName = encodeURIComponent(entry.filename)
+    res.setHeader('Content-Type', entry.mimeType)
+    res.setHeader('Content-Disposition', `attachment; filename="${fallbackName}"; filename*=UTF-8''${encodedName}`)
+    res.setHeader('X-Content-Type-Options', 'nosniff')
+    res.setHeader('Cache-Control', 'private, no-store')
+    return res.send(entry.buffer)
+  })
+
   router.post('/ai/chat', async (req, res) => {
     const startedAt = nowMs()
     const requestId = crypto.randomUUID().slice(0, 8)
@@ -565,7 +591,7 @@ export function createAiAssistantRouter({
       ]
       let totalToolCalls = 0
       let finalReply = ''
-      const sideChannel = { archiveCards: [] }
+      const sideChannel = { archiveCards: [], generatedFiles: [] }
 
       for (let round = 0; round <= MAX_TOOL_ROUNDS; round += 1) {
         const remainingMs = deadline - nowMs()
@@ -637,6 +663,10 @@ export function createAiAssistantRouter({
           ).slice(0, 6)
         : []
 
+      const generatedFiles = Array.isArray(sideChannel.generatedFiles)
+        ? sideChannel.generatedFiles.slice(0, 3)
+        : []
+
       writeAudit({
         requestId,
         user: req.user,
@@ -650,12 +680,15 @@ export function createAiAssistantRouter({
         imageCount,
         fileCount,
         fileExts,
+        exportCount: generatedFiles.length,
+        exportFormats: generatedFiles.map((f) => f.format),
       })
       return res.json({
         ok: true,
         reply: finalReply,
         toolsUsed: [...new Set(toolNames)],
         archiveCards,
+        generatedFiles,
         model: activeModel,
         remainingToday,
       })

@@ -167,6 +167,330 @@ const TOOL_LABELS = {
   get_miniprogram_overview_and_orders: '小程序成交与商品',
   get_sweet_card_and_service_queue: '甜意卡与邮寄开票',
   get_archive_assets_summary: 'budu 档案馆摘要',
+  get_store_transfers: '门店调拨记录',
+  generate_export_file: '生成导出文件',
+}
+
+function toExportApiPath(rawPath) {
+  const s = String(rawPath || '').trim()
+  if (/^\/api\/v2\/ai\/exports\/exp-[a-f0-9]+$/i.test(s)) return s
+  if (/^\/v2\/ai\/exports\/exp-[a-f0-9]+$/i.test(s)) return `/api${s}`
+  return ''
+}
+
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result || ''))
+    reader.onerror = () => reject(new Error('文件转换失败'))
+    reader.readAsDataURL(blob)
+  })
+}
+
+function GeneratedFileCard({ file, onPreview }) {
+  const [downloading, setDownloading] = useState(false)
+  const [cardError, setCardError] = useState('')
+  const isPdf = file?.format === 'pdf'
+  const url = toExportApiPath(file?.downloadPath)
+
+  const handleDownload = async () => {
+    if (!url || downloading) return
+    setDownloading(true)
+    setCardError('')
+    try {
+      const res = await fetch(url, { credentials: 'same-origin' })
+      if (!res.ok) {
+        let msg = `下载失败（${res.status}）`
+        try {
+          const j = await res.json()
+          if (j?.error) msg = j.error
+        } catch {}
+        throw new Error(msg)
+      }
+      const blob = await res.blob()
+      const dataUrl = await blobToDataUrl(blob)
+      await downloadFile({
+        dataUrl,
+        name: file?.filename || `export.${file?.format || 'xlsx'}`,
+        mimeType: file?.mimeType || blob.type || undefined,
+      })
+    } catch (err) {
+      setCardError(err?.message || '下载失败，请稍后重试')
+    } finally {
+      setDownloading(false)
+    }
+  }
+
+  return (
+    <div
+      data-testid="generated-file-card"
+      className="rounded-xl border border-slate-200/90 bg-white p-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.04)]"
+    >
+      <div className="flex items-start gap-2.5">
+        <span
+          className={`grid h-8 w-8 shrink-0 place-items-center rounded-lg ${
+            isPdf ? 'bg-rose-50 text-rose-600' : 'bg-emerald-50 text-emerald-600'
+          }`}
+        >
+          {isPdf ? <FileText className="h-4 w-4" /> : <FileSpreadsheet className="h-4 w-4" />}
+        </span>
+        <div className="min-w-0 flex-1">
+          <p className="min-w-0 break-words text-[12px] font-semibold leading-snug text-ink">
+            {file?.filename || file?.title || '导出文件'}
+          </p>
+          <p className="mt-0.5 text-[10.5px] text-ink-tertiary">
+            {[
+              isPdf ? 'PDF 文档' : 'Excel 表格',
+              typeof file?.rowCount === 'number' ? `${file.rowCount} 行` : '',
+              formatBytes(file?.sizeBytes),
+            ].filter(Boolean).join(' · ')}
+          </p>
+        </div>
+      </div>
+      {url && (
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => onPreview?.(file)}
+            className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-slate-50"
+          >
+            <Eye className="h-3 w-3" />
+            预览
+          </button>
+          <button
+            type="button"
+            disabled={downloading}
+            onClick={() => void handleDownload()}
+            className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-budu-200 bg-budu-50/70 px-2.5 py-1 text-[11px] font-medium text-budu-700 transition hover:bg-budu-100/80 disabled:opacity-50"
+          >
+            <Download className="h-3 w-3" />
+            {downloading ? '加载中…' : '下载'}
+          </button>
+        </div>
+      )}
+      {cardError && <p className="mt-1.5 text-[11px] text-rose-600">{cardError}</p>}
+    </div>
+  )
+}
+
+function GeneratedFilePreviewModal({ file, onClose }) {
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [blob, setBlob] = useState(null)
+  const [pdfUrl, setPdfUrl] = useState('')
+  const [sheets, setSheets] = useState([])
+  const [activeSheetIdx, setActiveSheetIdx] = useState(0)
+  const [downloading, setDownloading] = useState(false)
+  const isPdf = file?.format === 'pdf'
+  const url = toExportApiPath(file?.downloadPath)
+
+  useEffect(() => {
+    if (!url) {
+      setError('文件链接无效')
+      setLoading(false)
+      return undefined
+    }
+    let cancelled = false
+    let localPdfUrl = ''
+    setLoading(true)
+    setError('')
+    setBlob(null)
+    setSheets([])
+    setActiveSheetIdx(0)
+    fetch(url, { credentials: 'same-origin' })
+      .then(async (res) => {
+        if (!res.ok) {
+          let msg = `加载失败（${res.status}）`
+          try {
+            const j = await res.json()
+            if (j?.error) msg = j.error
+          } catch {}
+          throw new Error(msg)
+        }
+        return res.blob()
+      })
+      .then(async (fetchedBlob) => {
+        if (cancelled) return
+        setBlob(fetchedBlob)
+        if (isPdf) {
+          localPdfUrl = URL.createObjectURL(fetchedBlob)
+          setPdfUrl(localPdfUrl)
+        } else {
+          const XLSX = await import('xlsx')
+          const buf = await fetchedBlob.arrayBuffer()
+          if (cancelled) return
+          const wb = XLSX.read(buf, { type: 'array' })
+          const parsedSheets = (wb.SheetNames || []).map((name) => {
+            const ws = wb.Sheets[name]
+            const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' })
+            return {
+              name,
+              rows: aoa.slice(0, 101), // 表头 + 最多前 100 行
+              truncated: aoa.length > 101,
+              totalRows: aoa.length,
+            }
+          })
+          setSheets(parsedSheets)
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err?.message || '文件预览失败，请尝试下载查看')
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+      if (localPdfUrl) URL.revokeObjectURL(localPdfUrl)
+      setPdfUrl('')
+    }
+  }, [url, isPdf])
+
+  const handleDownload = async () => {
+    if (!url || downloading) return
+    setDownloading(true)
+    setError('')
+    try {
+      let targetBlob = blob
+      if (!targetBlob) {
+        const res = await fetch(url, { credentials: 'same-origin' })
+        if (!res.ok) throw new Error(`下载失败（${res.status}）`)
+        targetBlob = await res.blob()
+      }
+      const dataUrl = await blobToDataUrl(targetBlob)
+      await downloadFile({
+        dataUrl,
+        name: file?.filename || `export.${file?.format || 'xlsx'}`,
+        mimeType: file?.mimeType || targetBlob.type || undefined,
+      })
+    } catch (err) {
+      setError(err?.message || '下载失败，请稍后重试')
+    } finally {
+      setDownloading(false)
+    }
+  }
+
+  const currentSheet = sheets[activeSheetIdx] || null
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={`预览 ${file?.filename || '导出文件'}`}
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/55 p-3 backdrop-blur-[2px]"
+      onClick={(event) => {
+        event.stopPropagation()
+        if (event.target === event.currentTarget) onClose?.()
+      }}
+    >
+      <div className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
+        <div className="flex items-center justify-between gap-2 border-b border-slate-200/80 px-4 py-3">
+          <div className="min-w-0">
+            <h3 className="truncate text-sm font-semibold text-ink">{file?.filename || file?.title || '导出预览'}</h3>
+            <p className="truncate text-[11px] text-ink-tertiary">
+              {[
+                isPdf ? 'PDF 文档' : 'Excel 表格',
+                typeof file?.rowCount === 'number' ? `${file.rowCount} 行` : '',
+                formatBytes(file?.sizeBytes),
+              ].filter(Boolean).join(' · ')}
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              disabled={downloading}
+              onClick={() => void handleDownload()}
+              className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-medium text-ink transition hover:bg-slate-100 disabled:opacity-50"
+            >
+              <Download className="h-3.5 w-3.5" />
+              {downloading ? '加载中…' : '下载'}
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="grid h-8 w-8 place-items-center rounded-lg text-ink-secondary transition hover:bg-slate-100 hover:text-ink"
+              aria-label="关闭预览"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+        <div className="flex-1 overflow-auto bg-slate-50 p-3">
+          {loading ? (
+            <p className="py-14 text-center text-xs text-ink-tertiary">文件加载中…</p>
+          ) : error ? (
+            <div className="py-12 text-center">
+              <p className="text-xs text-rose-600">{error}</p>
+              <button
+                type="button"
+                disabled={downloading}
+                onClick={() => void handleDownload()}
+                className="mt-3 inline-flex items-center gap-1 rounded-lg bg-budu-500 px-3 py-1.5 text-xs font-medium text-white"
+              >
+                <Download className="h-3.5 w-3.5" />
+                下载查看
+              </button>
+            </div>
+          ) : isPdf ? (
+            <div className="flex w-full flex-col gap-2">
+              {pdfUrl ? (
+                <iframe
+                  title={file?.filename || 'PDF 预览'}
+                  src={pdfUrl}
+                  className="h-[60vh] w-full rounded-lg bg-white"
+                  style={{ border: 0 }}
+                />
+              ) : null}
+              <p className="text-center text-[10.5px] text-ink-tertiary">若 iOS 内嵌翻页受限，请点击右上角「下载」查看或保存到文件。</p>
+            </div>
+          ) : currentSheet ? (
+            <div className="flex flex-col gap-2">
+              {sheets.length > 1 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {sheets.map((s, idx) => (
+                    <button
+                      key={s.name}
+                      type="button"
+                      onClick={() => setActiveSheetIdx(idx)}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                        idx === activeSheetIdx
+                          ? 'bg-budu-500 text-white'
+                          : 'border border-slate-200 bg-white text-ink-secondary hover:bg-slate-100'
+                      }`}
+                    >
+                      {s.name}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <div className="overflow-auto rounded-xl border border-slate-200 bg-white">
+                <table className="min-w-full border-collapse text-left text-[11px]">
+                  <tbody>
+                    {currentSheet.rows.map((row, rIdx) => (
+                      <tr key={rIdx} className={rIdx === 0 ? 'bg-slate-100 font-semibold text-ink' : 'border-t border-slate-100 text-ink-secondary'}>
+                        {(Array.isArray(row) ? row : []).map((cell, cIdx) => (
+                          <td key={cIdx} className="whitespace-nowrap px-2.5 py-1.5">
+                            {cell === null || cell === undefined ? '' : String(cell)}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {currentSheet.truncated && (
+                <p className="text-center text-[10.5px] text-ink-tertiary">
+                  当前仅预览前 100 行数据（共 {currentSheet.totalRows - 1} 行），请下载查看完整文件。
+                </p>
+              )}
+            </div>
+          ) : (
+            <p className="py-12 text-center text-xs text-ink-tertiary">工作表为空</p>
+          )}
+        </div>
+      </div>
+    </div>
+  )
 }
 
 function toApiPath(rawPath) {
@@ -561,6 +885,7 @@ export default function AiAssistantDrawer({
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [previewCard, setPreviewCard] = useState(null)
+  const [previewExportFile, setPreviewExportFile] = useState(null)
   const [pendingImages, setPendingImages] = useState([])
   const [pendingFiles, setPendingFiles] = useState([])
   const [menuOpen, setMenuOpen] = useState(false)
@@ -607,6 +932,10 @@ export default function AiAssistantDrawer({
     if (!open) return undefined
     const onKeyDown = (event) => {
       if (event.key === 'Escape') {
+        if (previewExportFile) {
+          setPreviewExportFile(null)
+          return
+        }
         if (previewCard) {
           setPreviewCard(null)
           return
@@ -623,7 +952,7 @@ export default function AiAssistantDrawer({
     return () => {
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [open, onClose, previewCard, menuOpen])
+  }, [open, onClose, previewCard, previewExportFile, menuOpen])
 
   useEffect(() => {
     if (!menuOpen) return undefined
@@ -909,6 +1238,7 @@ export default function AiAssistantDrawer({
           content: String(data?.reply || '暂无可展示的结果'),
           toolsUsed: Array.isArray(data?.toolsUsed) ? data.toolsUsed : [],
           archiveCards: Array.isArray(data?.archiveCards) ? data.archiveCards : [],
+          generatedFiles: Array.isArray(data?.generatedFiles) ? data.generatedFiles : [],
         },
       ])
     } catch (err) {
@@ -1082,6 +1412,13 @@ export default function AiAssistantDrawer({
                   <div className="mt-2 flex w-[92%] max-w-full flex-col gap-2">
                     {msg.archiveCards.map((card) => (
                       <ArchiveCardItem key={card.id} card={card} onPreview={setPreviewCard} />
+                    ))}
+                  </div>
+                )}
+                {msg.role === 'assistant' && Array.isArray(msg.generatedFiles) && msg.generatedFiles.length > 0 && (
+                  <div className="mt-2 flex w-[92%] max-w-full flex-col gap-2">
+                    {msg.generatedFiles.map((file) => (
+                      <GeneratedFileCard key={file.id} file={file} onPreview={setPreviewExportFile} />
                     ))}
                   </div>
                 )}
@@ -1347,6 +1684,7 @@ export default function AiAssistantDrawer({
         </OverlayFooter>
       </OverlayPanel>
       {previewCard && <ArchivePreviewModal card={previewCard} onClose={() => setPreviewCard(null)} />}
+      {previewExportFile && <GeneratedFilePreviewModal file={previewExportFile} onClose={() => setPreviewExportFile(null)} />}
     </OverlayViewport>
   )
 }

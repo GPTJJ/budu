@@ -7,6 +7,7 @@ import { canUseAiAssistant, canUseAiPayrollTool } from '../shared/accountPermiss
 import { createAiToolRegistry, loadStoreDisplayNameMap, resolveStoreDisplayName } from '../server/ai-tools.js'
 import { createAiAssistantRouter, sanitizeChatImages, sanitizeChatMessages } from '../server/ai-assistant.js'
 import { sanitizeAndParseChatFiles } from '../server/ai-file-parser.js'
+import { createAiExportStore } from '../server/ai-export.js'
 import * as XLSX from 'xlsx'
 import { listScheduleShifts } from '../server/schedule.js'
 import {
@@ -817,7 +818,7 @@ test('v1.2 小程序模块权限矩阵、archiveLatestImportedAt 与顾客隐私
       throw err
     },
   })
-  assert.equal(registry.definitions.length, 9)
+  assert.equal(registry.definitions.length, 11)
 
   const pendingRaw = await registry.execute('get_miniprogram_overview_and_orders', '{"section":"pending_shipments"}', devUser)
   const pending = JSON.parse(pendingRaw)
@@ -961,7 +962,7 @@ test('v1.3 budu 档案馆权限矩阵、DB select 白名单与 search 禁搜证�
   }
 
   const registry = createAiToolRegistry({ db: mockDb })
-  assert.equal(registry.definitions.length, 9)
+  assert.equal(registry.definitions.length, 11)
 
   // 无权限 admin 与 manager（即使带 asset-center 标记）一律 403 fail-closed
   const deniedAdminRes = JSON.parse(await registry.execute('get_archive_assets_summary', '{}', deniedAdmin))
@@ -1960,4 +1961,200 @@ test('v1.5 表格/文本文件上传分析：.xlsx/.csv 解析注入、超长截
   const auditJson = JSON.stringify(audits)
   assert.equal(auditJson.includes(SECRET_CELL), false)
   assert.equal(auditJson.includes(xlsxB64.slice(0, 24)), false)
+})
+
+test('v1.6 真实调拨记录 get_store_transfers 与文件生成侧信道 generate_export_file / 下载鉴权', async () => {
+  const UUID_STORE = 'store-b61d9a2c'
+  const capturedTransferWheres = []
+  const mockDb = {
+    store: {
+      findMany: async () => [
+        { key: 'tongying', name: '通盈' },
+        { key: UUID_STORE, name: '太古坊' },
+      ],
+    },
+    transferRequest: {
+      findMany: async (args) => {
+        capturedTransferWheres.push(args?.where)
+        return [
+          {
+            id: 'tr-20261227-001',
+            fromStoreKey: 'tongying',
+            toStoreKey: UUID_STORE,
+            fromLocationName: '',
+            toLocationName: '',
+            status: 'received',
+            note: '周末补货',
+            createdAt: new Date('2026-12-27T04:00:00Z'),
+            items: [
+              { itemNameSnapshot: '海盐太妃糖', quantity: 3, shippedQuantity: 3, quantityUnit: '箱', note: '' },
+            ],
+          },
+        ]
+      },
+    },
+  }
+
+  let fakeNow = 1_700_000_000_000
+  const exportStore = createAiExportStore({
+    nowMs: () => fakeNow,
+    ttlMs: 30 * 60 * 1000,
+    maxEntries: 50,
+    renderPdfHtml: async (html) => Buffer.from(`%PDF-1.4\n% ${html.includes('通盈') ? 'CJK_OK' : 'NO'}`),
+  })
+  const registry = createAiToolRegistry({
+    db: mockDb,
+    exportStore,
+    getShanghaiNow: () => ({ dateStr: '2026-12-27', timeStr: '15:00' }),
+  })
+
+  const devUser = { id: 'u-dev', username: 'dev', role: 'developer', status: 'active' }
+  const otherAdmin = { id: 'u-adm-2', username: 'adm2', role: 'admin', status: 'active', permissions: { modules: { 'inventory-transfer': true }, inventoryTransferAll: true } }
+  const scopedAdmin = {
+    id: 'u-adm-scoped',
+    username: 'adm_s',
+    role: 'admin',
+    status: 'active',
+    storeKeys: ['tongying'],
+    permissions: { modules: { 'inventory-transfer': true }, inventoryTransferAll: false },
+  }
+  const mgrUser = { id: 'u-mgr', username: 'mgr', role: 'manager', status: 'active', storeKeys: ['tongying'], bindingComplete: true }
+
+  // 1. get_store_transfers 权限与中文门店名
+  assert.equal(JSON.parse(await registry.execute('get_store_transfers', '{}', mgrUser)).status, 403)
+  assert.equal(JSON.parse(await registry.execute('get_store_transfers', JSON.stringify({ store: UUID_STORE }), scopedAdmin)).status, 403)
+
+  const trRaw = await registry.execute('get_store_transfers', '{"store":"通盈","direction":"out"}', devUser)
+  const trParsed = JSON.parse(trRaw)
+  assert.equal(trParsed.ok, true)
+  assert.equal(trParsed.rows[0].fromStoreName, '通盈')
+  assert.equal(trParsed.rows[0].toStoreName, '太古坊')
+  assert.equal(trParsed.rows[0].statusLabel, '已签收')
+  assert.equal(trParsed.summary.totalItemQuantity, 3)
+  assert.equal(trRaw.includes('tongying'), false)
+  assert.equal(trRaw.includes(UUID_STORE), false)
+  assert.equal(capturedTransferWheres[0].fromStoreKey, 'tongying')
+
+  // 2. 通过 /api/v2/ai/chat 调用 generate_export_file（xlsx + pdf）与防幻觉 System Prompt
+  const audits = []
+  const seenUpstream = []
+  let round = 0
+  const router = createAiAssistantRouter({
+    env: { AI_ASSISTANT_ENABLED: '1', DEEPSEEK_API_KEY: FAKE_KEY },
+    toolRegistry: registry,
+    exportStore,
+    emitAudit: (entry) => audits.push(entry),
+    nowMs: () => fakeNow,
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body)
+      seenUpstream.push(body)
+      round += 1
+      if (round === 1) {
+        return new Response(JSON.stringify({
+          choices: [{
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [
+                {
+                  id: 'tc-xlsx',
+                  type: 'function',
+                  function: {
+                    name: 'generate_export_file',
+                    arguments: JSON.stringify({
+                      title: '2026年12月通盈店调拨记录',
+                      format: 'xlsx',
+                      columns: ['日期', '调出门店', '调入门店', '货品', '数量'],
+                      rows: [['2026-12-27', '通盈', '太古坊', '海盐太妃糖', 3]],
+                      summaryRows: [['总调拨单数', 1], ['总数量', 3]],
+                    }),
+                  },
+                },
+                {
+                  id: 'tc-pdf',
+                  type: 'function',
+                  function: {
+                    name: 'generate_export_file',
+                    arguments: JSON.stringify({
+                      title: '通盈店调拨汇总',
+                      format: 'pdf',
+                      columns: ['日期', '调出门店', '货品', '数量'],
+                      rows: [['2026-12-27', '通盈', '海盐太妃糖', 3]],
+                    }),
+                  },
+                },
+              ],
+            },
+          }],
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: '已为你生成 Excel 和 PDF 文件，点击下方卡片即可预览或下载。' } }],
+      }), { status: 200 })
+    },
+  })
+
+  const userMap = { dev: devUser, other: otherAdmin }
+  await withServer(router, (req) => userMap[req.headers['x-role']], async (baseUrl) => {
+    const chatRes = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-role': 'dev' },
+      body: JSON.stringify({ messages: [{ role: 'user', content: '把本月通盈店调拨记录生成 Excel 和 PDF' }] }),
+    })
+    assert.equal(chatRes.status, 200)
+    const chatBody = await chatRes.json()
+    assert.equal(chatBody.generatedFiles.length, 2)
+    const xlsxMeta = chatBody.generatedFiles.find((f) => f.format === 'xlsx')
+    const pdfMeta = chatBody.generatedFiles.find((f) => f.format === 'pdf')
+    assert.ok(xlsxMeta && pdfMeta)
+
+    // System Prompt 包含导出引导与防幻觉规则
+    const sysPrompt = seenUpstream[0].messages[0].content
+    assert.match(sysPrompt, /再调用 generate_export_file/)
+    assert.match(sysPrompt, /严禁在未调用工具的情况下凭记忆编造 budu 商品口味编号/)
+    assert.match(sysPrompt, /当前系统未查到该项数据/)
+
+    // 发给 DeepSeek 的 tool message 不包含二进制或 base64
+    const toolMsgs = seenUpstream[1].messages.filter((m) => m.role === 'tool')
+    for (const tm of toolMsgs) {
+      assert.equal(tm.content.includes('base64'), false)
+      assert.equal(tm.content.includes('%PDF-1.4'), false)
+      assert.equal(tm.content.includes('downloadPath'), false)
+    }
+
+    // 鉴权下载：未登录 401
+    const unauthDl = await fetch(`${baseUrl}${xlsxMeta.downloadPath}`)
+    assert.equal(unauthDl.status, 401)
+
+    // 跨用户越权下载 403
+    const crossDl = await fetch(`${baseUrl}${xlsxMeta.downloadPath}`, { headers: { 'x-role': 'other' } })
+    assert.equal(crossDl.status, 403)
+
+    // 创建者下载合法 .xlsx 并反解校验
+    const ownerXlsxRes = await fetch(`${baseUrl}${xlsxMeta.downloadPath}`, { headers: { 'x-role': 'dev' } })
+    assert.equal(ownerXlsxRes.status, 200)
+    assert.match(ownerXlsxRes.headers.get('content-disposition') || '', /attachment/)
+    const dlBuf = Buffer.from(await ownerXlsxRes.arrayBuffer())
+    const wb = XLSX.read(dlBuf, { type: 'buffer' })
+    assert.deepEqual(wb.SheetNames, ['明细', '汇总'])
+    const mainRows = XLSX.utils.sheet_to_json(wb.Sheets['明细'], { header: 1 })
+    assert.deepEqual(mainRows[0], ['日期', '调出门店', '调入门店', '货品', '数量'])
+    assert.deepEqual(mainRows[1], ['2026-12-27', '通盈', '太古坊', '海盐太妃糖', 3])
+
+    // 创建者下载 PDF
+    const ownerPdfRes = await fetch(`${baseUrl}${pdfMeta.downloadPath}`, { headers: { 'x-role': 'dev' } })
+    assert.equal(ownerPdfRes.status, 200)
+    assert.match(await ownerPdfRes.text(), /CJK_OK/)
+
+    // 过期后返回 404
+    fakeNow += 31 * 60 * 1000
+    const expiredRes = await fetch(`${baseUrl}${xlsxMeta.downloadPath}`, { headers: { 'x-role': 'dev' } })
+    assert.equal(expiredRes.status, 404)
+  })
+
+  // [ai-audit] 仅记录 exportCount 与 exportFormats，不含表格正文
+  const okAudit = audits.find((a) => a.status === 'ok')
+  assert.equal(okAudit.exportCount, 2)
+  assert.deepEqual(okAudit.exportFormats, ['xlsx', 'pdf'])
+  assert.equal(JSON.stringify(audits).includes('海盐太妃糖'), false)
 })
