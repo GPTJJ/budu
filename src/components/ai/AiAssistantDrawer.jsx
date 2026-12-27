@@ -15,10 +15,10 @@ import {
   Plus,
   RotateCcw,
   Send,
-  Sparkles,
   Square,
   X,
 } from 'lucide-react'
+import youbaiOrbImg from '../../assets/youbai-orb.png'
 import {
   OverlayFooter,
   OverlayHeader,
@@ -1295,8 +1295,23 @@ export default function AiAssistantDrawer({
         <OverlayHeader className="flex flex-col gap-2 border-b border-slate-200/70 bg-white px-4 py-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
-              <span className="grid h-8 w-8 shrink-0 place-items-center rounded-xl bg-budu-50 text-budu-600">
-                <Sparkles className="h-4 w-4" />
+              <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center">
+                <img
+                  src={youbaiOrbImg}
+                  alt=""
+                  aria-hidden="true"
+                  draggable={false}
+                  data-testid="ai-drawer-orb"
+                  className="h-8 w-8 select-none object-contain border-0 bg-transparent [box-shadow:none] [outline:none] [filter:none]"
+                  style={{
+                    background: 'transparent',
+                    border: 0,
+                    boxShadow: 'none',
+                    outline: 'none',
+                    outlineOffset: 0,
+                    filter: 'none',
+                  }}
+                />
               </span>
               <div className="min-w-0">
                 <h2 className="truncate text-sm font-bold text-ink">柚白</h2>

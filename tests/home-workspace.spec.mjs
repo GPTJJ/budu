@@ -333,7 +333,7 @@ test('公开账号与 store 受限账号强制保持防窥，眼睛按钮、Shif
   await expect(page.locator('body')).not.toContainText('¥12,800.00')
 })
 
-test('390×844 WebKit 右下角悬浮卡皮巴拉按钮无白边、不遮挡底栏并可拉起 AI 抽屉', async ({ page }) => {
+test('390×844 WebKit 右下角悬浮玻璃球「柚白」零灰框、不遮挡底栏并可拉起 AI 抽屉', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto('/tests/ai-assistant-fab-harness.html')
 
@@ -342,7 +342,7 @@ test('390×844 WebKit 右下角悬浮卡皮巴拉按钮无白边、不遮挡底�
 
   const fab = page.getByTestId('ai-assistant-fab')
   await expect(fab).toBeVisible()
-  await expect(fab).toHaveAttribute('aria-label', '打开 AI 助手')
+  await expect(fab).toHaveAttribute('aria-label', '打开柚白')
   await expect(fab).toHaveAttribute('data-swipe-back-ignore', 'true')
   await expect(fab).toHaveAttribute('data-pull-to-refresh-ignore', 'true')
 
@@ -385,6 +385,15 @@ test('390×844 WebKit 右下角悬浮卡皮巴拉按钮无白边、不遮挡底�
     for (let i = 3; i < allPixels.length; i += 4) {
       if (allPixels[i] >= 1 && allPixels[i] <= 23) lowAlphaPixels += 1
     }
+    let borderNonZero = 0
+    for (let x = 0; x < canvas.width; x += 1) {
+      if (allPixels[x * 4 + 3] !== 0) borderNonZero += 1
+      if (allPixels[((canvas.height - 1) * canvas.width + x) * 4 + 3] !== 0) borderNonZero += 1
+    }
+    for (let y = 1; y < canvas.height - 1; y += 1) {
+      if (allPixels[(y * canvas.width) * 4 + 3] !== 0) borderNonZero += 1
+      if (allPixels[(y * canvas.width + (canvas.width - 1)) * 4 + 3] !== 0) borderNonZero += 1
+    }
 
     return {
       fabWidth: Number(fabRect.width.toFixed(2)),
@@ -414,6 +423,7 @@ test('390×844 WebKit 右下角悬浮卡皮巴拉按钮无白边、不遮挡底�
       imgBoxShadow: imgStyle.boxShadow,
       imgBackdropFilter: imgStyle.backdropFilter || imgStyle.webkitBackdropFilter,
       lowAlphaPixels,
+      borderNonZero,
       userSelect: fabStyle.userSelect || fabStyle.webkitUserSelect,
       cornersAlpha,
       centerPixel,
@@ -423,20 +433,27 @@ test('390×844 WebKit 右下角悬浮卡皮巴拉按钮无白边、不遮挡底�
   console.log('[AI_FAB_METRICS]', JSON.stringify(metrics))
 
   if (process.env.CAPTURE_AI_FAB_SHOT === '1') {
+    const fabShotPath = process.env.CAPTURE_AI_FAB_SHOT_PATH
+      || '/Users/buxieshi/.gemini/antigravity/brain/b1f7860b-4b80-4b68-9387-0d5ca3cc7f24/scratch/youbai-fab-webkit-390.png'
     await page.screenshot({
-      path: '/Users/buxieshi/.gemini/antigravity/brain/d2b6b51d-f70b-4f5c-82a9-1641f8eb4ec1/scratch/ai-fab-webkit-390.png',
+      path: fabShotPath,
       clip: { x: 260, y: 660, width: 130, height: 140 },
     })
+    if (process.env.CAPTURE_AI_FULL_SHOT_PATH) {
+      await page.screenshot({ path: process.env.CAPTURE_AI_FULL_SHOT_PATH })
+    }
   }
 
   expect(metrics.fabWidth).toBeGreaterThanOrEqual(44)
   expect(metrics.fabHeight).toBeGreaterThanOrEqual(44)
   expect(metrics.imgWidth).toBeGreaterThanOrEqual(44)
   expect(metrics.imgWidth).toBeLessThanOrEqual(48)
-  expect(metrics.naturalWidth).toBeGreaterThan(0)
+  expect(metrics.naturalWidth).toBe(256)
+  expect(metrics.naturalHeight).toBe(256)
   expect(metrics.cornersAlpha).toEqual([0, 0, 0, 0])
-  expect(metrics.centerPixel).toEqual([135, 209, 230, 255])
+  expect(metrics.centerPixel[3]).toBe(255)
   expect(metrics.lowAlphaPixels).toBe(0)
+  expect(metrics.borderNonZero).toBe(0)
   expect(metrics.fabBg).toBe('rgba(0, 0, 0, 0)')
   expect(metrics.fabBorderWidth).toBe('0px')
   expect(metrics.fabBoxShadow).toBe('none')
@@ -454,11 +471,40 @@ test('390×844 WebKit 右下角悬浮卡皮巴拉按钮无白边、不遮挡底�
   expect(metrics.fabRight).toBeLessThanOrEqual(390)
   expect(metrics.overflow).toBeLessThanOrEqual(0)
 
-  // ① 短点打开 AI 抽屉后悬浮按钮隐藏，关闭抽屉后恢复显示
+  // ① 短点打开 AI 抽屉后悬浮按钮隐藏、左上角图标为透明底玻璃球，关闭抽屉后恢复显示
   await fab.click()
   const dialog = page.getByRole('dialog')
   await expect(dialog).toBeVisible()
   await expect(fab).toHaveCount(0)
+  const drawerOrb = page.getByTestId('ai-drawer-orb')
+  await expect(drawerOrb).toBeVisible()
+  const drawerOrbMetrics = await drawerOrb.evaluate(async (imgEl) => {
+    if (!imgEl.complete) {
+      await new Promise((resolve) => {
+        imgEl.onload = resolve
+        imgEl.onerror = resolve
+      })
+    }
+    const cs = getComputedStyle(imgEl)
+    return {
+      naturalWidth: imgEl.naturalWidth,
+      naturalHeight: imgEl.naturalHeight,
+      borderTopWidth: cs.borderTopWidth,
+      outlineStyle: cs.outlineStyle,
+      boxShadow: cs.boxShadow,
+      backgroundColor: cs.backgroundColor,
+    }
+  })
+  console.log('[AI_DRAWER_ORB_METRICS]', JSON.stringify(drawerOrbMetrics))
+  expect(drawerOrbMetrics.naturalWidth).toBe(256)
+  expect(drawerOrbMetrics.naturalHeight).toBe(256)
+  expect(drawerOrbMetrics.borderTopWidth).toBe('0px')
+  expect(drawerOrbMetrics.outlineStyle).toBe('none')
+  expect(drawerOrbMetrics.boxShadow).toBe('none')
+  expect(drawerOrbMetrics.backgroundColor).toBe('rgba(0, 0, 0, 0)')
+  if (process.env.CAPTURE_AI_FAB_SHOT === '1' && process.env.CAPTURE_AI_DRAWER_SHOT_PATH) {
+    await page.screenshot({ path: process.env.CAPTURE_AI_DRAWER_SHOT_PATH })
+  }
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
   await expect(page.getByTestId('ai-assistant-fab')).toBeVisible()

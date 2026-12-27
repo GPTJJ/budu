@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import capybaraFabImg from '../../assets/capybara-ai-fab.png'
+import youbaiOrbImg from '../../assets/youbai-orb.png'
 
 const STORAGE_KEY = 'budu-ai-fab-pos-v1'
 const DRAG_THRESHOLD_PX = 7
 
-function getSafeBounds(elWidth = 46, elHeight = 44) {
+function getSafeBounds(elWidth = 44, elHeight = 44) {
   const vw = window.innerWidth
   const vh = window.innerHeight
   const minX = 8
@@ -37,7 +37,7 @@ export default function AiAssistantFab({ onClick }) {
     startClientY: 0,
     startLeft: 0,
     startTop: 0,
-    width: 46,
+    width: 44,
     height: 44,
     moved: false,
     lastPos: null,
@@ -53,7 +53,7 @@ export default function AiAssistantFab({ onClick }) {
         const parsed = JSON.parse(raw)
         if (parsed && Number.isFinite(parsed.x) && Number.isFinite(parsed.y)) {
           const rect = btnRef.current?.getBoundingClientRect()
-          const bounds = getSafeBounds(rect?.width || 46, rect?.height || 44)
+          const bounds = getSafeBounds(rect?.width || 44, rect?.height || 44)
           setPos(clampPos(parsed.x, parsed.y, bounds))
         }
       }
@@ -67,7 +67,7 @@ export default function AiAssistantFab({ onClick }) {
       setPos((prev) => {
         if (!prev) return prev
         const rect = btnRef.current?.getBoundingClientRect()
-        const bounds = getSafeBounds(rect?.width || 46, rect?.height || 44)
+        const bounds = getSafeBounds(rect?.width || 44, rect?.height || 44)
         const next = clampPos(prev.x, prev.y, bounds)
         if (next.x === prev.x && next.y === prev.y) return prev
         try {
@@ -144,7 +144,7 @@ export default function AiAssistantFab({ onClick }) {
       startClientY: e.clientY,
       startLeft: rect.left,
       startTop: rect.top,
-      width: rect.width || 46,
+      width: rect.width || 44,
       height: rect.height || 44,
       moved: false,
       lastPos: null,
@@ -200,7 +200,7 @@ export default function AiAssistantFab({ onClick }) {
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerCancel}
       onClick={handleClick}
-      className="budu-no-callout fixed right-4 bottom-[calc(5.75rem+env(safe-area-inset-bottom))] z-30 inline-flex min-h-[44px] min-w-[46px] appearance-none select-none items-center justify-center border-0 bg-transparent p-0 [box-shadow:none] [outline:none] [filter:none] [-webkit-tap-highlight-color:transparent] transition-transform duration-150 hover:scale-[1.04] active:scale-[0.94] lg:bottom-7 lg:right-7"
+      className="budu-no-callout fixed right-4 bottom-[calc(5.75rem+env(safe-area-inset-bottom))] z-30 inline-flex min-h-[44px] min-w-[44px] appearance-none select-none items-center justify-center border-0 bg-transparent p-0 [box-shadow:none] [outline:none] [filter:none] [-webkit-tap-highlight-color:transparent] transition-transform duration-150 hover:scale-[1.04] active:scale-[0.94] lg:bottom-7 lg:right-7"
       style={{
         ...(pos ? { left: `${pos.x}px`, top: `${pos.y}px`, right: 'auto', bottom: 'auto' } : null),
         touchAction: 'none',
@@ -216,11 +216,11 @@ export default function AiAssistantFab({ onClick }) {
       }}
     >
       <img
-        src={capybaraFabImg}
+        src={youbaiOrbImg}
         alt=""
         aria-hidden="true"
         draggable={false}
-        className="pointer-events-none block h-auto w-[46px] select-none border-0 bg-transparent [box-shadow:none] [outline:none] [filter:none]"
+        className="pointer-events-none block h-[44px] w-[44px] select-none object-contain border-0 bg-transparent [box-shadow:none] [outline:none] [filter:none]"
         style={{
           background: 'transparent',
           border: 0,
