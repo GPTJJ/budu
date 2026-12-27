@@ -20,8 +20,10 @@ let currentCanSeeAssets = false
 let currentCanSeePayrolls = false
 let currentCanSeeApprovals = false
 let initialized = false
-let lastNotifiedId = null
+const seenUnreadIds = new Set()
 let audioCtx = null
+let refreshInFlight = null
+let visibilityListenerAttached = false
 let currentInvoices = []
 let currentMailings = []
 let currentAssetReminders = []
@@ -29,8 +31,55 @@ let currentPayrolls = []
 let currentApprovalNotes = []
 let currentCenterNotes = []
 let currentCenterUnreadCount = 0
-let currentCenterTotalCount = 0
 let lastCapsKey = ''
+
+export function approvalNoticePhase(templateKey) {
+  if (templateKey === 'approval_todo') return 'todo'
+  if (templateKey === 'approval_result') return 'result'
+  if (templateKey === 'approval_cc') return 'cc'
+  return ''
+}
+
+/** 去除旧审批表与新通知中心同单同阶段的重复通知 */
+export function dedupeApprovalItems(approvalItems, centerItems) {
+  const typedKeys = new Set()
+  const untypedIds = new Set()
+  for (const note of centerItems || []) {
+    if (note?.refType !== 'approval' || !note?.refId) continue
+    const phase = approvalNoticePhase(note.templateKey)
+    if (phase) typedKeys.add(`${note.refId}:${phase}`)
+    else untypedIds.add(String(note.refId))
+  }
+  if (typedKeys.size === 0 && untypedIds.size === 0) return approvalItems || []
+  return (approvalItems || []).filter((item) => {
+    const reqId = String(item?.requestId || '')
+    if (!reqId) return true
+    if (untypedIds.has(reqId)) return false
+    const phase = String(item?.noticeType || item?.type || '')
+    return !(phase && typedKeys.has(`${reqId}:${phase}`))
+  })
+}
+
+/** 基于 seenIds 检测新到达未读项（首次加载只登记不响；点读首条后次条顶上不误响） */
+export function detectNewlyArrivedAlerts(items, seenIds, isInitialized) {
+  const ids = (items || []).map((item) => item?.id).filter(Boolean)
+  if (!isInitialized) {
+    for (const id of ids) seenIds.add(id)
+    return false
+  }
+  let hasNew = false
+  for (const id of ids) {
+    if (!seenIds.has(id)) {
+      hasNew = true
+      seenIds.add(id)
+    }
+  }
+  return hasNew
+}
+
+export function shouldSkipBackgroundPoll(doc = globalThis.document) {
+  return Boolean(doc && doc.hidden === true)
+}
 
 function capsKey(user) {
   const isSuper = Boolean(user && (user.role === 'developer' || user.role === 'finance'))
@@ -108,7 +157,7 @@ function notify() {
   for (const fn of listeners) fn(state)
 }
 
-function compute() {
+function compute({ markInitialized = false, allowChime = false } = {}) {
   let seenAt = ''
   try {
     seenAt = localStorage.getItem(SEEN_KEY) || ''
@@ -137,39 +186,40 @@ function compute() {
   const payrollItems = currentCanSeePayrolls
     ? currentPayrolls.filter((r) => r.status === 'pending').map((r) => ({ ...r, type: 'payroll' }))
     : []
-  // 审批中心：站内通知（待审批/审批结果/抄送），未读的显示，标记已读后消失
-  // 保留 noticeType（todo/result/cc）供铃铛点击时跳转到对应列表页
-  const approvalItems = currentCanSeeApprovals
-    ? currentApprovalNotes.filter((r) => !r.readAt).map((r) => ({ ...r, type: 'approval', noticeType: r.type }))
-    : []
   // 通知中心：统一站内消息（工资条/审批/调货等），未读的显示；target 供点击跳转
   const centerItems = currentCanSeeApprovals
     ? currentCenterNotes.filter((r) => r.status === 'unread').map((r) => ({ ...r, type: 'center' }))
     : []
+  // 审批中心：旧表未读通知，若新通知中心已存在同审批单同阶段条目则自动去重
+  const rawApprovalItems = currentCanSeeApprovals
+    ? currentApprovalNotes.filter((r) => !r.readAt).map((r) => ({ ...r, type: 'approval', noticeType: r.type }))
+    : []
+  const approvalItems = dedupeApprovalItems(rawApprovalItems, centerItems)
   const nonCenterItems = [...reqItems, ...invItems, ...mailItems, ...assetItems, ...payrollItems, ...approvalItems]
   const items = [...nonCenterItems, ...centerItems].sort((a, b) =>
     String(b.createdAt).localeCompare(String(a.createdAt)),
   )
   const centerUnread = Number.isFinite(currentCenterUnreadCount) ? currentCenterUnreadCount : centerItems.length
-  const centerTotal = Number.isFinite(currentCenterTotalCount) ? currentCenterTotalCount : centerItems.length
+  const unread = nonCenterItems.length + centerUnread
   state = {
     ...state,
-    unread: nonCenterItems.length + centerUnread,
-    total: nonCenterItems.length + centerTotal,
+    unread,
+    total: unread,
     items,
   }
   notify()
 
-  // 新申请到达时播放提示音（首次加载不响，避免旧申请轰炸）
-  const topId = items[0] ? items[0].id : null
-  if (initialized && topId && topId !== lastNotifiedId && state.unread > 0 && !muted()) {
-    playChime()
+  // 首次完成拉取时仅登记已有 ID 不响铃；后续仅在出现从未见过的新未读 ID 时响铃
+  if (markInitialized && !initialized) {
+    detectNewlyArrivedAlerts(items, seenUnreadIds, false)
+    initialized = true
+  } else if (allowChime && initialized) {
+    const hasNew = detectNewlyArrivedAlerts(items, seenUnreadIds, true)
+    if (hasNew && state.unread > 0 && !muted()) playChime()
   }
-  lastNotifiedId = topId
-  initialized = true
 }
 
-async function refresh() {
+async function runRefresh() {
   try {
     await loadUserData()
   } catch {
@@ -230,12 +280,42 @@ async function refresh() {
       const res = await api('/v2/notifications?unread=1')
       currentCenterNotes = Array.isArray(res.rows) ? res.rows : []
       currentCenterUnreadCount = Number.isFinite(Number(res.unreadCount)) ? Number(res.unreadCount) : currentCenterNotes.length
-      currentCenterTotalCount = Number.isFinite(Number(res.totalCount)) ? Number(res.totalCount) : currentCenterNotes.length
     } catch {
       /* 通知中心不可用时忽略 */
     }
   }
-  compute()
+  compute(initialized ? { allowChime: true } : { markInitialized: true })
+}
+
+function refresh() {
+  if (refreshInFlight) return refreshInFlight
+  refreshInFlight = runRefresh().finally(() => {
+    refreshInFlight = null
+  })
+  return refreshInFlight
+}
+
+function pollTick() {
+  if (shouldSkipBackgroundPoll()) return
+  void refresh()
+}
+
+function handleVisibilityChange() {
+  if (!shouldSkipBackgroundPoll() && currentUserKey) {
+    void refresh()
+  }
+}
+
+function attachVisibilityListener() {
+  if (visibilityListenerAttached || typeof document === 'undefined' || !document.addEventListener) return
+  document.addEventListener('visibilitychange', handleVisibilityChange)
+  visibilityListenerAttached = true
+}
+
+function detachVisibilityListener() {
+  if (!visibilityListenerAttached || typeof document === 'undefined' || !document.removeEventListener) return
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
+  visibilityListenerAttached = false
 }
 
 /** 启动全局数据同步（所有登录账号，8 秒一次） */
@@ -272,17 +352,21 @@ export function ensurePolling(user) {
   currentApprovalNotes = []
   currentCenterNotes = []
   currentCenterUnreadCount = 0
-  currentCenterTotalCount = 0
   initialized = false
-  lastNotifiedId = null
+  seenUnreadIds.clear()
+  refreshInFlight = null
   if (timer) {
     clearInterval(timer)
     timer = null
   }
-  if (!key) return
+  if (!key) {
+    detachVisibilityListener()
+    return
+  }
+  attachVisibilityListener()
   compute()
   void refresh()
-  timer = setInterval(refresh, POLL_MS)
+  timer = setInterval(pollTick, POLL_MS)
 }
 
 export function markSeen() {
@@ -318,31 +402,88 @@ export function refreshAlerts() {
   return refresh()
 }
 
-/** 通知中心：单条标记已读；成功响应立即更新共享 unread projection，再安全刷新。 */
+/** 通知中心：单条标记已读；若为审批双写条目，同步标记旧审批通知表已读。 */
 export async function markNotificationRead(ids) {
   const normalized = [...new Set((ids || []).filter(Boolean))]
   if (normalized.length === 0) return state
-  const response = await api('/v2/notifications/read', { method: 'POST', body: JSON.stringify({ ids: normalized }) })
   const readIds = new Set(normalized)
-  currentCenterNotes = currentCenterNotes.filter((row) => !readIds.has(row.id))
-  currentCenterUnreadCount = Number.isFinite(Number(response.unreadCount))
-    ? Number(response.unreadCount)
-    : currentCenterNotes.length
+  const pairedApprovalIds = []
+  for (const centerRow of currentCenterNotes) {
+    if (!readIds.has(centerRow.id)) continue
+    if (centerRow.refType !== 'approval' || !centerRow.refId) continue
+    const phase = approvalNoticePhase(centerRow.templateKey)
+    for (const appRow of currentApprovalNotes) {
+      if (String(appRow.requestId || '') !== String(centerRow.refId)) continue
+      if (!phase || String(appRow.type || '') === phase) {
+        pairedApprovalIds.push(appRow.id)
+      }
+    }
+  }
+  const uniquePairedIds = [...new Set(pairedApprovalIds.filter(Boolean))]
+
+  const centerPromise = api('/v2/notifications/read', { method: 'POST', body: JSON.stringify({ ids: normalized }) })
+  const approvalPromise = uniquePairedIds.length > 0
+    ? api('/v2/approvals/notifications/read', { method: 'POST', body: JSON.stringify({ ids: uniquePairedIds }) })
+    : Promise.resolve(null)
+
+  const [centerRes, approvalRes] = await Promise.allSettled([centerPromise, approvalPromise])
+  if (centerRes.status === 'fulfilled') {
+    currentCenterNotes = currentCenterNotes.filter((row) => !readIds.has(row.id))
+    currentCenterUnreadCount = Number.isFinite(Number(centerRes.value?.unreadCount))
+      ? Number(centerRes.value.unreadCount)
+      : currentCenterNotes.length
+  }
+  if (uniquePairedIds.length > 0 && approvalRes.status === 'fulfilled') {
+    const pairedSet = new Set(uniquePairedIds)
+    currentApprovalNotes = currentApprovalNotes.filter((row) => !pairedSet.has(row.id))
+  }
   compute()
   await refresh()
+  if (centerRes.status === 'rejected') throw centerRes.reason
+  if (uniquePairedIds.length > 0 && approvalRes.status === 'rejected') throw approvalRes.reason
   return state
 }
 
-/** 审批通知：单条标记已读（点击铃铛条目后调用）。 */
+/** 审批通知：单条标记已读；若新通知中心存在同审批单同阶段条目，同步标记已读。 */
 export async function markApprovalRead(ids) {
   const normalized = [...new Set((ids || []).filter(Boolean))]
   if (normalized.length === 0) return state
-  const response = await api('/v2/approvals/notifications/read', { method: 'POST', body: JSON.stringify({ ids: normalized }) })
   const readIds = new Set(normalized)
-  currentApprovalNotes = currentApprovalNotes.filter((row) => !readIds.has(row.id))
+  const pairedCenterIds = []
+  for (const appRow of currentApprovalNotes) {
+    if (!readIds.has(appRow.id)) continue
+    const reqId = String(appRow.requestId || '')
+    const phase = String(appRow.type || '')
+    if (!reqId) continue
+    for (const centerRow of currentCenterNotes) {
+      if (centerRow.refType !== 'approval' || String(centerRow.refId || '') !== reqId) continue
+      const cPhase = approvalNoticePhase(centerRow.templateKey)
+      if (!cPhase || cPhase === phase) pairedCenterIds.push(centerRow.id)
+    }
+  }
+  const uniquePairedCenterIds = [...new Set(pairedCenterIds.filter(Boolean))]
+
+  const approvalPromise = api('/v2/approvals/notifications/read', { method: 'POST', body: JSON.stringify({ ids: normalized }) })
+  const centerPromise = uniquePairedCenterIds.length > 0
+    ? api('/v2/notifications/read', { method: 'POST', body: JSON.stringify({ ids: uniquePairedCenterIds }) })
+    : Promise.resolve(null)
+
+  const [approvalRes, centerRes] = await Promise.allSettled([approvalPromise, centerPromise])
+  if (approvalRes.status === 'fulfilled') {
+    currentApprovalNotes = currentApprovalNotes.filter((row) => !readIds.has(row.id))
+  }
+  if (uniquePairedCenterIds.length > 0 && centerRes.status === 'fulfilled') {
+    const pairedSet = new Set(uniquePairedCenterIds)
+    currentCenterNotes = currentCenterNotes.filter((row) => !pairedSet.has(row.id))
+    currentCenterUnreadCount = Number.isFinite(Number(centerRes.value?.unreadCount))
+      ? Number(centerRes.value.unreadCount)
+      : currentCenterNotes.length
+  }
   compute()
   await refresh()
-  return { ...state, approvalUnreadCount: response.unreadCount }
+  if (approvalRes.status === 'rejected') throw approvalRes.reason
+  if (uniquePairedCenterIds.length > 0 && centerRes.status === 'rejected') throw centerRes.reason
+  return { ...state, approvalUnreadCount: approvalRes.value?.unreadCount }
 }
 
 /**

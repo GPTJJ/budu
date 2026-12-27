@@ -3,7 +3,7 @@ import { Router } from 'express'
 import { prisma, dbReady } from './pg.js'
 import { httpError } from './pos-core.js'
 import { ensureNotificationTemplates } from './notification-center.js'
-import { ALL_MODULE_KEYS, hasModuleAccess } from '../shared/accountPermissions.js'
+import { MODULE_KEYS, hasModuleAccess } from '../shared/accountPermissions.js'
 
 export const notificationRouter = Router()
 
@@ -36,18 +36,41 @@ function serialize(row) {
   }
 }
 
-function allowedTargets(user) {
-  return ['', ...ALL_MODULE_KEYS.filter((key) => hasModuleAccess(user, key))]
+const NOTIFICATION_TARGET_MODULE_KEYS = Object.freeze(Object.values(MODULE_KEYS))
+
+export function allowedTargets(user) {
+  return ['', ...NOTIFICATION_TARGET_MODULE_KEYS.filter((key) => hasModuleAccess(user, key))]
 }
 
-async function notificationCounts(user) {
+async function loadDeletedBusinessRecordExclusion(db = prisma) {
+  const [mailing, invoices, transfers, purchases] = await Promise.all([
+    db.mailingRecord.findMany({ where: { deletedAt: { not: null } }, select: { id: true } }),
+    db.invoice.findMany({ where: { deletedAt: { not: null } }, select: { id: true } }),
+    db.transferRequest.findMany({ where: { deletedAt: { not: null } }, select: { id: true } }),
+    db.purchaseRequest.findMany({ where: { deletedAt: { not: null } }, select: { id: true } }),
+  ])
+  const excluded = [
+    ['mailing', mailing], ['invoice', invoices], ['transfer', transfers],
+    ['purchase', purchases],
+  ].filter(([, rows]) => rows.length).map(([refType, rows]) => ({ refType, refId: { in: rows.map((row) => row.id) } }))
+  return excluded.length ? excluded : null
+}
+
+function applyDeletedExclusion(where, excluded) {
+  return excluded ? { ...where, NOT: { OR: excluded } } : where
+}
+
+async function notificationCounts(user, preloadedExclusion = undefined) {
+  const excluded = preloadedExclusion === undefined
+    ? await loadDeletedBusinessRecordExclusion()
+    : preloadedExclusion
   const rows = await prisma.notification.groupBy({
     by: ['status'],
-    where: await excludeDeletedBusinessRecords({
+    where: applyDeletedExclusion({
       username: user.username,
       status: { not: 'deleted' },
       target: { in: allowedTargets(user) },
-    }),
+    }, excluded),
     _count: { _all: true },
   })
   return rows.reduce((counts, row) => {
@@ -56,20 +79,6 @@ async function notificationCounts(user) {
     if (row.status === 'unread') counts.unreadCount += count
     return counts
   }, { totalCount: 0, unreadCount: 0 })
-}
-
-async function excludeDeletedBusinessRecords(where) {
-  const [mailing, invoices, transfers, purchases] = await Promise.all([
-    prisma.mailingRecord.findMany({ where: { deletedAt: { not: null } }, select: { id: true } }),
-    prisma.invoice.findMany({ where: { deletedAt: { not: null } }, select: { id: true } }),
-    prisma.transferRequest.findMany({ where: { deletedAt: { not: null } }, select: { id: true } }),
-    prisma.purchaseRequest.findMany({ where: { deletedAt: { not: null } }, select: { id: true } }),
-  ])
-  const excluded = [
-    ['mailing', mailing], ['invoice', invoices], ['transfer', transfers],
-    ['purchase', purchases],
-  ].filter(([, rows]) => rows.length).map(([refType, rows]) => ({ refType, refId: { in: rows.map((row) => row.id) } }))
-  return excluded.length ? { ...where, NOT: { OR: excluded } } : where
 }
 
 /** 消息列表（分页；默认不含已删除；支持 status/unread 筛选） */
@@ -84,12 +93,13 @@ notificationRouter.get('/notifications', wrap(async (req, res) => {
   if (priority && ['high', 'normal', 'low'].includes(String(priority))) where.priority = String(priority)
   if (type) where.refType = String(type)
   if (cursor) where.createdAt = { lt: new Date(String(cursor)) }
+  const excluded = await loadDeletedBusinessRecordExclusion()
   const rows = await prisma.notification.findMany({
-    where: await excludeDeletedBusinessRecords(where),
+    where: applyDeletedExclusion(where, excluded),
     orderBy: [{ priority: 'desc' }, { createdAt: 'desc' }],
     take: Math.min(Number(limit) || 50, 200),
   })
-  const counts = await notificationCounts(user)
+  const counts = await notificationCounts(user, excluded)
   res.json({
     ok: true,
     rows: rows.map(serialize),

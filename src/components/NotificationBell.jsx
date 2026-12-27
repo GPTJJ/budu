@@ -39,7 +39,7 @@ export default function NotificationBell({ variant = 'desktop', user, onNavigate
 
   const isDesktop = variant === 'desktop'
   const unread = alerts.unread
-  const total = alerts.total ?? alerts.items.length
+  const visibleCount = unread + alerts.stock.length
 
   const openItem = async (item) => {
     setReadError('')
@@ -146,9 +146,9 @@ export default function NotificationBell({ variant = 'desktop', user, onNavigate
             <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3">
               <p className="text-sm font-bold text-slate-800">
                 {t('通知')}
-                {total > 0 && (
+                {visibleCount > 0 && (
                   <span className="ml-2 rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-500">
-                    {total}
+                    {visibleCount}
                   </span>
                 )}
               </p>
@@ -289,7 +289,7 @@ export default function NotificationBell({ variant = 'desktop', user, onNavigate
                 </>
               )}
               {alerts.items.length === 0 && alerts.stock.length === 0 && (
-                <p className="grid place-items-center py-10 text-xs text-slate-300">{t('暂无新申请通知')}</p>
+                <p className="grid place-items-center py-10 text-xs text-slate-300">{t('暂无未读通知')}</p>
               )}
             </div>
 
@@ -298,6 +298,9 @@ export default function NotificationBell({ variant = 'desktop', user, onNavigate
               <div className="flex items-center justify-between px-4 py-2.5">
                 <span className="text-xs font-medium text-slate-500">{t('提示音')}</span>
                 <button
+                  type="button"
+                  role="switch"
+                  aria-checked={!muted}
                   onClick={() => {
                     const next = !muted
                     setMuted(next)
@@ -305,9 +308,9 @@ export default function NotificationBell({ variant = 'desktop', user, onNavigate
                     if (!next) unlockAudio()
                   }}
                   className={`relative h-5 w-9 rounded-full transition-colors ${
-                    muted ? 'bg-slate-200' : 'bg-budu-400'
+                    muted ? 'bg-slate-200' : 'bg-budu-500'
                   }`}
-                  aria-label={t(muted ? '关闭' : '开启')}
+                  aria-label={t(muted ? '开启提示音' : '关闭提示音')}
                 >
                   <span
                     className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-[left] ${

@@ -70,21 +70,51 @@ for (const width of [390, 1024]) {
 
     await bell(page).click()
     const dialog = page.getByRole('dialog', { name: '通知' })
-    await expect(dialog).toContainText('通知7')
+    await expect(dialog).toContainText('通知4')
     await dialog.getByRole('button', { name: /通知 1/ }).click()
     await expect(bell(page)).toContainText('3')
 
     await bell(page).click()
     await dialog.getByRole('button', { name: '全部已读' }).click()
     await expect(bell(page)).not.toContainText(/[1-9]/)
-    await expect(dialog).toContainText('通知7')
+    await expect(dialog.locator('p').first()).toHaveText('通知')
+    await expect(dialog).toContainText('暂无未读通知')
     await page.keyboard.press('Escape').catch(() => {})
     await page.reload()
     await expect(bell(page)).not.toContainText(/[1-9]/)
     await bell(page).click()
-    await expect(page.getByRole('dialog', { name: '通知' })).toContainText('通知7')
+    const reopened = page.getByRole('dialog', { name: '通知' })
+    await expect(reopened.locator('p').first()).toHaveText('通知')
+    await expect(reopened).toContainText('暂无未读通知')
   })
 }
+
+test('338 条历史已读且 0 未读时不显示 338，提示音开关 aria-label 与品牌色正确', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.route('**/api/**', async (route) => {
+    const url = new URL(route.request().url())
+    if (url.pathname === '/api/v2/notifications') {
+      return route.fulfill({ json: { ok: true, rows: [], totalCount: 338, unreadCount: 0 } })
+    }
+    if (url.pathname.includes('/api/userdata')) return route.fulfill({ json: { ok: true, data: {} } })
+    return route.fulfill({ json: { ok: true, rows: [] } })
+  })
+  await page.goto('/tests/notification-unread-harness.html')
+  await expect(bell(page)).not.toContainText(/[1-9]/)
+  await bell(page).click()
+  const dialog = page.getByRole('dialog', { name: '通知' })
+  await expect(dialog.locator('p').first()).toHaveText('通知')
+  await expect(dialog).not.toContainText('338')
+  await expect(dialog).toContainText('暂无未读通知')
+
+  const soundSwitch = dialog.getByRole('switch', { name: '关闭提示音' })
+  await expect(soundSwitch).toHaveAttribute('aria-checked', 'true')
+  const activeBg = await soundSwitch.evaluate((el) => getComputedStyle(el).backgroundColor)
+  expect(activeBg).toBe('rgb(234, 0, 41)')
+  await soundSwitch.click()
+  const mutedSwitch = dialog.getByRole('switch', { name: '开启提示音' })
+  await expect(mutedSwitch).toHaveAttribute('aria-checked', 'false')
+})
 
 test('mark-all 失败保留 Badge，并发新通知保持未读', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })

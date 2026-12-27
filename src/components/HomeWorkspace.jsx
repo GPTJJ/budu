@@ -1072,7 +1072,9 @@ export default function HomeWorkspace({ month, store, day, weekStart, user, onNa
   const openActivity = (item) => {
     if (!item) return
     if (item.status === 'unread') {
-      api('/v2/notifications/read', { method: 'POST', body: JSON.stringify({ ids: [item.id] }) }).catch(() => {})
+      api('/v2/notifications/read', { method: 'POST', body: JSON.stringify({ ids: [item.id] }) })
+        .then(() => refreshAlerts())
+        .catch(() => {})
       setNotifications((rows) => (rows || []).map((row) => row.id === item.id ? { ...row, status: 'read' } : row))
     }
     prepareApprovalScope(item)
