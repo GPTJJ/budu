@@ -71,8 +71,15 @@ function clampPositiveInt(value, fallback, min, max) {
   return n
 }
 
+export function classifyFileKind(mimeType) {
+  const s = String(mimeType || '').trim()
+  if (/pdf/i.test(s)) return 'pdf'
+  if (/^image\//i.test(s)) return 'image'
+  return 'other'
+}
+
 /**
- * 纯本地 PG 的 budu 档案馆只读元数据摘要（供 AI 助手 v1.3 使用）。
+ * 纯本地 PG 的 budu 档案馆只读元数据摘要（供 AI 助手 v1.3/v1.4 使用）。
  * 严格 DB 层 select 白名单：不查询也不返回 dataUrl、storageKey、storageProvider、
  * thumbnail、licenseNo、issuingAuthority、description 或任何下载/签名链接。
  * search 仅匹配 name 与 tags，禁止匹配 licenseNo / description。
@@ -192,6 +199,8 @@ export async function buildAssetCenterSummarySafe(user, options = {}, db = prism
         category: true,
         storeKey: true,
         tags: true,
+        fileType: true,
+        fileSize: true,
         currentVersion: true,
         expiryDate: true,
         isPermanent: true,
@@ -246,19 +255,26 @@ export async function buildAssetCenterSummarySafe(user, options = {}, db = prism
       limit,
     },
     matchedTotal: Number(matchedTotal || 0),
-    items: (rows || []).map((row) => ({
-      name: String(row.name || ''),
-      category: String(row.category || ''),
-      categoryName: categoryByKey.get(row.category) || String(row.category || ''),
-      storeKey: String(row.storeKey || ''),
-      status: assetStatusWithWindow(row, now, expiringWithinDays),
-      expiryDate: row.expiryDate ? new Date(row.expiryDate).toISOString().slice(0, 10) : null,
-      isPermanent: Boolean(row.isPermanent),
-      daysLeft: daysLeftOf(row, now),
-      currentVersion: Number(row.currentVersion || 1),
-      updatedAt: row.updatedAt ? new Date(row.updatedAt).toISOString() : null,
-      tags: Array.isArray(row.tags) ? row.tags.map((t) => String(t)).slice(0, 20) : [],
-    })),
+    matchedFileIds: (rows || []).map((row) => String(row?.id || '')).filter(Boolean),
+    items: (rows || []).map((row) => {
+      const categoryLabel = categoryByKey.get(row.category) || String(row.category || '')
+      return {
+        name: String(row.name || ''),
+        category: String(row.category || ''),
+        categoryName: categoryLabel,
+        categoryLabel,
+        storeKey: String(row.storeKey || ''),
+        status: assetStatusWithWindow(row, now, expiringWithinDays),
+        expiryDate: row.expiryDate ? new Date(row.expiryDate).toISOString().slice(0, 10) : null,
+        isPermanent: Boolean(row.isPermanent),
+        daysLeft: daysLeftOf(row, now),
+        currentVersion: Number(row.currentVersion || 1),
+        updatedAt: row.updatedAt ? new Date(row.updatedAt).toISOString() : null,
+        tags: Array.isArray(row.tags) ? row.tags.map((t) => String(t)).slice(0, 20) : [],
+        fileKind: classifyFileKind(row.fileType),
+        hasFile: Number(row.fileSize || 0) > 0 || Boolean(String(row.fileType || '').trim()),
+      }
+    }),
     reminders: (reminders || []).map((r) => ({
       fileName: String(r.fileName || ''),
       storeKey: String(r.storeKey || ''),
@@ -269,6 +285,85 @@ export async function buildAssetCenterSummarySafe(user, options = {}, db = prism
     })),
     privacyNotice: '仅返回档案馆元数据摘要，已严格剔除证件号码、下载/签名链接、原件二进制与合同正文。',
   }
+}
+
+/**
+ * 侧信道卡片查询（仅供 Node 后端直传给已鉴权前端，严禁进入 DeepSeek 上下文或审计日志）。
+ * 严格 fail-closed：仅 developer 或具备 asset-center 权限的 admin 可调用，manager 始终返回 []。
+ */
+export async function loadArchiveCardsByIds(user, fileIds = [], db = prisma, options = {}) {
+  if (!canUseAiAssetCenterTool(user)) return []
+  if (db === prisma && !dbReady()) return []
+  const ids = [...new Set(
+    (Array.isArray(fileIds) ? fileIds : [])
+      .map((id) => String(id || '').trim())
+      .filter(Boolean),
+  )].slice(0, 6)
+  if (ids.length === 0 || !db?.assetFile?.findMany) return []
+
+  const now = options.now instanceof Date ? options.now : new Date()
+  const expiringWithinDays = clampPositiveInt(options.expiringWithinDays, 30, 1, 365)
+
+  let categories = BUILTIN_CATEGORIES
+  if (db?.assetCategory?.findMany) {
+    try {
+      const catRows = await db.assetCategory.findMany({ orderBy: { sort: 'asc' } })
+      if (Array.isArray(catRows) && catRows.length > 0) categories = catRows
+    } catch {
+      /* 回退内置分类映射 */
+    }
+  }
+  const categoryByKey = new Map(categories.map((c) => [c.key, c.name]))
+
+  const rows = await db.assetFile.findMany({
+    where: { id: { in: ids }, deletedAt: null },
+    select: {
+      id: true,
+      name: true,
+      category: true,
+      storeKey: true,
+      fileType: true,
+      fileSize: true,
+      currentVersion: true,
+      licenseNo: true,
+      issuingAuthority: true,
+      description: true,
+      expiryDate: true,
+      isPermanent: true,
+      updatedAt: true,
+    },
+  })
+  const byId = new Map((rows || []).map((row) => [String(row.id || ''), row]))
+  const ordered = []
+  for (const id of ids) {
+    const row = byId.get(id)
+    if (!row) continue
+    const mimeType = String(row.fileType || '')
+    const sizeBytes = Number(row.fileSize || 0)
+    const downloadPath = `/api/v2/asset-center/files/${row.id}/download`
+    ordered.push({
+      id: String(row.id),
+      name: String(row.name || ''),
+      categoryLabel: categoryByKey.get(row.category) || String(row.category || ''),
+      storeKey: String(row.storeKey || ''),
+      expiryDate: row.expiryDate ? new Date(row.expiryDate).toISOString().slice(0, 10) : null,
+      isPermanent: Boolean(row.isPermanent),
+      status: assetStatusWithWindow(row, now, expiringWithinDays),
+      daysLeft: daysLeftOf(row, now),
+      mimeType,
+      fileKind: classifyFileKind(mimeType),
+      sizeBytes,
+      hasFile: sizeBytes > 0 || Boolean(mimeType.trim()),
+      currentVersion: Number(row.currentVersion || 1),
+      licenseNo: String(row.licenseNo || '').trim(),
+      issuingAuthority: String(row.issuingAuthority || '').trim(),
+      invoiceInfo: String(row.description || '').trim(),
+      downloadPath,
+      previewPath: downloadPath,
+      updatedAt: row.updatedAt ? new Date(row.updatedAt).toISOString() : null,
+    })
+  }
+  return ordered
 }
 
 function requireAssetAccess(user) {

@@ -105,7 +105,7 @@ function buildSystemPrompt(user, todayStr) {
     '4. 严禁在未调用工具前自行猜测权限不足而拒答，一切权限裁决以服务端工具返回为准；若某工具返回 ok=false 或权限不足，再如实说明无法查询该项及原因，不得伪造数据，也不得建议绕过权限。',
     '5. 排班工具返回的是门店排班计划表（含计划班次时间），不等同于日录实际出勤考勤；薪酬与人效工具中的 ROI 定义为“按值班人数均摊的门店营业额 ÷ 个人应发工资”，不含商品成本、房租水电及企业社保/公积金，若 calculationReady=false 须如实说明存在未就绪项与 blockers。',
     '6. 小程序订单来自本地只读归档镜像，回答小程序数据时须注明 archiveLatestImportedAt 同步时间；所有顾客个人信息均已脱敏，严禁猜测或编造收件人姓名、手机号、地址、openid/unionid、交易号或税号。',
-    '7. budu 档案馆（get_archive_assets_summary）仅返回元数据摘要（名称、分类、门店、到期状态、版本号、存储用量与提醒记录），严禁猜测或索取证件全码、下载链接、原件内容或私密合同正文；无权限账号将直接拒绝。',
+    '7. 当用户查税号、统一社会信用代码、开票信息或索要营业执照/PDF/照片原件时，必须调用 get_archive_assets_summary（按门店/关键词检索）；系统会自动把可一键复制的信息卡片和 PDF/图片预览下载卡片附在回复下方，你只需简短说明已找到哪几份并提醒到期日，不要声称无法提供税号或原件，也严禁猜测或编造具体证件号、链接或合同正文。',
     '8. 展示商品时只写商品名称，不要输出 SKU 编码（如 BUDU-BOX-12）。',
     '9. 手机端排版要求：优先用简短编号或要点列表（例如「1. **12颗礼盒**：9件 · ¥621（5.96%）」），不要输出宽 Markdown 表格，避免使用竖线 `|` 表格语法。',
     '10. 门店名称必须原样使用工具返回的中文名称，严禁自行音译英文 key（如将通盈写成桐樱），也不要输出 store-xxx / emp-xxx 等内部 ID。',
@@ -315,6 +315,7 @@ export function createAiAssistantRouter({
       ]
       let totalToolCalls = 0
       let finalReply = ''
+      const sideChannel = { archiveCards: [] }
 
       for (let round = 0; round <= MAX_TOOL_ROUNDS; round += 1) {
         const remainingMs = deadline - nowMs()
@@ -361,7 +362,7 @@ export function createAiAssistantRouter({
           const name = String(call?.function?.name || '')
           const rawArgs = call?.function?.arguments
           toolNames.push(name)
-          const content = await tools.execute(name, rawArgs, req.user)
+          const content = await tools.execute(name, rawArgs, req.user, sideChannel)
           return {
             role: 'tool',
             tool_call_id: String(call?.id || ''),
@@ -375,6 +376,16 @@ export function createAiAssistantRouter({
       if (!finalReply) {
         finalReply = '已完成相关数据查询，但暂时未能生成总结，请尝试更具体地提问。'
       }
+
+      const archiveCards = canUseAiAssetCenterTool(req.user)
+        ? Array.from(
+            new Map(
+              sideChannel.archiveCards
+                .filter((card) => card && typeof card === 'object' && card.id)
+                .map((card) => [String(card.id), card]),
+            ).values(),
+          ).slice(0, 6)
+        : []
 
       writeAudit({
         requestId,
@@ -391,6 +402,7 @@ export function createAiAssistantRouter({
         ok: true,
         reply: finalReply,
         toolsUsed: [...new Set(toolNames)],
+        archiveCards,
         model: config.model,
         remainingToday,
       })

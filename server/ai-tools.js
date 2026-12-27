@@ -18,7 +18,11 @@ import {
   listOnlineRefundsSummarySafe as defaultListOnlineRefundsSummarySafe,
 } from './online-catalog.js'
 import { buildSweetCardOverview as defaultBuildSweetCardOverview } from './sweet-card.js'
-import { buildAssetCenterSummarySafe as defaultBuildAssetCenterSummarySafe } from './asset-center.js'
+import {
+  buildAssetCenterSummarySafe as defaultBuildAssetCenterSummarySafe,
+  canUseAiAssetCenterTool,
+  loadArchiveCardsByIds as defaultLoadArchiveCardsByIds,
+} from './asset-center.js'
 import { canUseAiPayrollTool, hasReportAllStores, isSuperUser } from '../shared/accountPermissions.js'
 import { FIXED_STORES, fixedStoreName } from '../shared/storeDirectory.js'
 
@@ -375,7 +379,7 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
     type: 'function',
     function: {
       name: 'get_archive_assets_summary',
-      description: '查询 budu 档案馆（资产中心）只读元数据摘要：总览统计（总数、30 天内到期证照、已过期证照、本月新增、存储用量、分类计数）、文件清单摘要及到期提醒记录。严禁返回证件号码、下载链接、原件或合同正文（权限由服务端实时校验，请直接调用）。',
+      description: '查询 budu 档案馆（资产中心）文件与证照（含查税号、统一社会信用代码、开票信息、营业执照、PDF/图片原件）。本工具仅向模型返回非敏感元数据（名称、分类、门店、到期状态、文件类型与 hasLicenseNo/hasFile 布尔标记），系统会通过安全侧信道将可一键复制的信息与预览下载卡片直传给有权限前端（权限由服务端实时校验，请直接调用）。',
       parameters: {
         type: 'object',
         properties: {
@@ -406,6 +410,7 @@ export function createAiToolRegistry({
   buildSweetCardOverview = defaultBuildSweetCardOverview,
   summarizePendingStoreServices = defaultSummarizePendingStoreServices,
   buildAssetCenterSummarySafe = defaultBuildAssetCenterSummarySafe,
+  loadArchiveCardsByIds = defaultLoadArchiveCardsByIds,
   getShanghaiNow = defaultGetShanghaiNow,
   db = prisma,
 } = {}) {
@@ -1122,19 +1127,72 @@ export function createAiToolRegistry({
       }
     },
 
-    async get_archive_assets_summary(user, args = {}) {
+    async get_archive_assets_summary(user, args = {}, context = null) {
       const storeNameMap = await loadStoreDisplayNameMap(db)
       const summary = await buildAssetCenterSummarySafe(user, args, db)
+      const { matchedFileIds: rawMatchedFileIds, ...publicSummary } = summary || {}
+      const matchedFileIds = Array.isArray(rawMatchedFileIds)
+        ? rawMatchedFileIds.map((id) => String(id || '')).filter(Boolean)
+        : []
+
+      let loadedCards = []
+      if (canUseAiAssetCenterTool(user) && matchedFileIds.length > 0 && typeof loadArchiveCardsByIds === 'function') {
+        try {
+          loadedCards = await loadArchiveCardsByIds(user, matchedFileIds.slice(0, 6), db, {
+            expiringWithinDays: args?.expiringWithinDays,
+          })
+        } catch {
+          loadedCards = []
+        }
+      }
+
+      const cardsById = new Map()
+      const sanitizedCards = []
+      for (const rawCard of Array.isArray(loadedCards) ? loadedCards : []) {
+        if (!rawCard || typeof rawCard !== 'object' || !rawCard.id) continue
+        const { storeKey, ...cardRest } = rawCard
+        const safeCard = {
+          ...cardRest,
+          storeName: resolveStoreDisplayName(storeKey, storeNameMap, cardRest.storeName, { allowEmpty: true }),
+        }
+        cardsById.set(String(safeCard.id), safeCard)
+        sanitizedCards.push(safeCard)
+      }
+
+      // 侧信道：仅向 HTTP 响应上下文写入卡片，绝不进入返回给 DeepSeek 的 JSON。
+      if (context && Array.isArray(context.archiveCards) && sanitizedCards.length > 0) {
+        const seenIds = new Set(context.archiveCards.map((c) => String(c?.id || '')).filter(Boolean))
+        for (const card of sanitizedCards) {
+          if (context.archiveCards.length >= 6) break
+          const cid = String(card.id)
+          if (seenIds.has(cid)) continue
+          seenIds.add(cid)
+          context.archiveCards.push(card)
+        }
+      }
+
       return {
         ok: true,
-        ...summary,
-        items: (summary.items || []).map(({ storeKey, ...rest }) => ({
+        ...publicSummary,
+        items: (publicSummary.items || []).map(({ storeKey, id: _dropId, licenseNo: _dropLic, issuingAuthority: _dropIssuer, description: _dropDesc, invoiceInfo: _dropInv, downloadPath: _dropDl, previewPath: _dropPv, dataUrl: _dropData, storageKey: _dropStorage, ...rest }, idx) => {
+          const matchedId = matchedFileIds[idx] || ''
+          const card = matchedId ? cardsById.get(matchedId) : null
+          const categoryLabel = String(rest.categoryLabel || rest.categoryName || rest.category || '')
+          const fileKind = card?.fileKind || rest.fileKind || 'other'
+          const hasFile = card ? Boolean(card.hasFile) : Boolean(rest.hasFile)
+          const hasLicenseNo = card ? Boolean(card.licenseNo) : Boolean(rest.hasLicenseNo)
+          return {
+            ...rest,
+            categoryLabel,
+            storeName: resolveStoreDisplayName(storeKey, storeNameMap, rest.storeName, { allowEmpty: true }),
+            fileKind,
+            hasFile,
+            hasLicenseNo,
+          }
+        }),
+        reminders: (publicSummary.reminders || []).map(({ storeKey, ...rest }) => ({
           ...rest,
-          storeName: resolveStoreDisplayName(storeKey, storeNameMap, '', { allowEmpty: true }),
-        })),
-        reminders: (summary.reminders || []).map(({ storeKey, ...rest }) => ({
-          ...rest,
-          storeName: resolveStoreDisplayName(storeKey, storeNameMap, '', { allowEmpty: true }),
+          storeName: resolveStoreDisplayName(storeKey, storeNameMap, rest.storeName, { allowEmpty: true }),
         })),
       }
     },
@@ -1142,7 +1200,7 @@ export function createAiToolRegistry({
 
   return {
     definitions: AI_TOOL_DEFINITIONS,
-    async execute(toolName, rawArgs, user) {
+    async execute(toolName, rawArgs, user, context = null) {
       const handler = handlers[toolName]
       if (!handler) {
         return serializeToolResult({ ok: false, status: 400, error: '未知工具' })
@@ -1160,7 +1218,7 @@ export function createAiToolRegistry({
         }
       }
       try {
-        const result = await handler(user, args)
+        const result = await handler(user, args, context)
         return serializeToolResult(result)
       } catch (err) {
         return serializeToolResult(formatSafeToolError(err))

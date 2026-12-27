@@ -14,7 +14,7 @@ import {
   listOnlineRefundsSummarySafe,
 } from '../server/online-catalog.js'
 import { summarizePendingStoreServices } from '../server/v2.js'
-import { buildAssetCenterSummarySafe, canUseAiAssetCenterTool } from '../server/asset-center.js'
+import { buildAssetCenterSummarySafe, canUseAiAssetCenterTool, loadArchiveCardsByIds } from '../server/asset-center.js'
 
 const FAKE_KEY = 'sk-test-placeholder-never-log-me-9999'
 
@@ -1414,4 +1414,214 @@ test('门店名称统一映射：tongying→通盈、store-b61d...→太古坊�
   assert.match(capturedPrompt, /门店名称必须原样使用工具返回的中文名称/)
   assert.match(capturedPrompt, /严禁自行音译英文 key/)
   assert.match(capturedPrompt, /不要输出 store-xxx \/ emp-xxx 等内部 ID/)
+})
+
+test('v1.4 档案馆侧信道卡片：DeepSeek 零敏感泄露、授权下发 archiveCards、未授权为空、审计无敏感信息', async () => {
+  const SECRET_TAX_NO = '91110105MA00TEST99'
+  const SECRET_INVOICE = '开户行：招商银行三里屯支行 账号：110999888777'
+  const SECRET_ISSUER = '北京市朝阳区市场监督管理局'
+  const SECRET_STORAGE_KEY = 'oss/private/tongying-license-v3.pdf'
+  const SECRET_DATA_URL = 'data:application/pdf;base64,JVBERi0xLjQK'
+  const NOW = new Date('2026-12-27T04:00:00Z')
+
+  const filesFixture = Array.from({ length: 7 }, (_, idx) => ({
+    id: `af-side-${idx + 1}`,
+    name: idx === 0 ? '通盈营业执照' : `门店证照${idx + 1}`,
+    category: 'license',
+    storeKey: idx % 2 === 0 ? 'tongying' : 'guanshe',
+    tags: ['营业执照', '开票'],
+    fileType: idx % 2 === 0 ? 'application/pdf' : 'image/jpeg',
+    fileSize: 204800 + idx * 1024,
+    currentVersion: 2,
+    expiryDate: new Date('2027-01-15T00:00:00Z'),
+    isPermanent: false,
+    updatedAt: NOW,
+    licenseNo: idx === 0 ? SECRET_TAX_NO : `LIC-TEST-${idx + 1}`,
+    issuingAuthority: SECRET_ISSUER,
+    description: idx === 0 ? SECRET_INVOICE : `开票信息${idx + 1}`,
+    storageKey: SECRET_STORAGE_KEY,
+    dataUrl: SECRET_DATA_URL,
+  }))
+
+  const mockDb = {
+    store: {
+      findMany: async () => [
+        { key: 'tongying', name: '通盈' },
+        { key: 'guanshe', name: '北京官舍店' },
+      ],
+    },
+    assetCategory: {
+      findMany: async () => [{ key: 'license', name: '企业证照', sort: 1 }],
+    },
+    assetFile: {
+      count: async () => filesFixture.length,
+      groupBy: async () => [{ category: 'license', _count: { _all: filesFixture.length } }],
+      findMany: async (args) => {
+        // 按 Prisma select 严格投影，模拟真实 DB
+        const whereIds = args?.where?.id?.in
+        const matched = Array.isArray(whereIds)
+          ? filesFixture.filter((f) => whereIds.includes(f.id))
+          : filesFixture.slice(0, args?.take || 10)
+        return matched.map((row) => {
+          if (!args?.select) return row
+          const picked = {}
+          for (const key of Object.keys(args.select)) {
+            if (args.select[key]) picked[key] = row[key]
+          }
+          return picked
+        })
+      },
+    },
+    assetFileVersion: {
+      aggregate: async () => ({ _sum: { fileSize: 1024000 }, _count: 7 }),
+    },
+    assetReminder: {
+      findMany: async () => [],
+    },
+  }
+
+  const devUser = { id: 'u-dev', username: 'dev', role: 'developer', status: 'active' }
+  const okAdmin = {
+    id: 'u-adm-ok',
+    username: 'adm_ok',
+    role: 'admin',
+    status: 'active',
+    permissions: { modules: { 'asset-center': true } },
+  }
+  const noAdmin = {
+    id: 'u-adm-no',
+    username: 'adm_no',
+    role: 'admin',
+    status: 'active',
+    permissions: { modules: { 'asset-center': false } },
+  }
+  const mgrUser = {
+    id: 'u-mgr',
+    username: 'mgr',
+    role: 'manager',
+    status: 'active',
+    storeKeys: ['tongying'],
+    assetCenter: true,
+    permissions: { modules: { 'asset-center': true } },
+  }
+
+  // 直接校验 loadArchiveCardsByIds 对未授权账号 fail-closed 返回空数组
+  assert.deepEqual(await loadArchiveCardsByIds(noAdmin, ['af-side-1'], mockDb, { now: NOW }), [])
+  assert.deepEqual(await loadArchiveCardsByIds(mgrUser, ['af-side-1'], mockDb, { now: NOW }), [])
+  const devCards = await loadArchiveCardsByIds(devUser, ['af-side-1', 'af-side-1', 'af-side-2'], mockDb, { now: NOW })
+  assert.equal(devCards.length, 2)
+  assert.equal(devCards[0].licenseNo, SECRET_TAX_NO)
+  assert.equal(devCards[0].fileKind, 'pdf')
+  assert.equal(devCards[1].fileKind, 'image')
+
+  // 通过 /api/v2/ai/chat 完整跑两轮 tool calling，校验 DeepSeek tool message 零泄露、HTTP archiveCards 完整且去重上限 6、审计零敏感
+  const registry = createAiToolRegistry({
+    db: mockDb,
+    loadArchiveCardsByIds: (user, ids, dbArg, opts) => loadArchiveCardsByIds(user, ids, dbArg, { ...opts, now: NOW }),
+  })
+  const upstreamPayloads = []
+  const audits = []
+  let callIndex = 0
+  const router = createAiAssistantRouter({
+    env: { AI_ASSISTANT_ENABLED: '1', DEEPSEEK_API_KEY: FAKE_KEY, AI_ASSISTANT_ALLOW_MANAGER: '1' },
+    toolRegistry: registry,
+    emitAudit: (entry) => audits.push(entry),
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body)
+      upstreamPayloads.push(body)
+      callIndex += 1
+      if (callIndex % 2 === 1) {
+        return new Response(JSON.stringify({
+          choices: [{
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [{
+                id: `tc-${callIndex}`,
+                type: 'function',
+                function: { name: 'get_archive_assets_summary', arguments: '{"search":"营业执照"}' },
+              }],
+            },
+          }],
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: '已找到通盈营业执照等相关证照，卡片已附在下方。' } }],
+      }), { status: 200 })
+    },
+  })
+
+  const userMap = { dev: devUser, okAdmin, noAdmin, mgr: mgrUser }
+  await withServer(router, (req) => userMap[req.headers['x-role']], async (baseUrl) => {
+    // developer：响应 archiveCards 最多 6 条去重，且 DeepSeek 上下文零泄露
+    const devRes = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-role': 'dev' },
+      body: JSON.stringify({ messages: [{ role: 'user', content: '查通盈营业执照和税号' }] }),
+    })
+    assert.equal(devRes.status, 200)
+    const devBody = await devRes.json()
+    assert.equal(devBody.archiveCards.length, 6)
+    const firstCard = devBody.archiveCards[0]
+    assert.equal(firstCard.id, 'af-side-1')
+    assert.equal(firstCard.storeName, '通盈')
+    assert.equal(firstCard.categoryLabel, '企业证照')
+    assert.equal(firstCard.licenseNo, SECRET_TAX_NO)
+    assert.equal(firstCard.issuingAuthority, SECRET_ISSUER)
+    assert.equal(firstCard.invoiceInfo, SECRET_INVOICE)
+    assert.equal(firstCard.fileKind, 'pdf')
+    assert.equal(firstCard.mimeType, 'application/pdf')
+    assert.equal(firstCard.sizeBytes, 204800)
+    assert.equal(firstCard.downloadPath, '/api/v2/asset-center/files/af-side-1/download')
+    assert.equal('storageKey' in firstCard, false)
+    assert.equal('dataUrl' in firstCard, false)
+    assert.equal('storeKey' in firstCard, false)
+
+    // 校验发往 DeepSeek 第二轮的 tool message 零敏感且含布尔元数据
+    const secondPayload = upstreamPayloads[1]
+    const sysPrompt = secondPayload.messages[0].content
+    assert.match(sysPrompt, /必须调用 get_archive_assets_summary/)
+    assert.match(sysPrompt, /不要声称无法提供税号或原件/)
+    const toolMsg = secondPayload.messages.find((m) => m.role === 'tool')
+    assert.ok(toolMsg)
+    for (const secret of [SECRET_TAX_NO, SECRET_INVOICE, SECRET_ISSUER, SECRET_STORAGE_KEY, SECRET_DATA_URL, 'downloadPath', 'previewPath', 'licenseNo', 'invoiceInfo', 'description', 'matchedFileIds']) {
+      assert.equal(toolMsg.content.includes(secret), false, `tool message sent to DeepSeek must not contain ${secret}`)
+    }
+    const toolParsed = JSON.parse(toolMsg.content)
+    assert.equal(toolParsed.items[0].name, '通盈营业执照')
+    assert.equal(toolParsed.items[0].categoryLabel, '企业证照')
+    assert.equal(toolParsed.items[0].storeName, '通盈')
+    assert.equal(toolParsed.items[0].fileKind, 'pdf')
+    assert.equal(toolParsed.items[0].hasLicenseNo, true)
+    assert.equal(toolParsed.items[0].hasFile, true)
+
+    // 授权 admin 同样收到 archiveCards
+    const okAdmRes = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-role': 'okAdmin' },
+      body: JSON.stringify({ messages: [{ role: 'user', content: '查通盈税号' }] }),
+    })
+    assert.equal(okAdmRes.status, 200)
+    const okAdmBody = await okAdmRes.json()
+    assert.equal(okAdmBody.archiveCards.length, 6)
+    assert.equal(okAdmBody.archiveCards[0].licenseNo, SECRET_TAX_NO)
+
+    // 未授权 admin 与 manager 即使工具被调用也不返回 archiveCards
+    for (const roleKey of ['noAdmin', 'mgr']) {
+      const deniedRes = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-role': roleKey },
+        body: JSON.stringify({ messages: [{ role: 'user', content: '查通盈税号' }] }),
+      })
+      assert.equal(deniedRes.status, 200)
+      const deniedBody = await deniedRes.json()
+      assert.deepEqual(deniedBody.archiveCards, [], `${roleKey} 不应返回 archiveCards`)
+    }
+  })
+
+  // [ai-audit] 日志绝不包含敏感信息或 archiveCards
+  const auditJson = JSON.stringify(audits)
+  for (const secret of [SECRET_TAX_NO, SECRET_INVOICE, SECRET_ISSUER, SECRET_STORAGE_KEY, SECRET_DATA_URL, 'archiveCards', 'licenseNo', 'invoiceInfo']) {
+    assert.equal(auditJson.includes(secret), false, `[ai-audit] must not contain ${secret}`)
+  }
 })
