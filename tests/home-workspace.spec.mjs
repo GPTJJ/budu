@@ -332,3 +332,94 @@ test('公开账号与 store 受限账号强制保持防窥，眼睛按钮、Shif
   await expect(page.locator('body')).not.toContainText('¥24,900.00')
   await expect(page.locator('body')).not.toContainText('¥12,800.00')
 })
+
+test('390×844 WebKit 右下角悬浮卡皮巴拉按钮无白边、不遮挡底栏并可拉起 AI 抽屉', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/tests/ai-assistant-fab-harness.html')
+
+  await expect(page.getByTestId('ai-assistant-trigger-mobile')).toHaveCount(0)
+  await expect(page.getByTestId('ai-assistant-trigger-desktop')).toHaveCount(0)
+
+  const fab = page.getByTestId('ai-assistant-fab')
+  await expect(fab).toBeVisible()
+  await expect(fab).toHaveAttribute('aria-label', '打开 AI 助手')
+  await expect(fab).toHaveAttribute('data-swipe-back-ignore', 'true')
+  await expect(fab).toHaveAttribute('data-pull-to-refresh-ignore', 'true')
+
+  const nav = page.getByTestId('mobile-bottom-nav')
+  await expect(nav).toBeVisible()
+
+  const metrics = await page.evaluate(async () => {
+    const fabEl = document.querySelector('[data-testid="ai-assistant-fab"]')
+    const imgEl = fabEl.querySelector('img')
+    if (!imgEl.complete) {
+      await new Promise((resolve) => {
+        imgEl.onload = resolve
+        imgEl.onerror = resolve
+      })
+    }
+    const navEl = document.querySelector('[data-testid="mobile-bottom-nav"]')
+    const fabRect = fabEl.getBoundingClientRect().toJSON()
+    const imgRect = imgEl.getBoundingClientRect().toJSON()
+    const navRect = navEl.getBoundingClientRect().toJSON()
+    const fabStyle = getComputedStyle(fabEl)
+
+    // Sample rendered image corner pixels to confirm transparent background (zero white halo)
+    const canvas = document.createElement('canvas')
+    canvas.width = imgEl.naturalWidth
+    canvas.height = imgEl.naturalHeight
+    const ctx = canvas.getContext('2d')
+    ctx.drawImage(imgEl, 0, 0)
+    const px = (x, y) => Array.from(ctx.getImageData(x, y, 1, 1).data)
+    const cornersAlpha = [
+      px(0, 0)[3],
+      px(canvas.width - 1, 0)[3],
+      px(0, canvas.height - 1)[3],
+      px(canvas.width - 1, canvas.height - 1)[3],
+    ]
+    const centerPixel = px(Math.floor(canvas.width / 2), Math.floor(canvas.height / 2))
+
+    return {
+      fabWidth: Number(fabRect.width.toFixed(2)),
+      fabHeight: Number(fabRect.height.toFixed(2)),
+      fabRight: Number(fabRect.right.toFixed(2)),
+      fabBottom: Number(fabRect.bottom.toFixed(2)),
+      imgWidth: Number(imgRect.width.toFixed(2)),
+      imgHeight: Number(imgRect.height.toFixed(2)),
+      naturalWidth: imgEl.naturalWidth,
+      naturalHeight: imgEl.naturalHeight,
+      navTop: Number(navRect.top.toFixed(2)),
+      gapAboveNav: Number((navRect.top - fabRect.bottom).toFixed(2)),
+      fabBg: fabStyle.backgroundColor,
+      fabBorderWidth: fabStyle.borderTopWidth,
+      userSelect: fabStyle.userSelect || fabStyle.webkitUserSelect,
+      cornersAlpha,
+      centerPixel,
+      overflow: document.documentElement.scrollWidth - window.innerWidth,
+    }
+  })
+  console.log('[AI_FAB_METRICS]', JSON.stringify(metrics))
+
+  expect(metrics.fabWidth).toBeGreaterThanOrEqual(44)
+  expect(metrics.fabHeight).toBeGreaterThanOrEqual(44)
+  expect(metrics.imgWidth).toBeGreaterThanOrEqual(44)
+  expect(metrics.imgWidth).toBeLessThanOrEqual(48)
+  expect(metrics.naturalWidth).toBeGreaterThan(0)
+  expect(metrics.cornersAlpha).toEqual([0, 0, 0, 0])
+  expect(metrics.centerPixel).toEqual([135, 209, 230, 255])
+  expect(metrics.fabBg).toBe('rgba(0, 0, 0, 0)')
+  expect(metrics.fabBorderWidth).toBe('0px')
+  expect(metrics.userSelect).toBe('none')
+  expect(metrics.fabBottom).toBeLessThanOrEqual(metrics.navTop - 6)
+  expect(metrics.fabRight).toBeLessThanOrEqual(390)
+  expect(metrics.overflow).toBeLessThanOrEqual(0)
+
+  // 点击打开 AI 抽屉后悬浮按钮隐藏，关闭抽屉后恢复显示
+  await fab.click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toBeVisible()
+  await expect(fab).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await expect(page.getByTestId('ai-assistant-fab')).toBeVisible()
+})

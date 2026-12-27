@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>BUDU AI Assistant FAB Test</title>
+  </head>
+  <body class="m-0 bg-canvas">
+    <div id="root"></div>
+    <script type="module">
+      import React from 'react'
+      import { createRoot } from 'react-dom/client'
+      import Dashboard from '/src/components/Dashboard.jsx'
+      import { OverlayStackManager } from '/src/components/overlay/OverlayPrimitives.jsx'
+      import { seedCachedDataForTest } from '/src/utils/userData.js'
+      import '/src/index.css'
+
+      const data = {
+        entries: {
+          '2026-12|tongying|12-27': { inc: 12800, ord: 128, dish: 186, dis: 320, rev: 13120, staff: ['测试员工'] },
+        },
+        staff: [],
+        removedStaff: [],
+        stores: [{ key: 'tongying', name: '北京通盈中心店', district: '朝阳区 · 三里屯', active: true, statusHistory: [] }],
+        storesAuthority: 'postgresql',
+        schedules: {},
+        products: [],
+        inventoryRequests: [],
+        inventory: [],
+        analysis: { daily: {} },
+        productImages: {},
+        bigBonuses: [],
+        dailyPayAdjustments: [],
+        posDaily: [],
+        posProductSales: [],
+      }
+      localStorage.setItem('budu-os-cloud-mirror-v1', JSON.stringify(data))
+      localStorage.setItem('budu-pwa-install-dismissed-at', String(Date.now()))
+      seedCachedDataForTest(data)
+
+      window.fetch = async (url) => {
+        const path = new URL(url, location.origin).pathname
+        const json = (body, status = 200) => Promise.resolve(new Response(JSON.stringify(body), {
+          status,
+          headers: { 'Content-Type': 'application/json' },
+        }))
+        if (path === '/api/v2/ai/status') {
+          return json({
+            ok: true,
+            enabled: true,
+            allowed: true,
+            dailyLimit: 30,
+            remainingToday: 30,
+            canViewPayroll: false,
+            canViewMpConsole: false,
+          })
+        }
+        if (path === '/api/v2/notifications' || path.startsWith('/api/v2/notifications/')) {
+          return json({ ok: true, items: [], unreadCount: 0, total: 0 })
+        }
+        if (path === '/api/v2/approvals' || path.startsWith('/api/v2/approvals/')) {
+          return json({ ok: true, rows: [], items: [], count: 0 })
+        }
+        return json({ ok: true, rows: [], items: [], data })
+      }
+
+      const user = {
+        id: 'dev-1',
+        username: 'budu',
+        role: 'developer',
+        status: 'active',
+        storeKeys: [],
+      }
+
+      createRoot(document.getElementById('root')).render(
+        React.createElement(React.Fragment, null,
+          React.createElement(OverlayStackManager),
+          React.createElement(Dashboard, {
+            user,
+            onLogout: () => {},
+            onUserChange: () => {},
+          }),
+        ),
+      )
+    </script>
+  </body>
+</html>

@@ -17,6 +17,7 @@ import useSwipeBack from '../hooks/useSwipeBack'
 import { canUseAiAssistant, firstAccessibleModule, hasModuleAccess, hasPageAccess, hasSweetCardCapability, SWEET_CARD_CAPABILITIES } from '../../shared/accountPermissions'
 import { api } from '../utils/api'
 import { consumeNotificationDeepLink } from '../utils/notificationNavigation'
+import AiAssistantFab from './ai/AiAssistantFab'
 
 // 功能页面按需加载（登录后进入对应板块才下载，首屏不再包含它们）
 const BusinessAnalysisPage = lazy(() => import('./BusinessAnalysisPage'))
@@ -376,8 +377,6 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
             onMenuClick={() => setSidebarOpen(true)}
             onBack={isSettingsView ? returnToOverview : undefined}
             onRefresh={handleRefresh}
-            showAiAssistant={Boolean(aiStatus.allowed && aiStatus.enabled)}
-            onOpenAiAssistant={() => setAiOpen(true)}
           />
 
           <main className="mx-auto w-full max-w-[1600px] flex-1 space-y-4 px-3 py-4 pb-[calc(6rem+env(safe-area-inset-bottom))] sm:space-y-6 sm:px-5 sm:py-6 sm:pb-[calc(6rem+env(safe-area-inset-bottom))] lg:px-8 lg:pb-6">
@@ -506,6 +505,9 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
           onMore={() => setSidebarOpen(true)}
         />
         <PwaInstallPrompt authenticated />
+        {aiStatus.allowed && aiStatus.enabled && !isPosView && !aiOpen && (
+          <AiAssistantFab onClick={() => setAiOpen(true)} />
+        )}
         {aiOpen && aiStatus.allowed && aiStatus.enabled && (
           <Suspense fallback={null}>
             <AiAssistantDrawer
