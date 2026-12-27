@@ -1121,3 +1121,63 @@ test('长 assistant 历史消息放行追问、超 6000 字安全截断、商品
     assert.match(sysPrompt, /不要输出宽 Markdown 表格/)
   })
 })
+
+test('system prompt 注入当前角色与反自我审查指令，工具描述中性化且 developer 正常调用薪酬工具', async () => {
+  const toAppUserDeveloper = {
+    id: 'daa77021-df1a-46e4-8196-d3ddbd432006',
+    username: 'budu',
+    role: 'developer',
+    status: 'active',
+    storeKeys: [],
+    assetCenter: true,
+    permissions: {},
+  }
+  const registry = createAiToolRegistry({
+    loadAuthoritativePayrollRange: async () => ({
+      period: { periodType: 'month', periodKey: '2026-12', periodStart: '2026-12-01', periodEnd: '2026-12-31' },
+      employees: [],
+      result: { mode: 'authoritative', calculationReady: true, issueReady: true, blockers: [], payroll: { employees: [] } },
+    }),
+    db: { payrollNotice: { findMany: async () => [] } },
+  })
+
+  // 工具描述不再诱导模型在未调用前自行拒答
+  const payrollDef = registry.definitions.find((d) => d.function.name === 'get_staff_payroll_and_roi')
+  const archiveDef = registry.definitions.find((d) => d.function.name === 'get_archive_assets_summary')
+  assert.match(payrollDef.function.description, /权限由服务端实时校验，请直接调用/)
+  assert.equal(payrollDef.function.description.includes('仅开发者或'), false)
+  assert.match(archiveDef.function.description, /权限由服务端实时校验，请直接调用/)
+  assert.equal(archiveDef.function.description.includes('仅限拥有 asset-center'), false)
+
+  // developer 调用 get_staff_payroll_and_roi 正常放行
+  const payrollRes = JSON.parse(await registry.execute('get_staff_payroll_and_roi', '{"month":"2026-12"}', toAppUserDeveloper))
+  assert.equal(payrollRes.ok, true)
+
+  // 发往 DeepSeek 的 system prompt 必须包含当前角色、布尔能力状态、完整必调工具清单和反自我审查硬约束
+  let capturedPrompt = ''
+  const router = createAiAssistantRouter({
+    env: { AI_ASSISTANT_ENABLED: '1', DEEPSEEK_API_KEY: FAKE_KEY },
+    toolRegistry: registry,
+    fetchImpl: async (_url, init) => {
+      capturedPrompt = JSON.parse(init.body).messages[0].content
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: 'ok' } }],
+      }), { status: 200 })
+    },
+    emitAudit: () => {},
+  })
+  await withServer(router, () => toAppUserDeveloper, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messages: [{ role: 'user', content: '查本月员工薪酬' }] }),
+    })
+    assert.equal(res.status, 200)
+  })
+  assert.match(capturedPrompt, /当前账号角色：developer/)
+  assert.match(capturedPrompt, /员工薪酬与人效=已开通/)
+  assert.match(capturedPrompt, /budu档案馆=已开通/)
+  assert.match(capturedPrompt, /小程序管理台=已开通/)
+  assert.match(capturedPrompt, /排班、员工薪酬与人效、小程序、甜意卡、budu 档案馆/)
+  assert.match(capturedPrompt, /严禁在未调用工具前自行猜测权限不足而拒答/)
+})

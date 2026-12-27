@@ -199,7 +199,7 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
     type: 'function',
     function: {
       name: 'get_staff_payroll_and_roi',
-      description: '查询指定月份或日期区间的权威员工薪酬构成与毛营收人效（仅开发者或同时具备工资条与人工成本查看权限的管理员可用）。注意：人效 ROI = 值班人数均摊营业额 ÷ 个人应发工资，不含商品成本、房租水电及企业承担的社保/公积金。',
+      description: '查询指定月份或日期区间的权威员工薪酬构成与毛营收人效（权限由服务端实时校验，请直接调用）。注意：人效 ROI = 值班人数均摊营业额 ÷ 个人应发工资，不含商品成本、房租水电及企业承担的社保/公积金。',
       parameters: {
         type: 'object',
         properties: {
@@ -265,7 +265,7 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
     type: 'function',
     function: {
       name: 'get_archive_assets_summary',
-      description: '查询 budu 档案馆（资产中心）只读元数据摘要：总览统计（总数、30 天内到期证照、已过期证照、本月新增、存储用量、分类计数）、文件清单摘要及到期提醒记录。严禁返回证件号码、下载链接、原件或合同正文。仅限拥有 asset-center 权限的 developer/admin 使用。',
+      description: '查询 budu 档案馆（资产中心）只读元数据摘要：总览统计（总数、30 天内到期证照、已过期证照、本月新增、存储用量、分类计数）、文件清单摘要及到期提醒记录。严禁返回证件号码、下载链接、原件或合同正文（权限由服务端实时校验，请直接调用）。',
       parameters: {
         type: 'object',
         properties: {
