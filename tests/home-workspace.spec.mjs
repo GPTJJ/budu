@@ -351,6 +351,8 @@ test('390×844 WebKit 右下角悬浮玻璃球「柚白」零灰框、不遮挡�
 
   const metrics = await page.evaluate(async () => {
     const fabEl = document.querySelector('[data-testid="ai-assistant-fab"]')
+    const floatEl = fabEl.querySelector('[data-testid="ai-fab-float"]')
+    const haloEl = fabEl.querySelector('[data-testid="ai-fab-halo"]')
     const imgEl = fabEl.querySelector('img')
     if (!imgEl.complete) {
       await new Promise((resolve) => {
@@ -360,9 +362,10 @@ test('390×844 WebKit 右下角悬浮玻璃球「柚白」零灰框、不遮挡�
     }
     const navEl = document.querySelector('[data-testid="mobile-bottom-nav"]')
     const fabRect = fabEl.getBoundingClientRect().toJSON()
-    const imgRect = imgEl.getBoundingClientRect().toJSON()
     const navRect = navEl.getBoundingClientRect().toJSON()
     const fabStyle = getComputedStyle(fabEl)
+    const floatStyle = getComputedStyle(floatEl)
+    const haloStyle = getComputedStyle(haloEl)
 
     // Sample rendered image corner pixels to confirm transparent background (zero white halo)
     const canvas = document.createElement('canvas')
@@ -400,12 +403,23 @@ test('390×844 WebKit 右下角悬浮玻璃球「柚白」零灰框、不遮挡�
       fabHeight: Number(fabRect.height.toFixed(2)),
       fabRight: Number(fabRect.right.toFixed(2)),
       fabBottom: Number(fabRect.bottom.toFixed(2)),
-      imgWidth: Number(imgRect.width.toFixed(2)),
-      imgHeight: Number(imgRect.height.toFixed(2)),
+      imgWidth: Number.parseFloat(imgStyle.width),
+      imgHeight: Number.parseFloat(imgStyle.height),
       naturalWidth: imgEl.naturalWidth,
       naturalHeight: imgEl.naturalHeight,
       navTop: Number(navRect.top.toFixed(2)),
       gapAboveNav: Number((navRect.top - fabRect.bottom).toFixed(2)),
+      floatAnimName: floatStyle.animationName,
+      floatAnimDuration: floatStyle.animationDuration,
+      haloAnimName: haloStyle.animationName,
+      haloAnimDuration: haloStyle.animationDuration,
+      haloRadius: haloStyle.borderTopLeftRadius,
+      haloPointerEvents: haloStyle.pointerEvents,
+      haloBorderWidth: haloStyle.borderTopWidth,
+      haloOutlineStyle: haloStyle.outlineStyle,
+      haloBoxShadow: haloStyle.boxShadow,
+      imgAnimName: imgStyle.animationName,
+      imgAnimDuration: imgStyle.animationDuration,
       fabBg: fabStyle.backgroundColor,
       fabBorderWidth: fabStyle.borderTopWidth,
       fabBoxShadow: fabStyle.boxShadow,
@@ -437,17 +451,29 @@ test('390×844 WebKit 右下角悬浮玻璃球「柚白」零灰框、不遮挡�
       || '/Users/buxieshi/.gemini/antigravity/brain/b1f7860b-4b80-4b68-9387-0d5ca3cc7f24/scratch/youbai-fab-webkit-390.png'
     await page.screenshot({
       path: fabShotPath,
-      clip: { x: 260, y: 660, width: 130, height: 140 },
+      clip: { x: 250, y: 640, width: 140, height: 160 },
     })
     if (process.env.CAPTURE_AI_FULL_SHOT_PATH) {
       await page.screenshot({ path: process.env.CAPTURE_AI_FULL_SHOT_PATH })
     }
   }
 
-  expect(metrics.fabWidth).toBeGreaterThanOrEqual(44)
-  expect(metrics.fabHeight).toBeGreaterThanOrEqual(44)
-  expect(metrics.imgWidth).toBeGreaterThanOrEqual(44)
-  expect(metrics.imgWidth).toBeLessThanOrEqual(48)
+  expect(metrics.fabWidth).toBeGreaterThanOrEqual(56)
+  expect(metrics.fabWidth).toBeLessThanOrEqual(60)
+  expect(metrics.fabHeight).toBeGreaterThanOrEqual(56)
+  expect(metrics.fabHeight).toBeLessThanOrEqual(60)
+  expect(metrics.imgWidth).toBe(58)
+  expect(metrics.imgHeight).toBe(58)
+  expect(metrics.floatAnimName).toBe('youbaiIdleFloat')
+  expect(metrics.floatAnimDuration).toBe('4.2s')
+  expect(metrics.haloAnimName).toBe('youbaiHaloPulse')
+  expect(metrics.haloRadius).toBe('50%')
+  expect(metrics.haloPointerEvents).toBe('none')
+  expect(metrics.haloBorderWidth).toBe('0px')
+  expect(metrics.haloOutlineStyle).toBe('none')
+  expect(metrics.haloBoxShadow).toBe('none')
+  expect(metrics.imgAnimName).toBe('youbaiOrbSpin')
+  expect(metrics.imgAnimDuration).toBe('22s')
   expect(metrics.naturalWidth).toBe(256)
   expect(metrics.naturalHeight).toBe(256)
   expect(metrics.cornersAlpha).toEqual([0, 0, 0, 0])
@@ -536,23 +562,45 @@ test('390×844 WebKit 右下角悬浮玻璃球「柚白」零灰框、不遮挡�
         imgEl.onerror = resolve
       })
     }
+    const haloEl = document.querySelector('[data-testid="ai-drawer-orb-halo"]')
     const cs = getComputedStyle(imgEl)
+    const hcs = getComputedStyle(haloEl)
     return {
+      width: cs.width,
+      height: cs.height,
       naturalWidth: imgEl.naturalWidth,
       naturalHeight: imgEl.naturalHeight,
       borderTopWidth: cs.borderTopWidth,
       outlineStyle: cs.outlineStyle,
       boxShadow: cs.boxShadow,
       backgroundColor: cs.backgroundColor,
+      animName: cs.animationName,
+      animDuration: cs.animationDuration,
+      haloRadius: hcs.borderTopLeftRadius,
+      haloPointerEvents: hcs.pointerEvents,
+      haloAnimName: hcs.animationName,
+      haloBorderWidth: hcs.borderTopWidth,
+      haloOutlineStyle: hcs.outlineStyle,
+      haloBoxShadow: hcs.boxShadow,
     }
   })
   console.log('[AI_DRAWER_ORB_METRICS]', JSON.stringify(drawerOrbMetrics))
+  expect(drawerOrbMetrics.width).toBe('38px')
+  expect(drawerOrbMetrics.height).toBe('38px')
   expect(drawerOrbMetrics.naturalWidth).toBe(256)
   expect(drawerOrbMetrics.naturalHeight).toBe(256)
   expect(drawerOrbMetrics.borderTopWidth).toBe('0px')
   expect(drawerOrbMetrics.outlineStyle).toBe('none')
   expect(drawerOrbMetrics.boxShadow).toBe('none')
   expect(drawerOrbMetrics.backgroundColor).toBe('rgba(0, 0, 0, 0)')
+  expect(drawerOrbMetrics.animName).toBe('youbaiOrbSpin')
+  expect(drawerOrbMetrics.animDuration).toBe('28s')
+  expect(drawerOrbMetrics.haloRadius).toBe('50%')
+  expect(drawerOrbMetrics.haloPointerEvents).toBe('none')
+  expect(drawerOrbMetrics.haloAnimName).toBe('youbaiDrawerHaloPulse')
+  expect(drawerOrbMetrics.haloBorderWidth).toBe('0px')
+  expect(drawerOrbMetrics.haloOutlineStyle).toBe('none')
+  expect(drawerOrbMetrics.haloBoxShadow).toBe('none')
   if (process.env.CAPTURE_AI_FAB_SHOT === '1' && process.env.CAPTURE_AI_DRAWER_SHOT_PATH) {
     await page.screenshot({ path: process.env.CAPTURE_AI_DRAWER_SHOT_PATH })
   }
@@ -579,19 +627,27 @@ test('390×844 WebKit 右下角悬浮玻璃球「柚白」零灰框、不遮挡�
   await expect(dialog).toHaveCount(0)
   await expect(fab).toHaveAttribute('data-hidden', 'false')
 
-  // ② 拖拽到左上/中部位置更新且不误开抽屉
+  // ② 拖拽到左上/中部位置更新且不误开抽屉（拖动中暂停漂浮呼吸）
   const fabAgain = page.getByTestId('ai-assistant-fab')
   const startBox = await fabAgain.boundingBox()
   await page.mouse.move(startBox.x + startBox.width / 2, startBox.y + startBox.height / 2)
   await page.mouse.down()
   await page.mouse.move(40, 180, { steps: 10 })
+  await expect(fabAgain).toHaveAttribute('data-dragging', 'true')
+  const dragAnimName = await page.getByTestId('ai-fab-float').evaluate((el) => getComputedStyle(el).animationName)
+  expect(dragAnimName).toBe('none')
   await page.mouse.up()
+  await expect(fabAgain).toHaveAttribute('data-dragging', 'false')
+  const restoredAnimName = await page.getByTestId('ai-fab-float').evaluate((el) => getComputedStyle(el).animationName)
+  expect(restoredAnimName).toBe('youbaiIdleFloat')
   await page.waitForTimeout(120)
   await expect(page.getByRole('dialog')).toHaveCount(0)
 
   const draggedBox = await fabAgain.boundingBox()
+  const draggedCssLeft = await fabAgain.evaluate((el) => Number.parseFloat(el.style.left))
   const touchAction = await fabAgain.evaluate((el) => getComputedStyle(el).touchAction)
   expect(touchAction).toBe('none')
+  expect(draggedCssLeft).toBeGreaterThanOrEqual(10)
   expect(draggedBox.x).toBeLessThan(100)
   expect(draggedBox.y).toBeLessThan(250)
   expect(draggedBox.x).toBeGreaterThanOrEqual(8)

@@ -1416,15 +1416,24 @@ export default function AiAssistantDrawer({
         >
           <OverlayHeader className="flex flex-col gap-2 border-b border-slate-200/60 bg-[#FFFEFB]/70 px-4 py-3">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <span
+                data-testid="ai-drawer-orb-wrap"
+                data-thinking={loading || transcribing ? 'true' : 'false'}
+                className="relative inline-flex h-[38px] w-[38px] shrink-0 items-center justify-center"
+              >
+                <span
+                  aria-hidden="true"
+                  data-testid="ai-drawer-orb-halo"
+                  className="youbai-drawer-orb-halo"
+                />
                 <img
                   src={youbaiOrbImg}
                   alt=""
                   aria-hidden="true"
                   draggable={false}
                   data-testid="ai-drawer-orb"
-                  className="h-8 w-8 select-none object-contain border-0 bg-transparent [box-shadow:none] [outline:none] [filter:none]"
+                  className="youbai-drawer-orb-spin relative z-[1] h-[38px] w-[38px] select-none object-contain border-0 bg-transparent [box-shadow:none] [outline:none] [filter:none]"
                   style={{
                     background: 'transparent',
                     border: 0,

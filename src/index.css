@@ -533,6 +533,113 @@
       opacity 180ms ease;
   }
 
+  /* ===== 柚白 · Liquid Glass 动态特效（纯 GPU transform / opacity） ===== */
+  @keyframes youbaiIdleFloat {
+    0%, 100% {
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+    50% {
+      transform: translate3d(0, -4px, 0) scale(1.03);
+    }
+  }
+
+  .youbai-fab-float {
+    animation: youbaiIdleFloat 4.2s ease-in-out infinite;
+    will-change: transform;
+  }
+
+  [data-dragging='true'] .youbai-fab-float {
+    animation: none;
+    transform: none;
+  }
+
+  @keyframes youbaiHaloPulse {
+    0%, 100% {
+      opacity: 0.45;
+      transform: scale(0.94);
+    }
+    50% {
+      opacity: 0.78;
+      transform: scale(1.08);
+    }
+  }
+
+  .youbai-orb-halo {
+    position: absolute;
+    inset: -9px;
+    border-radius: 50%;
+    pointer-events: none;
+    border: 0;
+    outline: none;
+    box-shadow: none;
+    background: radial-gradient(
+      circle at 46% 42%,
+      rgba(135, 209, 230, 0.52) 0%,
+      rgba(255, 244, 214, 0.42) 38%,
+      rgba(135, 209, 230, 0.16) 62%,
+      rgba(255, 254, 251, 0) 76%
+    );
+    animation: youbaiHaloPulse 3.8s ease-in-out infinite;
+    will-change: transform, opacity;
+  }
+
+  @keyframes youbaiOrbSpin {
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .youbai-orb-spin {
+    animation: youbaiOrbSpin 22s linear infinite;
+    will-change: transform;
+  }
+
+  @keyframes youbaiDrawerHaloPulse {
+    0%, 100% {
+      opacity: 0.36;
+      transform: scale(0.94);
+    }
+    50% {
+      opacity: 0.68;
+      transform: scale(1.08);
+    }
+  }
+
+  .youbai-drawer-orb-halo {
+    position: absolute;
+    inset: -6px;
+    border-radius: 50%;
+    pointer-events: none;
+    border: 0;
+    outline: none;
+    box-shadow: none;
+    background: radial-gradient(
+      circle at 46% 42%,
+      rgba(135, 209, 230, 0.48) 0%,
+      rgba(255, 244, 214, 0.38) 40%,
+      rgba(135, 209, 230, 0.14) 64%,
+      rgba(255, 254, 251, 0) 78%
+    );
+    animation: youbaiDrawerHaloPulse 4.2s ease-in-out infinite;
+    will-change: transform, opacity;
+  }
+
+  .youbai-drawer-orb-spin {
+    animation: youbaiOrbSpin 28s linear infinite;
+    will-change: transform;
+  }
+
+  [data-thinking='true'] .youbai-drawer-orb-halo {
+    animation-duration: 1.6s;
+  }
+
+  [data-thinking='true'] .youbai-drawer-orb-spin {
+    animation-duration: 12s;
+  }
+
   @media (min-width: 640px) {
     .youbai-backdrop {
       justify-content: flex-end;
@@ -965,6 +1072,14 @@
   }
   .youbai-window[data-state='entering'],
   .youbai-window[data-state='closing'] {
+    transform: none !important;
+  }
+  .youbai-fab-float,
+  .youbai-orb-halo,
+  .youbai-orb-spin,
+  .youbai-drawer-orb-halo,
+  .youbai-drawer-orb-spin {
+    animation: none !important;
     transform: none !important;
   }
 }

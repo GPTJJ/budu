@@ -3,12 +3,13 @@ import youbaiOrbImg from '../../assets/youbai-orb.png'
 
 const STORAGE_KEY = 'budu-ai-fab-pos-v1'
 const DRAG_THRESHOLD_PX = 7
+const FAB_SIZE = 58
 
-function getSafeBounds(elWidth = 44, elHeight = 44) {
+function getSafeBounds(elWidth = FAB_SIZE, elHeight = FAB_SIZE) {
   const vw = window.innerWidth
   const vh = window.innerHeight
-  const minX = 8
-  const maxX = Math.max(minX, vw - elWidth - 8)
+  const minX = 10
+  const maxX = Math.max(minX, vw - elWidth - 10)
   const headerEl = document.querySelector('header')
   const safeTop = headerEl ? Number.parseFloat(getComputedStyle(headerEl).paddingTop) || 0 : 0
   const minY = Math.max(12, Math.ceil(safeTop) + 8)
@@ -16,7 +17,7 @@ function getSafeBounds(elWidth = 44, elHeight = 44) {
   const navRect = navEl ? navEl.getBoundingClientRect() : null
   const navVisible = Boolean(navRect && navRect.height > 0 && navRect.top < vh)
   const maxY = navVisible
-    ? Math.max(minY, Math.floor(navRect.top - elHeight - 10))
+    ? Math.max(minY, Math.floor(navRect.top - elHeight - 12))
     : Math.max(minY, vh - elHeight - 20)
   return { minX, maxX, minY, maxY }
 }
@@ -37,14 +38,15 @@ export default function AiAssistantFab({ onClick, hidden = false }) {
     startClientY: 0,
     startLeft: 0,
     startTop: 0,
-    width: 44,
-    height: 44,
+    width: FAB_SIZE,
+    height: FAB_SIZE,
     moved: false,
     lastPos: null,
   })
   const suppressClickRef = useRef(false)
   const suppressTimerRef = useRef(null)
   const [pos, setPos] = useState(null)
+  const [dragging, setDragging] = useState(false)
 
   useEffect(() => {
     try {
@@ -53,7 +55,7 @@ export default function AiAssistantFab({ onClick, hidden = false }) {
         const parsed = JSON.parse(raw)
         if (parsed && Number.isFinite(parsed.x) && Number.isFinite(parsed.y)) {
           const rect = btnRef.current?.getBoundingClientRect()
-          const bounds = getSafeBounds(rect?.width || 44, rect?.height || 44)
+          const bounds = getSafeBounds(rect?.width || FAB_SIZE, rect?.height || FAB_SIZE)
           setPos(clampPos(parsed.x, parsed.y, bounds))
         }
       }
@@ -67,7 +69,7 @@ export default function AiAssistantFab({ onClick, hidden = false }) {
       setPos((prev) => {
         if (!prev) return prev
         const rect = btnRef.current?.getBoundingClientRect()
-        const bounds = getSafeBounds(rect?.width || 44, rect?.height || 44)
+        const bounds = getSafeBounds(rect?.width || FAB_SIZE, rect?.height || FAB_SIZE)
         const next = clampPos(prev.x, prev.y, bounds)
         if (next.x === prev.x && next.y === prev.y) return prev
         try {
@@ -116,6 +118,7 @@ export default function AiAssistantFab({ onClick, hidden = false }) {
     d.pointerId = null
     d.moved = false
     d.lastPos = null
+    setDragging(false)
   }
 
   useEffect(() => {
@@ -144,8 +147,8 @@ export default function AiAssistantFab({ onClick, hidden = false }) {
       startClientY: e.clientY,
       startLeft: rect.left,
       startTop: rect.top,
-      width: rect.width || 44,
-      height: rect.height || 44,
+      width: rect.width || FAB_SIZE,
+      height: rect.height || FAB_SIZE,
       moved: false,
       lastPos: null,
     }
@@ -162,7 +165,10 @@ export default function AiAssistantFab({ onClick, hidden = false }) {
     const dx = e.clientX - d.startClientX
     const dy = e.clientY - d.startClientY
     if (!d.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return
-    d.moved = true
+    if (!d.moved) {
+      d.moved = true
+      setDragging(true)
+    }
     const bounds = getSafeBounds(d.width, d.height)
     const next = clampPos(d.startLeft + dx, d.startTop + dy, bounds)
     d.lastPos = next
@@ -199,6 +205,7 @@ export default function AiAssistantFab({ onClick, hidden = false }) {
       type="button"
       data-testid="ai-assistant-fab"
       data-hidden={hidden ? 'true' : 'false'}
+      data-dragging={dragging ? 'true' : 'false'}
       aria-label="打开柚白"
       aria-hidden={hidden ? 'true' : undefined}
       tabIndex={hidden ? -1 : undefined}
@@ -210,10 +217,12 @@ export default function AiAssistantFab({ onClick, hidden = false }) {
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerCancel}
       onClick={handleClick}
-      className={`budu-no-callout youbai-fab-transition fixed right-4 bottom-[calc(5.75rem+env(safe-area-inset-bottom))] z-30 inline-flex min-h-[44px] min-w-[44px] appearance-none select-none items-center justify-center border-0 bg-transparent p-0 [box-shadow:none] [outline:none] [filter:none] [-webkit-tap-highlight-color:transparent] lg:bottom-7 lg:right-7 ${
+      className={`budu-no-callout youbai-fab-transition fixed right-4 bottom-[calc(5.75rem+env(safe-area-inset-bottom))] z-30 inline-flex h-[58px] w-[58px] min-h-[58px] min-w-[58px] appearance-none select-none items-center justify-center border-0 bg-transparent p-0 [box-shadow:none] [outline:none] [filter:none] [-webkit-tap-highlight-color:transparent] lg:bottom-7 lg:right-7 ${
         hidden
           ? 'pointer-events-none scale-[0.72] opacity-0'
-          : 'scale-100 opacity-100 hover:scale-[1.04] active:scale-[0.94]'
+          : dragging
+            ? 'scale-100 opacity-100'
+            : 'scale-100 opacity-100 hover:scale-[1.04] active:scale-[0.92]'
       }`}
       style={{
         ...(pos ? { left: `${pos.x}px`, top: `${pos.y}px`, right: 'auto', bottom: 'auto' } : null),
@@ -229,23 +238,34 @@ export default function AiAssistantFab({ onClick, hidden = false }) {
         WebkitBackdropFilter: 'none',
       }}
     >
-      <img
-        src={youbaiOrbImg}
-        alt=""
+      <span
         aria-hidden="true"
-        draggable={false}
-        className="pointer-events-none block h-[44px] w-[44px] select-none object-contain border-0 bg-transparent [box-shadow:none] [outline:none] [filter:none]"
-        style={{
-          background: 'transparent',
-          border: 0,
-          boxShadow: 'none',
-          outline: 'none',
-          outlineOffset: 0,
-          filter: 'none',
-          backdropFilter: 'none',
-          WebkitBackdropFilter: 'none',
-        }}
-      />
+        data-testid="ai-fab-float"
+        className="youbai-fab-float pointer-events-none relative inline-flex h-[58px] w-[58px] items-center justify-center"
+      >
+        <span
+          aria-hidden="true"
+          data-testid="ai-fab-halo"
+          className="youbai-orb-halo"
+        />
+        <img
+          src={youbaiOrbImg}
+          alt=""
+          aria-hidden="true"
+          draggable={false}
+          className="youbai-orb-spin pointer-events-none relative z-[1] block h-[58px] w-[58px] select-none object-contain border-0 bg-transparent [box-shadow:none] [outline:none] [filter:none]"
+          style={{
+            background: 'transparent',
+            border: 0,
+            boxShadow: 'none',
+            outline: 'none',
+            outlineOffset: 0,
+            filter: 'none',
+            backdropFilter: 'none',
+            WebkitBackdropFilter: 'none',
+          }}
+        />
+      </span>
     </button>
   )
 }
