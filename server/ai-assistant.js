@@ -15,6 +15,7 @@ const DEFAULT_VISION_MODEL = 'deepseek-flash'
 const DEFAULT_DAILY_LIMIT = 30
 const DEFAULT_SINGLE_TIMEOUT_MS = 20000
 const DEFAULT_TOTAL_TIMEOUT_MS = 48000
+const DEFAULT_MAX_TOKENS = 4096
 const ASR_TIMEOUT_MS = 20000
 const MAX_AUDIO_BYTES = 8 * 1024 * 1024
 const MAX_CHAT_IMAGES = 2
@@ -49,6 +50,7 @@ export function readAiAssistantConfig(env = process.env) {
   const dailyLimit = parsePositiveInt(env.AI_ASSISTANT_DAILY_LIMIT, DEFAULT_DAILY_LIMIT, 1, 500)
   const singleTimeoutMs = parsePositiveInt(env.AI_ASSISTANT_SINGLE_TIMEOUT_MS, DEFAULT_SINGLE_TIMEOUT_MS, 1000, 50000)
   const totalTimeoutMs = parsePositiveInt(env.AI_ASSISTANT_TOTAL_TIMEOUT_MS, DEFAULT_TOTAL_TIMEOUT_MS, 2000, 55000)
+  const maxTokens = parsePositiveInt(env.DEEPSEEK_MAX_TOKENS, DEFAULT_MAX_TOKENS, 512, 8192)
   return {
     apiKey,
     configured: Boolean(apiKey),
@@ -60,7 +62,18 @@ export function readAiAssistantConfig(env = process.env) {
     dailyLimit,
     singleTimeoutMs,
     totalTimeoutMs,
+    maxTokens,
   }
+}
+
+/** 兜底剥离模型偶发泄露的 <｜DSML｜...> / < | | DSML | | ...> 内部工具标签（含未闭合截断残留）。 */
+export function stripLeakedDsmlTags(rawText) {
+  let s = String(rawText ?? '')
+  if (!s) return ''
+  const sep = '(?:[|｜]\\s*)+'
+  s = s.replace(new RegExp(`<\\s*${sep}DSML\\s*${sep}[^>]*>[\\s\\S]*?<\\s*\\/\\s*${sep}DSML\\s*${sep}[^>]*>`, 'gi'), '')
+  s = s.replace(new RegExp(`<\\s*\\/?\\s*${sep}DSML\\s*${sep}[\\s\\S]*$`, 'gi'), '')
+  return s.replace(/\n{3,}/g, '\n\n').trim()
 }
 
 export function sanitizeChatImages(rawImages) {
@@ -158,7 +171,7 @@ function buildSystemPrompt(user, todayStr) {
     '9. 手机端排版要求：优先用简短编号或要点列表（例如「1. **12颗礼盒**：9件 · ¥621（5.96%）」），不要输出宽 Markdown 表格，避免使用竖线 `|` 表格语法。',
     '10. 门店名称必须原样使用工具返回的中文名称，严禁自行音译英文 key（如将通盈写成桐樱），也不要输出 store-xxx / emp-xxx 等内部 ID。',
     '11. 用户上传表格/文件时，严格基于解析出的表头与数据回答；若标记已截断，先告知当前仅分析前 N 行。',
-    '12. 当用户要求生成 Excel / 表格 / PDF 文件（如「把这个月通盈店的调拨记录生成表格给我」）时，必须先调用对应查询工具拿真实数据，再调用 generate_export_file；系统会自动把可预览/可下载卡片附在回答下方，严禁声称「无法生成/发送 Excel 或 PDF 文件」，也不要只甩纯文本 TSV。',
+    '12. 当用户要求生成 Excel / 表格 / PDF 文件（如「把这个月通盈店的调拨记录生成表格给我」）时，必须先调用对应查询工具拿真实数据，再调用 generate_export_file；调用 generate_export_file 导出查询结果时必须优先传 exportDatasetId（同时要 Excel 和 PDF 时传 format: "both"），严禁手动复制粘贴大段 rows 数组；系统会自动把可预览/可下载卡片附在回答下方，严禁声称「无法生成/发送 Excel 或 PDF 文件」，也不要只甩纯文本 TSV。',
     '13. 严禁在未调用工具的情况下凭记忆编造 budu 商品口味编号（NO.0–NO.11）、价格、配料或库存；系统没有对应数据时直接说明「当前系统未查到该项数据」。',
     '14. 你是只读助手，不支持直接审批、修改库存、改价、发货、同步订单或下单。',
   ].join('\n')
@@ -189,6 +202,7 @@ async function callDeepSeek({
       model: config.model,
       messages,
       temperature: 0.2,
+      max_tokens: Number.isInteger(config.maxTokens) ? config.maxTokens : DEFAULT_MAX_TOKENS,
     }
     if (tools && tools.length > 0 && toolChoice !== 'none') {
       body.tools = tools
@@ -591,7 +605,7 @@ export function createAiAssistantRouter({
       ]
       let totalToolCalls = 0
       let finalReply = ''
-      const sideChannel = { archiveCards: [], generatedFiles: [] }
+      const sideChannel = { archiveCards: [], generatedFiles: [], exportDatasets: new Map() }
 
       for (let round = 0; round <= MAX_TOOL_ROUNDS; round += 1) {
         const remainingMs = deadline - nowMs()
@@ -649,8 +663,11 @@ export function createAiAssistantRouter({
         conversation.push(...toolResults)
       }
 
+      finalReply = stripLeakedDsmlTags(finalReply)
       if (!finalReply) {
-        finalReply = '已完成相关数据查询，但暂时未能生成总结，请尝试更具体地提问。'
+        finalReply = sideChannel.generatedFiles.length > 0
+          ? '已为你生成所需文件，请点击下方卡片预览或下载。'
+          : '已完成相关数据查询，但暂时未能生成总结，请尝试更具体地提问。'
       }
 
       const archiveCards = canUseAiAssetCenterTool(req.user)

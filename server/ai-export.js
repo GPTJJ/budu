@@ -45,42 +45,34 @@ function estimateDisplayWidth(text) {
   return w
 }
 
-function normalizeTableArgs(args = {}) {
-  const format = String(args.format || 'xlsx').trim().toLowerCase()
-  if (format !== 'xlsx' && format !== 'pdf') {
-    const err = new Error('仅支持导出 xlsx 或 pdf 格式文件')
-    err.status = 400
-    throw err
-  }
-  const title = sanitizeText(args.title || '柚白数据报表', 80).trim() || '柚白数据报表'
-  const sheetName = sanitizeSheetName(args.sheetName || '明细')
-
-  const rawCols = Array.isArray(args.columns) ? args.columns : []
-  const columns = rawCols.map((c, idx) => sanitizeText(c, 60).trim() || `列${idx + 1}`).slice(0, MAX_EXPORT_COLS)
-  if (columns.length === 0) {
+function normalizeSingleSheet({ name, columns: rawCols, rows: rawRows }, defaultName = '明细') {
+  const sheetName = sanitizeSheetName(name || defaultName)
+  const colsInput = Array.isArray(rawCols) ? rawCols : []
+  if (colsInput.length === 0) {
     const err = new Error('导出文件至少需要 1 个表头列')
     err.status = 400
     throw err
   }
-  if (rawCols.length > MAX_EXPORT_COLS) {
+  if (colsInput.length > MAX_EXPORT_COLS) {
     const err = new Error(`导出列数不能超过 ${MAX_EXPORT_COLS} 列`)
     err.status = 400
     throw err
   }
+  const columns = colsInput.map((c, idx) => sanitizeText(c, 60).trim() || `列${idx + 1}`)
 
-  const rawRows = Array.isArray(args.rows) ? args.rows : []
-  if (rawRows.length === 0) {
+  const rowsInput = Array.isArray(rawRows) ? rawRows : []
+  if (rowsInput.length === 0) {
     const err = new Error('导出文件至少需要 1 行数据')
     err.status = 400
     throw err
   }
-  if (rawRows.length > MAX_EXPORT_ROWS) {
+  if (rowsInput.length > MAX_EXPORT_ROWS) {
     const err = new Error(`单次导出最多支持 ${MAX_EXPORT_ROWS} 行数据`)
     err.status = 400
     throw err
   }
 
-  const rows = rawRows.map((row) => {
+  const rows = rowsInput.map((row) => {
     if (Array.isArray(row)) {
       return columns.map((_, idx) => {
         const cell = row[idx]
@@ -98,6 +90,31 @@ function normalizeTableArgs(args = {}) {
     return columns.map((_, idx) => (idx === 0 ? sanitizeText(row, 300) : ''))
   })
 
+  return { name: sheetName, columns, rows }
+}
+
+function normalizeTableArgs(args = {}) {
+  const format = String(args.format || 'xlsx').trim().toLowerCase()
+  if (format !== 'xlsx' && format !== 'pdf') {
+    const err = new Error('仅支持导出 xlsx 或 pdf 格式文件')
+    err.status = 400
+    throw err
+  }
+  const title = sanitizeText(args.title || '柚白数据报表', 80).trim() || '柚白数据报表'
+  const fallbackSheetName = sanitizeSheetName(args.sheetName || '明细')
+
+  let sheets
+  if (Array.isArray(args.sheets) && args.sheets.length > 0) {
+    if (args.sheets.length > 3) {
+      const err = new Error('单份文件最多支持 3 个工作表')
+      err.status = 400
+      throw err
+    }
+    sheets = args.sheets.map((sh, idx) => normalizeSingleSheet(sh || {}, idx === 0 ? fallbackSheetName : `Sheet${idx + 1}`))
+  } else {
+    sheets = [normalizeSingleSheet({ name: fallbackSheetName, columns: args.columns, rows: args.rows }, fallbackSheetName)]
+  }
+
   const rawSummary = Array.isArray(args.summaryRows) ? args.summaryRows : []
   const summaryRows = rawSummary.slice(0, 50).map((row) => {
     if (Array.isArray(row)) {
@@ -108,25 +125,39 @@ function normalizeTableArgs(args = {}) {
     return [sanitizeText(row, 300)]
   })
 
-  return { format, title, sheetName, columns, rows, summaryRows }
+  const totalRowCount = sheets.reduce((sum, s) => sum + s.rows.length, 0)
+  return { format, title, sheetName: sheets[0].name, sheets, summaryRows, totalRowCount }
 }
 
-export function buildXlsxBuffer({ title, sheetName = '明细', columns, rows, summaryRows = [] }) {
+export function buildXlsxBuffer({ title, sheetName = '明细', columns, rows, sheets, summaryRows = [] }) {
   const wb = XLSX.utils.book_new()
-  const mainAoa = [columns, ...rows]
-  const ws = XLSX.utils.aoa_to_sheet(mainAoa)
+  const resolvedSheets = Array.isArray(sheets) && sheets.length > 0
+    ? sheets
+    : [{ name: sanitizeSheetName(sheetName), columns: columns || [], rows: rows || [] }]
+  const usedNames = new Set()
 
-  const colWidths = columns.map((col, idx) => {
-    let maxW = estimateDisplayWidth(col)
-    for (let r = 0; r < Math.min(rows.length, 200); r += 1) {
-      maxW = Math.max(maxW, estimateDisplayWidth(rows[r]?.[idx]))
+  for (const sh of resolvedSheets) {
+    let safeName = sanitizeSheetName(sh.name || '明细')
+    let suffix = 2
+    while (usedNames.has(safeName)) {
+      safeName = sanitizeSheetName(`${String(sh.name || '明细').slice(0, 27)}_${suffix}`)
+      suffix += 1
     }
-    return { wch: Math.min(Math.max(maxW + 3, 10), 48) }
-  })
-  ws['!cols'] = colWidths
-  XLSX.utils.book_append_sheet(wb, ws, sanitizeSheetName(sheetName))
+    usedNames.add(safeName)
 
-  if (Array.isArray(summaryRows) && summaryRows.length > 0) {
+    const ws = XLSX.utils.aoa_to_sheet([sh.columns, ...sh.rows])
+    const colWidths = sh.columns.map((col, idx) => {
+      let maxW = estimateDisplayWidth(col)
+      for (let r = 0; r < Math.min(sh.rows.length, 200); r += 1) {
+        maxW = Math.max(maxW, estimateDisplayWidth(sh.rows[r]?.[idx]))
+      }
+      return { wch: Math.min(Math.max(maxW + 3, 10), 48) }
+    })
+    ws['!cols'] = colWidths
+    XLSX.utils.book_append_sheet(wb, ws, safeName)
+  }
+
+  if (Array.isArray(summaryRows) && summaryRows.length > 0 && !usedNames.has('汇总')) {
     const sumSheet = XLSX.utils.aoa_to_sheet([[title || '汇总'], ...summaryRows])
     const maxCols = summaryRows.reduce((m, r) => Math.max(m, Array.isArray(r) ? r.length : 1), 1)
     sumSheet['!cols'] = Array.from({ length: maxCols }, (_, idx) => {
@@ -151,12 +182,20 @@ function escapeHtml(text) {
     .replace(/'/g, '&#39;')
 }
 
-export function buildPdfHtml({ title, sheetName = '明细', columns, rows, summaryRows = [] }) {
-  const landscape = columns.length > 6
-  const theadCells = columns.map((c) => `<th>${escapeHtml(c)}</th>`).join('')
-  const tbodyRows = rows
-    .map((r) => `<tr>${columns.map((_, idx) => `<td>${escapeHtml(r?.[idx] ?? '')}</td>`).join('')}</tr>`)
-    .join('')
+export function buildPdfHtml({ title, sheetName = '明细', columns, rows, sheets, summaryRows = [] }) {
+  const resolvedSheets = Array.isArray(sheets) && sheets.length > 0
+    ? sheets
+    : [{ name: sheetName, columns: columns || [], rows: rows || [] }]
+  const landscape = resolvedSheets.some((sh) => sh.columns.length > 6)
+  const totalRows = resolvedSheets.reduce((sum, s) => sum + s.rows.length, 0)
+  const sectionsHtml = resolvedSheets.map((sh) => {
+    const theadCells = sh.columns.map((c) => `<th>${escapeHtml(c)}</th>`).join('')
+    const tbodyRows = sh.rows
+      .map((r) => `<tr>${sh.columns.map((_, idx) => `<td>${escapeHtml(r?.[idx] ?? '')}</td>`).join('')}</tr>`)
+      .join('')
+    const heading = resolvedSheets.length > 1 ? `<h2>${escapeHtml(sh.name)}（${sh.rows.length} 行）</h2>` : ''
+    return `<section>${heading}<table><thead><tr>${theadCells}</tr></thead><tbody>${tbodyRows}</tbody></table></section>`
+  }).join('\n  ')
   const summaryHtml = summaryRows.length > 0
     ? `<section class="summary"><h2>汇总</h2><table><tbody>${
         summaryRows.map((r) => {
@@ -206,12 +245,9 @@ export function buildPdfHtml({ title, sheetName = '明细', columns, rows, summa
 <body>
   <header>
     <h1>${escapeHtml(title)}</h1>
-    <div class="meta">${escapeHtml(sheetName)} · 共 ${rows.length} 行 · 由柚白生成（${escapeHtml(nowStr)} 北京时间）</div>
+    <div class="meta">${resolvedSheets.length > 1 ? `${resolvedSheets.length} 个工作表` : escapeHtml(resolvedSheets[0].name)} · 共 ${totalRows} 行 · 由柚白生成（${escapeHtml(nowStr)} 北京时间）</div>
   </header>
-  <table>
-    <thead><tr>${theadCells}</tr></thead>
-    <tbody>${tbodyRows}</tbody>
-  </table>
+  ${sectionsHtml}
   ${summaryHtml}
 </body>
 </html>`
@@ -241,7 +277,10 @@ async function defaultRenderPdfHtml(html, { landscape = false } = {}) {
 
 export async function buildPdfBuffer(tableSpec, { renderPdfHtml = defaultRenderPdfHtml } = {}) {
   const html = buildPdfHtml(tableSpec)
-  const landscape = tableSpec.columns.length > 6
+  const resolvedSheets = Array.isArray(tableSpec.sheets) && tableSpec.sheets.length > 0
+    ? tableSpec.sheets
+    : [{ columns: tableSpec.columns || [] }]
+  const landscape = resolvedSheets.some((sh) => sh.columns.length > 6)
   return renderPdfHtml(html, { landscape })
 }
 
@@ -307,7 +346,7 @@ export function createAiExportStore({
         format: spec.format,
         mimeType,
         sizeBytes: buffer.length,
-        rowCount: spec.rows.length,
+        rowCount: spec.totalRowCount,
         buffer,
         createdAt,
         expiresAt: createdAt + ttlMs,
@@ -320,7 +359,7 @@ export function createAiExportStore({
         format: spec.format,
         mimeType,
         sizeBytes: buffer.length,
-        rowCount: spec.rows.length,
+        rowCount: spec.totalRowCount,
         downloadPath: `/api/v2/ai/exports/${id}`,
       }
     },

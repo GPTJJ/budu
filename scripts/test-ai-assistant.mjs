@@ -5,7 +5,7 @@ import express from 'express'
 import http from 'node:http'
 import { canUseAiAssistant, canUseAiPayrollTool } from '../shared/accountPermissions.js'
 import { createAiToolRegistry, loadStoreDisplayNameMap, resolveStoreDisplayName } from '../server/ai-tools.js'
-import { createAiAssistantRouter, sanitizeChatImages, sanitizeChatMessages } from '../server/ai-assistant.js'
+import { createAiAssistantRouter, sanitizeChatImages, sanitizeChatMessages, stripLeakedDsmlTags } from '../server/ai-assistant.js'
 import { sanitizeAndParseChatFiles } from '../server/ai-file-parser.js'
 import { createAiExportStore } from '../server/ai-export.js'
 import * as XLSX from 'xlsx'
@@ -2157,4 +2157,139 @@ test('v1.6 真实调拨记录 get_store_transfers 与文件生成侧信道 gener
   assert.equal(okAudit.exportCount, 2)
   assert.deepEqual(okAudit.exportFormats, ['xlsx', 'pdf'])
   assert.equal(JSON.stringify(audits).includes('海盐太妃糖'), false)
+})
+
+test('v1.6.1 引用式导出 exportDatasetId + format both、max_tokens>=4096 与 DSML 标签清洗', async () => {
+  // 1. 直接验证 stripLeakedDsmlTags
+  assert.equal(
+    stripLeakedDsmlTags('已查到数据。<｜DSML｜function_calls><｜DSML｜invoke name="generate_export_file"></｜DSML｜invoke></｜DSML｜function_calls>'),
+    '已查到数据。',
+  )
+  assert.equal(
+    stripLeakedDsmlTags('已完成。< | | DSML | | invoke name="x">被截断的参数'),
+    '已完成。',
+  )
+  assert.equal(stripLeakedDsmlTags('正常结果：通盈 | 太古坊'), '正常结果：通盈 | 太古坊')
+
+  // 2. 通过 /api/v2/ai/chat 完整验证 get_store_transfers -> exportDatasetId -> generate_export_file(format: 'both')
+  const mockDb = {
+    store: {
+      findMany: async () => [
+        { key: 'tongying', name: '通盈' },
+        { key: 'store-b61d9a2c', name: '太古坊' },
+      ],
+    },
+    transferRequest: {
+      findMany: async () => [
+        {
+          id: 'tr-1',
+          fromStoreKey: 'tongying',
+          toStoreKey: 'store-b61d9a2c',
+          status: 'received',
+          note: '周日调拨',
+          createdAt: new Date('2026-12-27T04:00:00Z'),
+          items: [
+            { itemNameSnapshot: '海盐太妃糖', quantity: 2, shippedQuantity: 2, quantityUnit: '箱', note: '' },
+            { itemNameSnapshot: '黑巧生巧', quantity: 1, shippedQuantity: 1, quantityUnit: '盒', note: '加急' },
+          ],
+        },
+      ],
+    },
+  }
+  const exportStore = createAiExportStore({
+    renderPdfHtml: async (html) => Buffer.from(`%PDF-1.4\n${html.includes('调拨汇总') && html.includes('货品明细') ? 'MULTI_OK' : 'MISSING'}`),
+  })
+  const registry = createAiToolRegistry({
+    db: mockDb,
+    exportStore,
+    getShanghaiNow: () => ({ dateStr: '2026-12-27', timeStr: '15:00' }),
+  })
+  const devUser = { id: 'u-dev', username: 'dev', role: 'developer', status: 'active' }
+  const seenUpstream = []
+  let round = 0
+  const router = createAiAssistantRouter({
+    env: { AI_ASSISTANT_ENABLED: '1', DEEPSEEK_API_KEY: FAKE_KEY },
+    toolRegistry: registry,
+    exportStore,
+    emitAudit: () => {},
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body)
+      seenUpstream.push(body)
+      round += 1
+      if (round === 1) {
+        return new Response(JSON.stringify({
+          choices: [{
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [{ id: 'tc-1', type: 'function', function: { name: 'get_store_transfers', arguments: '{"store":"通盈"}' } }],
+            },
+          }],
+        }), { status: 200 })
+      }
+      if (round === 2) {
+        const trMsg = body.messages.find((m) => m.role === 'tool')
+        const datasetId = JSON.parse(trMsg.content).exportDatasetId
+        assert.equal(datasetId, 'transfers_1')
+        return new Response(JSON.stringify({
+          choices: [{
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [{
+                id: 'tc-2',
+                type: 'function',
+                function: {
+                  name: 'generate_export_file',
+                  arguments: JSON.stringify({ title: '本月通盈调拨', exportDatasetId: datasetId, format: 'both' }),
+                },
+              }],
+            },
+          }],
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: '已生成本月通盈调拨 Excel 和 PDF。< | | DSML | | function_calls>< | | DSML | | invoke name="x">' } }],
+      }), { status: 200 })
+    },
+  })
+
+  await withServer(router, () => devUser, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messages: [{ role: 'user', content: '导出本月通盈调拨 Excel 和 PDF' }] }),
+    })
+    assert.equal(res.status, 200)
+    const body = await res.json()
+
+    // 验证 DSML 标签被清洗
+    assert.equal(body.reply, '已生成本月通盈调拨 Excel 和 PDF。')
+    assert.equal(body.reply.includes('DSML'), false)
+
+    // 验证 max_tokens >= 4096 与 Prompt 约束
+    assert.equal(seenUpstream[0].max_tokens >= 4096, true)
+    assert.match(seenUpstream[0].messages[0].content, /必须优先传 exportDatasetId/)
+    assert.match(seenUpstream[0].messages[0].content, /严禁手动复制粘贴大段 rows 数组/)
+
+    // 验证一次 both 生成 .xlsx（含 调拨汇总 / 货品明细 / 汇总 三表）和 .pdf
+    assert.equal(body.generatedFiles.length, 2)
+    const xlsxMeta = body.generatedFiles.find((f) => f.format === 'xlsx')
+    const pdfMeta = body.generatedFiles.find((f) => f.format === 'pdf')
+    assert.ok(xlsxMeta && pdfMeta)
+
+    const xlsxRes = await fetch(`${baseUrl}${xlsxMeta.downloadPath}`)
+    const wb = XLSX.read(Buffer.from(await xlsxRes.arrayBuffer()), { type: 'buffer' })
+    assert.deepEqual(wb.SheetNames, ['调拨汇总', '货品明细', '汇总'])
+    const sumSheetRows = XLSX.utils.sheet_to_json(wb.Sheets['调拨汇总'], { header: 1 })
+    assert.equal(sumSheetRows[1][1], '通盈')
+    assert.equal(sumSheetRows[1][2], '太古坊')
+    const detailSheetRows = XLSX.utils.sheet_to_json(wb.Sheets['货品明细'], { header: 1 })
+    assert.equal(detailSheetRows.length, 3) // 表头 + 2 条明细
+    assert.equal(detailSheetRows[1][4], '海盐太妃糖')
+    assert.equal(detailSheetRows[2][4], '黑巧生巧')
+
+    const pdfRes = await fetch(`${baseUrl}${pdfMeta.downloadPath}`)
+    assert.match(await pdfRes.text(), /MULTI_OK/)
+  })
 })

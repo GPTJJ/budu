@@ -432,21 +432,25 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
     type: 'function',
     function: {
       name: 'generate_export_file',
-      description: '将已查到的真实经营/调拨/排班/销售等数据生成可预览、可下载的真实 Excel（.xlsx）或中文 PDF（.pdf）文件卡片。系统会自动将文件卡片附在回答下方供用户预览或下载；请先调用查询工具拿到真实数据后再调用本工具。',
+      description: '将已查到的真实数据生成可预览、可下载的 Excel（.xlsx）或中文 PDF（.pdf）文件卡片。导出查询工具（如 get_store_transfers）返回的数据时必须优先传 exportDatasetId（无需手抄 rows 数组！）；同时要 Excel 和 PDF 时传 format: "both" 一次生成两张卡片。',
       parameters: {
         type: 'object',
         properties: {
           title: { type: 'string', description: '文件标题（用于文件名与报表表头，如：2026年12月通盈店调拨记录）' },
           format: {
             type: 'string',
-            enum: ['xlsx', 'pdf'],
-            description: '导出格式：xlsx（Excel 表格，默认）或 pdf（中文排版 PDF）',
+            enum: ['xlsx', 'pdf', 'both'],
+            description: '导出格式：xlsx（默认）/ pdf（中文排版 PDF）/ both（同时生成 Excel 与 PDF 两张卡片）',
           },
-          sheetName: { type: 'string', description: '可选，主工作表名称，默认「明细」' },
+          exportDatasetId: {
+            type: 'string',
+            description: '推荐优先使用：本轮查询工具返回的短引用 ID（如 transfers_1），直接导出全量真实数据并免除手抄 rows',
+          },
+          sheetName: { type: 'string', description: '可选，单表导出时主工作表名称，默认「明细」' },
           columns: {
             type: 'array',
             items: { type: 'string' },
-            description: '必填，表头列名数组（1–30 列）',
+            description: '仅未传 exportDatasetId 时使用：表头列名数组（1–30 列）',
           },
           rows: {
             type: 'array',
@@ -454,7 +458,7 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
               type: 'array',
               items: { type: ['string', 'number', 'null'] },
             },
-            description: '必填，数据行二维数组（1–500 行，列顺序须与 columns 对应）',
+            description: '仅未传 exportDatasetId 时使用：数据行二维数组（1–500 行，严禁对长查询结果手动抄写）',
           },
           summaryRows: {
             type: 'array',
@@ -465,7 +469,7 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
             description: '可选，汇总表二维数组（Excel 将生成独立的「汇总」Sheet）',
           },
         },
-        required: ['title', 'columns', 'rows'],
+        required: ['title'],
         additionalProperties: false,
       },
     },
@@ -1276,7 +1280,7 @@ export function createAiToolRegistry({
       }
     },
 
-    async get_store_transfers(user, args = {}) {
+    async get_store_transfers(user, args = {}, context = null) {
       if (!user || user.status !== 'active' || user.role === 'manager' || !['developer', 'admin'].includes(user.role)) {
         return { ok: false, status: 403, error: '当前账号无权通过 AI 查询门店调拨记录' }
       }
@@ -1415,8 +1419,69 @@ export function createAiToolRegistry({
         })
       }
 
+      // 若本轮存在请求级 exportDatasets 缓存，写入完整结构化双 Sheet 供 generate_export_file 直接引用，避免模型手抄长表。
+      let exportDatasetId = ''
+      if (context?.exportDatasets instanceof Map && rows.length > 0) {
+        let seq = 1
+        while (context.exportDatasets.has(`transfers_${seq}`)) seq += 1
+        exportDatasetId = `transfers_${seq}`
+
+        const summarySheetRows = rows.map((r) => [
+          r.date,
+          r.fromStoreName,
+          r.toStoreName,
+          r.statusLabel,
+          r.itemCount,
+          r.totalQuantity,
+          r.note,
+        ])
+        const detailSheetRows = []
+        for (const r of rows) {
+          for (const it of r.items) {
+            detailSheetRows.push([
+              r.date,
+              r.fromStoreName,
+              r.toStoreName,
+              r.statusLabel,
+              it.itemName,
+              it.quantity,
+              it.shippedQuantity ?? '',
+              it.unit,
+              it.note || r.note,
+            ])
+          }
+        }
+        const sheets = [
+          {
+            name: '调拨汇总',
+            columns: ['日期', '调出门店', '调入门店', '状态', '货品种数', '总数量', '备注'],
+            rows: summarySheetRows.slice(0, 500),
+          },
+        ]
+        if (detailSheetRows.length > 0) {
+          sheets.push({
+            name: '货品明细',
+            columns: ['日期', '调出门店', '调入门店', '状态', '货品名称', '申请数量', '实发数量', '单位', '备注'],
+            rows: detailSheetRows.slice(0, 500),
+          })
+        }
+        const overviewSummaryRows = [
+          ['查询范围', `${from} 至 ${to}`],
+          ['调拨方向', direction === 'in' ? '调入' : direction === 'out' ? '调出' : '全部'],
+          ['总调拨单数', rows.length],
+          ['货品总申请数量', totalItemQuantity],
+          ...Object.entries(byStatus).map(([k, v]) => [`状态-${STATUS_LABELS[k] || k}`, v]),
+        ]
+        context.exportDatasets.set(exportDatasetId, {
+          defaultTitle: `${from}至${to}门店调拨记录`,
+          sheets,
+          summaryRows: overviewSummaryRows,
+        })
+      }
+
       return {
         ok: true,
+        ...(exportDatasetId ? { exportDatasetId } : {}),
         range: { from, to },
         direction,
         summary: {
@@ -1430,22 +1495,57 @@ export function createAiToolRegistry({
     },
 
     async generate_export_file(user, args = {}, context = null) {
-      if (context && Array.isArray(context.generatedFiles) && context.generatedFiles.length >= 3) {
+      const rawFormat = String(args.format || 'xlsx').trim().toLowerCase()
+      const formats = rawFormat === 'both' ? ['xlsx', 'pdf'] : (rawFormat === 'xlsx' || rawFormat === 'pdf' ? [rawFormat] : [])
+      if (formats.length === 0) {
+        return { ok: false, status: 400, error: '仅支持导出 xlsx、pdf 或 both 格式' }
+      }
+      const existingCount = Array.isArray(context?.generatedFiles) ? context.generatedFiles.length : 0
+      if (existingCount + formats.length > 3) {
         return { ok: false, status: 400, error: '单次回复最多生成 3 份导出文件' }
       }
-      const meta = await activeExportStore.generate(user, args)
-      if (context && Array.isArray(context.generatedFiles)) {
-        context.generatedFiles.push(meta)
+
+      const datasetId = String(args.exportDatasetId || '').trim()
+      let baseSpec
+      if (datasetId) {
+        const dataset = context?.exportDatasets instanceof Map ? context.exportDatasets.get(datasetId) : null
+        if (!dataset) {
+          return { ok: false, status: 400, error: `未找到数据集 ${datasetId}，请先调用对应查询工具获取真实数据` }
+        }
+        baseSpec = {
+          title: String(args.title || dataset.defaultTitle || '柚白数据报表').trim(),
+          sheets: dataset.sheets,
+          summaryRows: dataset.summaryRows || [],
+        }
+      } else {
+        baseSpec = {
+          title: args.title,
+          sheetName: args.sheetName,
+          columns: args.columns,
+          rows: args.rows,
+          summaryRows: args.summaryRows,
+        }
       }
-      return {
-        ok: true,
-        message: '文件已生成，系统会自动在回答下方附带可预览与下载的文件卡片。',
-        file: {
+
+      const createdFiles = []
+      for (const format of formats) {
+        const meta = await activeExportStore.generate(user, { ...baseSpec, format })
+        if (context && Array.isArray(context.generatedFiles)) {
+          context.generatedFiles.push(meta)
+        }
+        createdFiles.push({
           filename: meta.filename,
           format: meta.format,
           rowCount: meta.rowCount,
           sizeBytes: meta.sizeBytes,
-        },
+        })
+      }
+
+      return {
+        ok: true,
+        message: '文件已生成，系统会自动在回答下方附带可预览与下载的文件卡片。',
+        ...(createdFiles.length === 1 ? { file: createdFiles[0] } : {}),
+        files: createdFiles,
       }
     },
   }
