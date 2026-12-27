@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   AudioLines,
   Check,
@@ -22,9 +22,7 @@ import youbaiOrbImg from '../../assets/youbai-orb.png'
 import {
   OverlayFooter,
   OverlayHeader,
-  OverlayPanel,
   OverlayScrollRegion,
-  OverlayViewport,
 } from '../overlay/OverlayPrimitives'
 import { api } from '../../utils/api'
 import { compressImageToDataUrl, createWavRecorder, isAudioRecordingSupported } from '../../utils/aiMedia'
@@ -39,6 +37,7 @@ const MAX_ATTACHMENTS = 2
 const MAX_FILE_BYTES = 5 * 1024 * 1024
 const ALLOWED_DOC_EXTS = new Set(['xlsx', 'xls', 'csv', 'tsv', 'txt'])
 const MAX_RECORD_SECONDS = 60
+const EXIT_DURATION_MS = 240
 
 function getFileExt(name) {
   const s = String(name || '').trim()
@@ -865,6 +864,7 @@ function ArchivePreviewModal({ card, onClose }) {
 
 export default function AiAssistantDrawer({
   open = true,
+  origin = null,
   remainingToday = null,
   dailyLimit = null,
   canViewPayroll = false,
@@ -872,7 +872,19 @@ export default function AiAssistantDrawer({
   canViewAssetCenter = false,
   onRemainingChange,
   onClose,
+  onExited,
 }) {
+  const [rendered, setRendered] = useState(Boolean(open))
+  const [phase, setPhase] = useState('entering')
+  const [transformOrigin, setTransformOrigin] = useState('88% 96%')
+  const viewportRef = useRef(null)
+  const panelRef = useRef(null)
+  const exitTimerRef = useRef(null)
+  const enterRafRef = useRef(null)
+  const enterRaf2Ref = useRef(null)
+  const onExitedRef = useRef(onExited)
+  onExitedRef.current = onExited
+
   const quickPrompts = [
     ...QUICK_PROMPTS,
     ...(canViewMpConsole ? [MP_QUICK_PROMPT] : []),
@@ -927,6 +939,100 @@ export default function AiAssistantDrawer({
     }
     cancelActiveMedia()
   }
+
+  useEffect(() => {
+    const cancelEnter = () => {
+      if (enterRafRef.current != null) {
+        window.cancelAnimationFrame(enterRafRef.current)
+        enterRafRef.current = null
+      }
+      if (enterRaf2Ref.current != null) {
+        window.cancelAnimationFrame(enterRaf2Ref.current)
+        enterRaf2Ref.current = null
+      }
+    }
+
+    if (open) {
+      if (exitTimerRef.current != null) {
+        window.clearTimeout(exitTimerRef.current)
+        exitTimerRef.current = null
+      }
+      setRendered(true)
+      setPhase('entering')
+      cancelEnter()
+      enterRafRef.current = window.requestAnimationFrame(() => {
+        enterRafRef.current = null
+        enterRaf2Ref.current = window.requestAnimationFrame(() => {
+          enterRaf2Ref.current = null
+          setPhase('open')
+        })
+      })
+      return cancelEnter
+    }
+
+    cancelEnter()
+    if (rendered) {
+      abortInFlight()
+      setPhase('closing')
+      const reducedMotion = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+      if (exitTimerRef.current != null) window.clearTimeout(exitTimerRef.current)
+      exitTimerRef.current = window.setTimeout(() => {
+        exitTimerRef.current = null
+        setRendered(false)
+        onExitedRef.current?.()
+      }, reducedMotion ? 20 : EXIT_DURATION_MS)
+    }
+    return undefined
+  }, [open, rendered])
+
+  useEffect(() => () => {
+    if (enterRafRef.current != null) window.cancelAnimationFrame(enterRafRef.current)
+    if (enterRaf2Ref.current != null) window.cancelAnimationFrame(enterRaf2Ref.current)
+    if (exitTimerRef.current != null) window.clearTimeout(exitTimerRef.current)
+  }, [])
+
+  useLayoutEffect(() => {
+    if (!rendered) return
+    const el = panelRef.current
+    if (!el || !origin || !Number.isFinite(origin.x) || !Number.isFinite(origin.y)) {
+      setTransformOrigin('88% 96%')
+      return
+    }
+    const rect = el.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return
+    const ox = Math.max(0, Math.min(rect.width, origin.x - rect.left))
+    const oy = Math.max(0, Math.min(rect.height, origin.y - rect.top))
+    setTransformOrigin(`${Math.round(ox)}px ${Math.round(oy)}px`)
+  }, [rendered, origin])
+
+  useEffect(() => {
+    if (!rendered) return undefined
+    const vv = window.visualViewport
+    const syncViewport = () => {
+      const el = viewportRef.current
+      if (!el) return
+      const height = vv ? vv.height : window.innerHeight
+      el.style.setProperty('--youbai-vvh', `${Math.round(height)}px`)
+      if (vv && Number.isFinite(vv.offsetTop) && vv.height < window.innerHeight - 1) {
+        el.style.top = `${Math.round(vv.offsetTop)}px`
+        el.style.bottom = 'auto'
+        el.style.height = `${Math.round(vv.height)}px`
+      } else {
+        el.style.top = ''
+        el.style.bottom = ''
+        el.style.height = ''
+      }
+    }
+    syncViewport()
+    vv?.addEventListener('resize', syncViewport)
+    vv?.addEventListener('scroll', syncViewport)
+    window.addEventListener('resize', syncViewport)
+    return () => {
+      vv?.removeEventListener('resize', syncViewport)
+      vv?.removeEventListener('scroll', syncViewport)
+      window.removeEventListener('resize', syncViewport)
+    }
+  }, [rendered])
 
   useEffect(() => {
     if (!open) return undefined
@@ -1277,22 +1383,38 @@ export default function AiAssistantDrawer({
     }
   }
 
-  if (!open) return null
+  if (!rendered) return null
 
   return (
-    <OverlayViewport
-      role="dialog"
-      aria-modal="true"
-      aria-label="柚白"
-      data-swipe-back-ignore="true"
-      data-pull-to-refresh-ignore="true"
-      className="fixed inset-0 z-50 flex justify-end bg-slate-900/35 backdrop-blur-[2px]"
-      onClick={(event) => {
-        if (event.target === event.currentTarget) handleClose()
-      }}
-    >
-      <OverlayPanel className="flex h-full w-full max-w-md flex-col bg-white shadow-2xl sm:border-l sm:border-slate-200/80">
-        <OverlayHeader className="flex flex-col gap-2 border-b border-slate-200/70 bg-white px-4 py-3">
+    <>
+      <div
+        ref={viewportRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="柚白"
+        data-budu-overlay-root
+        data-testid="ai-assistant-dialog"
+        data-state={phase}
+        data-swipe-back-ignore="true"
+        data-pull-to-refresh-ignore="true"
+        className="budu-overlay-viewport youbai-backdrop"
+      >
+        <div
+          aria-hidden="true"
+          data-testid="ai-assistant-scrim"
+          className="youbai-backdrop__scrim"
+          onClick={() => {
+            if (open) handleClose()
+          }}
+        />
+        <section
+          ref={panelRef}
+          data-testid="ai-assistant-panel"
+          data-state={phase}
+          className="budu-overlay-panel youbai-window flex flex-col"
+          style={{ transformOrigin }}
+        >
+          <OverlayHeader className="flex flex-col gap-2 border-b border-slate-200/60 bg-[#FFFEFB]/70 px-4 py-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
               <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center">
@@ -1470,7 +1592,7 @@ export default function AiAssistantDrawer({
           <div ref={scrollEndRef} />
         </OverlayScrollRegion>
 
-        <OverlayFooter className="border-t border-slate-200/70 bg-white/95 px-3 pt-2.5 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
+        <OverlayFooter className="border-t border-slate-200/60 bg-[#FFFEFB]/75 px-3 pt-2.5 pb-3">
           <input
             ref={fileInputRef}
             type="file"
@@ -1697,9 +1819,10 @@ export default function AiAssistantDrawer({
             </div>
           </div>
         </OverlayFooter>
-      </OverlayPanel>
+        </section>
+      </div>
       {previewCard && <ArchivePreviewModal card={previewCard} onClose={() => setPreviewCard(null)} />}
       {previewExportFile && <GeneratedFilePreviewModal file={previewExportFile} onClose={() => setPreviewExportFile(null)} />}
-    </OverlayViewport>
+    </>
   )
 }

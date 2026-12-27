@@ -471,11 +471,62 @@ test('390×844 WebKit 右下角悬浮玻璃球「柚白」零灰框、不遮挡�
   expect(metrics.fabRight).toBeLessThanOrEqual(390)
   expect(metrics.overflow).toBeLessThanOrEqual(0)
 
-  // ① 短点打开 AI 抽屉后悬浮按钮隐藏、左上角图标为透明底玻璃球，关闭抽屉后恢复显示
+  // ① 短点打开非全屏毛玻璃悬浮大窗、悬浮球淡出缩小、左上角图标零框；点击虚化背景过渡关闭后恢复显示
   await fab.click()
-  const dialog = page.getByRole('dialog')
+  const dialog = page.getByTestId('ai-assistant-dialog')
+  const panel = page.getByTestId('ai-assistant-panel')
   await expect(dialog).toBeVisible()
-  await expect(fab).toHaveCount(0)
+  await expect(dialog).toHaveAttribute('data-state', 'open')
+  await page.waitForTimeout(380)
+
+  const fabHiddenState = await fab.evaluate((el) => {
+    const cs = getComputedStyle(el)
+    return {
+      dataHidden: el.getAttribute('data-hidden'),
+      ariaHidden: el.getAttribute('aria-hidden'),
+      opacity: cs.opacity,
+      pointerEvents: cs.pointerEvents,
+    }
+  })
+  expect(fabHiddenState.dataHidden).toBe('true')
+  expect(fabHiddenState.ariaHidden).toBe('true')
+  expect(Number.parseFloat(fabHiddenState.opacity)).toBe(0)
+  expect(fabHiddenState.pointerEvents).toBe('none')
+
+  const windowMetrics = await page.evaluate(() => {
+    const scrim = document.querySelector('[data-testid="ai-assistant-scrim"]')
+    const panelEl = document.querySelector('[data-testid="ai-assistant-panel"]')
+    const bcs = getComputedStyle(scrim)
+    const pcs = getComputedStyle(panelEl)
+    const rect = panelEl.getBoundingClientRect()
+    return {
+      left: Number(rect.left.toFixed(2)),
+      rightGap: Number((window.innerWidth - rect.right).toFixed(2)),
+      top: Number(rect.top.toFixed(2)),
+      bottomGap: Number((window.innerHeight - rect.bottom).toFixed(2)),
+      width: Number(rect.width.toFixed(2)),
+      height: Number(rect.height.toFixed(2)),
+      radius: pcs.borderTopLeftRadius,
+      backdropFilter: bcs.backdropFilter || bcs.webkitBackdropFilter,
+      backdropBg: bcs.backgroundColor,
+      backdropTransition: bcs.transitionDuration,
+      panelBackdropFilter: pcs.backdropFilter || pcs.webkitBackdropFilter,
+      panelTransition: pcs.transitionDuration,
+      transformOrigin: pcs.transformOrigin,
+    }
+  })
+  console.log('[AI_DRAWER_WINDOW_METRICS]', JSON.stringify(windowMetrics))
+  expect(windowMetrics.left).toBeGreaterThanOrEqual(10)
+  expect(windowMetrics.rightGap).toBeGreaterThanOrEqual(10)
+  expect(windowMetrics.top).toBeGreaterThanOrEqual(28)
+  expect(windowMetrics.bottomGap).toBeGreaterThanOrEqual(10)
+  expect(windowMetrics.height).toBeGreaterThanOrEqual(500)
+  expect(windowMetrics.height).toBeLessThanOrEqual(720)
+  expect(windowMetrics.radius).toBe('28px')
+  expect(windowMetrics.backdropFilter).toMatch(/blur\(/)
+  expect(windowMetrics.backdropTransition).not.toBe('0s')
+  expect(windowMetrics.panelTransition).not.toBe('0s')
+
   const drawerOrb = page.getByTestId('ai-drawer-orb')
   await expect(drawerOrb).toBeVisible()
   const drawerOrbMetrics = await drawerOrb.evaluate(async (imgEl) => {
@@ -505,9 +556,28 @@ test('390×844 WebKit 右下角悬浮玻璃球「柚白」零灰框、不遮挡�
   if (process.env.CAPTURE_AI_FAB_SHOT === '1' && process.env.CAPTURE_AI_DRAWER_SHOT_PATH) {
     await page.screenshot({ path: process.env.CAPTURE_AI_DRAWER_SHOT_PATH })
   }
+
+  // 点击顶部毛玻璃虚化遮罩空白处：应先进入 closing 过渡而非瞬间卸载
+  const backdropTapY = Math.max(12, Math.floor(windowMetrics.top / 2))
+  await page.mouse.click(195, backdropTapY)
+  await expect(dialog).toHaveAttribute('data-state', 'closing')
+  await expect(panel).toHaveAttribute('data-state', 'closing')
+  await expect(dialog).toHaveCount(0)
+  await expect(fab).toHaveAttribute('data-hidden', 'false')
+  await page.waitForTimeout(260)
+  const fabRestored = await fab.evaluate((el) => {
+    const cs = getComputedStyle(el)
+    return { opacity: cs.opacity, pointerEvents: cs.pointerEvents }
+  })
+  expect(Number.parseFloat(fabRestored.opacity)).toBe(1)
+  expect(fabRestored.pointerEvents).toBe('auto')
+
+  // Escape 同样可触发关闭
+  await fab.click()
+  await expect(dialog).toHaveAttribute('data-state', 'open')
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
-  await expect(page.getByTestId('ai-assistant-fab')).toBeVisible()
+  await expect(fab).toHaveAttribute('data-hidden', 'false')
 
   // ② 拖拽到左上/中部位置更新且不误开抽屉
   const fabAgain = page.getByTestId('ai-assistant-fab')

@@ -28,7 +28,7 @@ function clampPos(x, y, bounds) {
   }
 }
 
-export default function AiAssistantFab({ onClick }) {
+export default function AiAssistantFab({ onClick, hidden = false }) {
   const btnRef = useRef(null)
   const dragRef = useRef({
     active: false,
@@ -173,6 +173,11 @@ export default function AiAssistantFab({ onClick }) {
   const handlePointerCancel = (e) => finishDrag(e, false)
 
   const handleClick = (e) => {
+    if (hidden) {
+      e.preventDefault()
+      e.stopPropagation()
+      return
+    }
     if (suppressClickRef.current) {
       suppressClickRef.current = false
       if (suppressTimerRef.current) {
@@ -183,7 +188,9 @@ export default function AiAssistantFab({ onClick }) {
       e.stopPropagation()
       return
     }
-    onClick?.(e)
+    const rect = btnRef.current?.getBoundingClientRect()
+    const origin = rect ? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 } : null
+    onClick?.(origin)
   }
 
   return (
@@ -191,7 +198,10 @@ export default function AiAssistantFab({ onClick }) {
       ref={btnRef}
       type="button"
       data-testid="ai-assistant-fab"
+      data-hidden={hidden ? 'true' : 'false'}
       aria-label="打开柚白"
+      aria-hidden={hidden ? 'true' : undefined}
+      tabIndex={hidden ? -1 : undefined}
       title="打开柚白"
       data-swipe-back-ignore="true"
       data-pull-to-refresh-ignore="true"
@@ -200,7 +210,11 @@ export default function AiAssistantFab({ onClick }) {
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerCancel}
       onClick={handleClick}
-      className="budu-no-callout fixed right-4 bottom-[calc(5.75rem+env(safe-area-inset-bottom))] z-30 inline-flex min-h-[44px] min-w-[44px] appearance-none select-none items-center justify-center border-0 bg-transparent p-0 [box-shadow:none] [outline:none] [filter:none] [-webkit-tap-highlight-color:transparent] transition-transform duration-150 hover:scale-[1.04] active:scale-[0.94] lg:bottom-7 lg:right-7"
+      className={`budu-no-callout youbai-fab-transition fixed right-4 bottom-[calc(5.75rem+env(safe-area-inset-bottom))] z-30 inline-flex min-h-[44px] min-w-[44px] appearance-none select-none items-center justify-center border-0 bg-transparent p-0 [box-shadow:none] [outline:none] [filter:none] [-webkit-tap-highlight-color:transparent] lg:bottom-7 lg:right-7 ${
+        hidden
+          ? 'pointer-events-none scale-[0.72] opacity-0'
+          : 'scale-100 opacity-100 hover:scale-[1.04] active:scale-[0.94]'
+      }`}
       style={{
         ...(pos ? { left: `${pos.x}px`, top: `${pos.y}px`, right: 'auto', bottom: 'auto' } : null),
         touchAction: 'none',

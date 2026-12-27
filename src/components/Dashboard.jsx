@@ -80,7 +80,23 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
     user.bindingLegacyExempt !== true
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [aiOpen, setAiOpen] = useState(false)
+  const [aiMounted, setAiMounted] = useState(false)
+  const [aiOrigin, setAiOrigin] = useState(null)
   const [aiStatus, setAiStatus] = useState({ allowed: false, enabled: false, remainingToday: null, dailyLimit: null, canViewPayroll: false, canViewMpConsole: false, canViewAssetCenter: false })
+
+  const openAiAssistant = useCallback((origin) => {
+    setAiOrigin(origin || null)
+    setAiMounted(true)
+    setAiOpen(true)
+  }, [])
+
+  const closeAiAssistant = useCallback(() => {
+    setAiOpen(false)
+  }, [])
+
+  const handleAiExited = useCallback(() => {
+    setAiMounted(false)
+  }, [])
   const [month, setMonth] = useState(() => {
     const d = new Date()
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
@@ -506,20 +522,22 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
           onMore={() => setSidebarOpen(true)}
         />
         <PwaInstallPrompt authenticated />
-        {aiStatus.allowed && aiStatus.enabled && !isPosView && !aiOpen && (
-          <AiAssistantFab onClick={() => setAiOpen(true)} />
+        {aiStatus.allowed && aiStatus.enabled && !isPosView && (
+          <AiAssistantFab onClick={openAiAssistant} hidden={aiOpen} />
         )}
-        {aiOpen && aiStatus.allowed && aiStatus.enabled && (
+        {(aiMounted || aiOpen) && aiStatus.allowed && aiStatus.enabled && (
           <Suspense fallback={null}>
             <AiAssistantDrawer
               open={aiOpen}
+              origin={aiOrigin}
               remainingToday={aiStatus.remainingToday}
               dailyLimit={aiStatus.dailyLimit}
               canViewPayroll={Boolean(aiStatus.canViewPayroll)}
               canViewMpConsole={Boolean(aiStatus.canViewMpConsole)}
               canViewAssetCenter={Boolean(aiStatus.canViewAssetCenter)}
               onRemainingChange={(remainingToday) => setAiStatus((prev) => ({ ...prev, remainingToday }))}
-              onClose={() => setAiOpen(false)}
+              onClose={closeAiAssistant}
+              onExited={handleAiExited}
             />
           </Suspense>
         )}
