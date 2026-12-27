@@ -169,6 +169,10 @@ test('iPad WebKit 安全删除 Sheet 居中且操作区不被导航遮挡', asyn
   await page.getByLabel('安全删除二级密码').fill('separate-secret')
   await expect(page.getByTestId('developer-safe-delete-actions')).toBeVisible()
   await expect(page.getByRole('button', { name: '确认删除', exact: true })).toBeInViewport()
+  // 高危删除弹窗误点遮罩不得关闭且保留已输入内容
+  await page.mouse.click(8, 8)
+  await expect(page.getByTestId('developer-safe-delete-overlay')).toBeVisible()
+  await expect(page.getByLabel('安全删除二级密码')).toHaveValue('separate-secret')
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0)
   await page.getByRole('button', { name: '取消', exact: true }).click()
   await expect(page.getByTestId('developer-safe-delete-overlay')).toHaveCount(0)

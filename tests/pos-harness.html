@@ -83,8 +83,8 @@
         { productId: 'p-yeti-black', name: '雪怪联名系列-黑', sku: 'YETI-BLACK', barcode: '', posCategory: '森醒', salePriceCents: '9900', costPriceCents: '4000', unit: '个', image: '', hasImage: false, isActive: true, trackInventory: false, sortOrder: 25, version: 1, productGroupId: yetiGroup.id, productGroup: yetiGroup, variantName: '黑' },
       ] : []),
     ]
-    const mirrorStores = [{ key: 'tongying', name: '北京通盈中心店' }]
-    if (twoStores) mirrorStores.push({ key: 'xidan', name: '北京西单店' })
+    const mirrorStores = [{ key: 'tongying', name: '北京通盈中心店', active: true }]
+    if (twoStores) mirrorStores.push({ key: 'xidan', name: '北京西单店', active: true })
     localStorage.setItem('budu-os-cloud-mirror-v1', JSON.stringify({ entries: {}, staff: [], stores: mirrorStores, schedules: {}, products: [], inventoryRequests: [], inventory: [], analysis: {}, productImages: {} }))
     seedCachedDataForTest(JSON.parse(localStorage.getItem('budu-os-cloud-mirror-v1')))
     let order = JSON.parse(sessionStorage.getItem('__budu-pos-test-order') || 'null')

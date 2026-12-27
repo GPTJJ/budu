@@ -388,15 +388,17 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
             </p>
             <p className="mt-1 text-xs tabular-nums text-ink-secondary">{formatCents(product.salePriceCents)} / {product.unit}{isGift && <span className="ml-1.5 rounded-full bg-budu-50 px-1.5 py-0.5 text-[11px] font-bold text-budu-700">赠 {giftQty}</span>}</p>
           </div>
-          <button onClick={() => toggleGift(line)} className={`flex min-h-11 shrink-0 items-center gap-1 rounded-xl px-2.5 text-xs font-bold ${isGift ? 'bg-budu-500 text-white' : 'bg-slate-100 text-ink-secondary hover:text-budu-600'}`} aria-label={`赠送 ${product.name}`}><Gift className="h-3.5 w-3.5" />赠</button>
-          <button onClick={() => removeLine(line.key)} className="grid h-11 w-11 shrink-0 place-items-center rounded-xl text-ink-tertiary hover:bg-budu-50 hover:text-budu-600" aria-label={`删除 ${product.name}`}><Trash2 className="h-4 w-4" /></button>
+          <div className="flex shrink-0 items-center gap-3">
+            <button onClick={() => toggleGift(line)} className={`flex min-h-11 shrink-0 select-none items-center gap-1 rounded-xl px-3 text-xs font-bold ${isGift ? 'bg-budu-500 text-white' : 'bg-slate-100 text-ink-secondary hover:text-budu-600'}`} aria-label={`赠送 ${product.name}`}><Gift className="h-3.5 w-3.5" />赠</button>
+            <button onClick={() => removeLine(line.key)} className="grid h-11 w-11 shrink-0 select-none place-items-center rounded-xl text-ink-tertiary hover:bg-budu-50 hover:text-budu-600" aria-label={`删除 ${product.name}`}><Trash2 className="h-4 w-4" /></button>
+          </div>
         </div>
         <div className="mt-2 flex items-center">
           <strong className={`text-sm tabular-nums ${isGift ? 'text-budu-600' : 'text-budu-600'}`}>{isGift ? (giftQty === quantity ? '¥0.00 赠送' : `${formatCents(lineAmount)} 赠${giftQty}`) : formatCents(lineAmount)}</strong>
           <div className="ml-auto flex items-center overflow-hidden rounded-xl border border-slate-200 bg-surface">
-            <button onClick={() => (isCombo ? changeComboQuantity(line, -1) : changeQuantity(line.key, -1))} className="grid h-11 w-11 place-items-center text-ink-secondary active:bg-slate-100" aria-label={`减少 ${product.name}`}><Minus className="h-4 w-4" /></button>
-            <span className="min-w-8 text-center text-sm font-bold tabular-nums text-ink">{quantity}</span>
-            <button onClick={() => (isCombo ? changeComboQuantity(line, 1) : changeQuantity(line.key, 1))} className="grid h-11 w-11 place-items-center text-budu-600 active:bg-budu-50" aria-label={`增加 ${product.name}`}><Plus className="h-4 w-4" /></button>
+            <button onClick={() => (isCombo ? changeComboQuantity(line, -1) : changeQuantity(line.key, -1))} className="grid h-11 w-11 select-none place-items-center text-ink-secondary active:bg-slate-100" aria-label={`减少 ${product.name}`}><Minus className="h-4 w-4" /></button>
+            <span className="min-w-8 select-none text-center text-sm font-bold tabular-nums text-ink">{quantity}</span>
+            <button onClick={() => (isCombo ? changeComboQuantity(line, 1) : changeQuantity(line.key, 1))} className="grid h-11 w-11 select-none place-items-center text-budu-600 active:bg-budu-50" aria-label={`增加 ${product.name}`}><Plus className="h-4 w-4" /></button>
           </div>
         </div>
       </div>
@@ -410,7 +412,7 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
     const isCombo = Array.isArray(line.comboIds) && line.comboIds.length > 0
     const lineAmount = gift ? 0n : BigInt(product.salePriceCents) * BigInt(quantity)
     return (
-      <div key={line.key} className="group grid grid-cols-[24px_minmax(0,1fr)_96px_132px] items-center gap-2 border-b border-slate-100 px-3 py-2.5 hover:bg-slate-50">
+      <div key={line.key} className="group grid grid-cols-[20px_minmax(0,1fr)_96px_156px] items-center gap-1.5 border-b border-slate-100 px-3 py-2.5 hover:bg-slate-50">
         <span className="text-center text-xs font-semibold tabular-nums text-ink-tertiary">{index + 1}</span>
         <div className="min-w-0">
           <div className="flex min-w-0 items-center gap-1.5">
@@ -422,14 +424,16 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
           <p className="mt-0.5 truncate text-[11px] tabular-nums text-ink-secondary">{product.sku || '无 SKU'} · {formatCents(product.salePriceCents)}/{product.unit}</p>
         </div>
         <div className="flex h-9 items-center overflow-hidden rounded-lg border border-slate-200 bg-surface">
-          <button onClick={() => (isCombo ? changeComboQuantity(line, -1) : changeQuantity(line.key, -1))} className="grid h-full w-8 place-items-center text-ink-secondary active:bg-slate-100" aria-label={`减少 ${product.name}`}><Minus className="h-3 w-3" /></button>
-          <span className="min-w-7 flex-1 text-center text-xs font-bold tabular-nums text-ink">{quantity}</span>
-          <button onClick={() => (isCombo ? changeComboQuantity(line, 1) : changeQuantity(line.key, 1))} className="grid h-full w-8 place-items-center text-budu-600 active:bg-budu-50" aria-label={`增加 ${product.name}`}><Plus className="h-3 w-3" /></button>
+          <button onClick={() => (isCombo ? changeComboQuantity(line, -1) : changeQuantity(line.key, -1))} className="grid h-full w-8 select-none place-items-center text-ink-secondary active:bg-slate-100" aria-label={`减少 ${product.name}`}><Minus className="h-3 w-3" /></button>
+          <span className="min-w-7 flex-1 select-none text-center text-xs font-bold tabular-nums text-ink">{quantity}</span>
+          <button onClick={() => (isCombo ? changeComboQuantity(line, 1) : changeQuantity(line.key, 1))} className="grid h-full w-8 select-none place-items-center text-budu-600 active:bg-budu-50" aria-label={`增加 ${product.name}`}><Plus className="h-3 w-3" /></button>
         </div>
-        <div className="flex items-center justify-end gap-1">
+        <div className="flex items-center justify-end gap-1.5">
           <strong className={`min-w-0 truncate text-right text-xs tabular-nums ${isGift ? 'text-budu-600' : 'text-ink'}`}>{isGift ? (giftQty === quantity ? '¥0.00 赠送' : `${formatCents(lineAmount)} 赠${giftQty}`) : formatCents(lineAmount)}</strong>
-          <button onClick={() => toggleGift(line)} className={`grid h-8 w-8 shrink-0 place-items-center rounded-lg ${isGift ? 'bg-budu-500 text-white' : 'text-ink-tertiary hover:bg-budu-50 hover:text-budu-600'}`} aria-label={`赠送 ${product.name}`} title="赠送"><Gift className="h-3.5 w-3.5" /></button>
-          <button onClick={() => removeLine(line.key)} className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-ink-tertiary hover:bg-budu-50 hover:text-budu-600" aria-label={`删除 ${product.name}`} title="删除"><Trash2 className="h-3.5 w-3.5" /></button>
+          <div className="flex shrink-0 items-center gap-2.5">
+            <button onClick={() => toggleGift(line)} className={`grid h-9 w-9 shrink-0 select-none place-items-center rounded-lg ${isGift ? 'bg-budu-500 text-white' : 'text-ink-tertiary hover:bg-budu-50 hover:text-budu-600'}`} aria-label={`赠送 ${product.name}`} title="赠送"><Gift className="h-4 w-4" /></button>
+            <button onClick={() => removeLine(line.key)} className="grid h-9 w-9 shrink-0 select-none place-items-center rounded-lg text-ink-tertiary hover:bg-budu-50 hover:text-budu-600" aria-label={`删除 ${product.name}`} title="删除"><Trash2 className="h-4 w-4" /></button>
+          </div>
         </div>
       </div>
     )
@@ -786,6 +790,7 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
 
   useSwipeBack({
     enabled: stage !== 'loading' && stores.length > 0,
+    allowInOverlay: Boolean(scannerChannel || cashConfirm || platformCheckout || cartOpen),
     onBack: () => {
       if (scannerChannel) setScannerChannel('')
       else if (cashConfirm) setCashConfirm(false)
@@ -948,7 +953,7 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
           </div>
           {offer.view ? <div className="min-h-0 flex-1 overflow-y-auto"><PosOfferPanel offer={offer} /></div> : <>
           {offer.message && <p role="status" className="shrink-0 bg-amber-50 px-3 py-2 text-xs text-amber-800">{offer.message}</p>}
-          <div className="grid h-8 shrink-0 grid-cols-[24px_minmax(0,1fr)_96px_132px] items-center gap-2 border-b border-slate-100 bg-slate-50 px-3 text-[11px] font-semibold text-ink-secondary">
+          <div className="grid h-8 shrink-0 grid-cols-[20px_minmax(0,1fr)_96px_156px] items-center gap-1.5 border-b border-slate-100 bg-slate-50 px-3 text-[11px] font-semibold text-ink-secondary">
             <span className="text-center">#</span><span>商品</span><span className="text-center">数量</span><span className="text-right">金额 / 操作</span>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto">
@@ -1010,7 +1015,7 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
                       data-product-id={product?.productId}
                       data-product-group-id={isGroup ? item.group.id : undefined}
                       onClick={() => isGroup ? setVariantGroup(item) : addProduct(product)}
-                      className={`relative overflow-hidden border border-slate-200/70 bg-surface text-left shadow-card hover:border-budu-300 active:scale-[0.98] active:border-budu-500 ${isDesktop || isIpad ? `flex items-center ${isIpad ? 'min-h-24 rounded-2xl p-3' : 'min-h-[84px] rounded-2xl p-2.5'}` : 'flex h-full flex-col rounded-2xl'}`}
+                      className={`relative select-none overflow-hidden border border-slate-200/70 bg-surface text-left shadow-card hover:border-budu-300 active:scale-[0.98] active:border-budu-500 ${isDesktop || isIpad ? `flex items-center ${isIpad ? 'min-h-24 rounded-2xl p-3' : 'min-h-[84px] rounded-2xl p-2.5'}` : 'flex h-full flex-col rounded-2xl'}`}
                     >
                       <div className={isDesktop || isIpad ? `${isIpad ? 'h-16 w-16 rounded-xl' : 'h-14 w-14 rounded-xl'} shrink-0 overflow-hidden bg-canvas` : 'aspect-[4/3] w-full shrink-0 bg-canvas'}>
                         {imageSrc ? (
@@ -1065,25 +1070,25 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
 
       {!isDesktop && cartOpen && (
         <div className="fixed inset-0 z-[90]" role="dialog" aria-modal="true" aria-label="购物车">
-          <div className="absolute inset-0 bg-slate-900/40 backdrop-blur-sm" onClick={closeCartPanel} />
+          <div className="budu-overlay-backdrop absolute inset-0 bg-slate-900/40 backdrop-blur-sm" onClick={closeCartPanel} />
           <div className="absolute inset-x-0 bottom-0 flex max-h-[85dvh] flex-col rounded-t-3xl bg-white shadow-2xl" style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}>
-            <div className="flex shrink-0 items-center border-b border-slate-100 px-5 py-4">
+            <div className="budu-overlay-header flex shrink-0 items-center border-b border-slate-100 px-5 py-4">
               <ShoppingCart className="h-5 w-5 text-budu-600" />
               <h2 className="ml-2 font-bold">当前订单</h2>
               <span className="ml-2 rounded-full bg-budu-50 px-2 py-0.5 text-xs font-bold text-budu-600">{cartCount}</span>
               <button onClick={offer.view ? offer.close : offer.open} disabled={!storeOperating || offer.busy || submitting} className="ml-auto min-h-11 rounded-lg px-2.5 text-xs font-bold text-budu-600 disabled:opacity-40">{offer.view ? '当前订单' : '优惠试算'}</button>
               <button onClick={closeCartPanel} className="grid h-11 w-11 place-items-center rounded-xl text-ink-secondary hover:bg-slate-100" aria-label={offer.view ? '返回当前订单' : '关闭'}><X className="h-5 w-5" /></button>
             </div>
-            {offer.view ? <div className="min-h-0 flex-1 overflow-y-auto"><PosOfferPanel offer={offer} /></div> : <>
+            {offer.view ? <div className="budu-overlay-scroll"><PosOfferPanel offer={offer} /></div> : <>
             {offer.message && <p role="status" className="shrink-0 bg-amber-50 px-4 py-2 text-xs text-amber-800">{offer.message}</p>}
-            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
+            <div className="budu-overlay-scroll space-y-3 p-4">
               {cartLines.length === 0 ? <div className="grid h-full place-items-center text-center"><div><ShoppingCart className="mx-auto h-10 w-10 text-slate-200" /><p className="mt-3 text-sm font-semibold text-slate-400">点击商品加入购物车</p></div></div> : cartLines.map(renderCartLine)}
             </div>
-            <div className="shrink-0 border-t border-slate-100 p-4">
+            <div className="budu-overlay-footer shrink-0 border-t border-slate-100 p-4">
               {renderDiscountControls()}
               <div className="mb-3 flex items-end justify-between">
                 <div><p className="text-xs text-slate-400">合计 · {cartCount} 件</p><p className="mt-1 text-2xl font-black text-slate-900">{formatCents(cartTotal)}</p></div>
-                <div className="text-right"><button onClick={clearCart} disabled={!cartCount} className="text-xs font-semibold text-slate-400 hover:text-rose-500 disabled:opacity-30">清空</button>{cartDiscountAmount > 0n && <p className="mt-1 text-xs font-semibold text-rose-500">优惠 -{formatCents(cartDiscountAmount)}</p>}</div>
+                <div className="text-right"><button onClick={clearCart} disabled={!cartCount} className="inline-flex min-h-11 select-none items-center rounded-lg px-2.5 text-xs font-semibold text-slate-400 hover:bg-rose-50 hover:text-rose-500 disabled:opacity-30">清空</button>{cartDiscountAmount > 0n && <p className="mt-1 text-xs font-semibold text-rose-500">优惠 -{formatCents(cartDiscountAmount)}</p>}</div>
               </div>
               <div className={`grid gap-2 ${canCreateExternalOrder ? 'grid-cols-2' : 'grid-cols-1'}`}>
                 <button onClick={() => { setCartOpen(false); checkout() }} disabled={!storeOperating || !cartCount || submitting || cartTotal <= 0n} className="rounded-xl bg-budu-500 py-3 text-sm font-bold text-white shadow-lg shadow-budu-100 disabled:bg-slate-200 disabled:shadow-none">{submitting ? '正在创建…' : '结算'}</button>
@@ -1140,10 +1145,10 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
 
       {variantGroup && (
         <div className="fixed inset-0 z-[95]" role="dialog" aria-modal="true" aria-label={`选择${variantGroup.group.name}款式`}>
-          <div className="absolute inset-0 bg-slate-900/45 backdrop-blur-sm" onClick={() => setVariantGroup(null)} />
+          <div className="budu-overlay-backdrop absolute inset-0 bg-slate-900/45 backdrop-blur-sm" onClick={() => setVariantGroup(null)} />
           <div className={`${isDesktop ? 'absolute left-1/2 top-1/2 max-h-[80dvh] max-w-lg -translate-x-1/2 -translate-y-1/2 rounded-3xl' : 'absolute inset-x-0 bottom-0 max-h-[82dvh] rounded-t-3xl'} flex w-full flex-col overflow-hidden bg-white shadow-2xl`} style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}>
             <div className="flex shrink-0 items-center border-b border-slate-100 px-5 py-4"><div className="min-w-0"><h2 className="truncate font-bold text-ink">{variantGroup.group.name}</h2><p className="mt-0.5 text-xs text-ink-secondary">选择款式</p></div><button onClick={() => setVariantGroup(null)} className="ml-auto grid h-11 w-11 shrink-0 place-items-center rounded-xl text-ink-secondary hover:bg-slate-100" aria-label="关闭款式选择"><X className="h-5 w-5" /></button></div>
-            <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-4">
+            <div className="budu-overlay-scroll space-y-2 p-4">
               {variantGroup.members.map((member) => {
                 const imageSrc = member.hasImage ? `/api/v2/pos/products/${member.productId}/thumbnail?v=${encodeURIComponent(member.updatedAt || '')}` : ''
                 return <button key={member.productId} data-variant-product-id={member.productId} onClick={() => { addProduct(member); setVariantGroup(null) }} className="flex w-full items-center gap-3 rounded-2xl border border-slate-200 p-3 text-left transition hover:border-budu-300 active:scale-[0.99]"><div className="grid h-14 w-14 shrink-0 place-items-center overflow-hidden rounded-xl bg-slate-100">{imageSrc ? <LazyImage src={imageSrc} alt="" className="h-full w-full object-cover" /> : <Package className="h-5 w-5 text-slate-300" />}</div><div className="min-w-0 flex-1"><p className="truncate font-black text-slate-800">{member.variantName || member.name}</p><p className="mt-1 truncate text-xs text-slate-400">{member.name}</p></div><span className="shrink-0 font-black text-budu-600">{formatCents(member.salePriceCents)}</span></button>

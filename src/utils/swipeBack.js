@@ -7,6 +7,53 @@ export const SWIPE_BACK_PROGRESS_THRESHOLD = 0.28 // 松手进度阈值（屏宽
 export const SWIPE_BACK_VELOCITY_THRESHOLD_PX_MS = 0.5 // 快速甩动速度阈值（px/ms）
 export const SWIPE_BACK_MIN_FLING_PX = 24 // 快速甩动最小位移（px）
 
+export const SWIPE_BACK_IGNORE_SELECTOR = 'input, textarea, select, [contenteditable="true"], [data-swipe-back-ignore="true"]'
+export const SWIPE_BACK_OVERLAY_SELECTOR = '[role="dialog"], [data-budu-overlay-root], .budu-overlay-viewport'
+
+/**
+ * 检查起手元素或其祖先（不含 body / documentElement）是否为真正可横向滚动的容器。
+ */
+export function hasHorizontalScrollAncestor(
+  target,
+  {
+    doc = typeof document !== 'undefined' ? document : null,
+    getComputedStyleFn = typeof window !== 'undefined' ? window.getComputedStyle : null,
+  } = {},
+) {
+  if (!target || typeof getComputedStyleFn !== 'function') return false
+  const body = doc?.body || null
+  const root = doc?.documentElement || null
+  let node = target
+  while (node && node !== body && node !== root) {
+    const style = getComputedStyleFn(node)
+    if (style && /(auto|scroll)/.test(style.overflowX) && Number(node.scrollWidth) > Number(node.clientWidth) + 1) {
+      return true
+    }
+    node = node.parentElement
+  }
+  return false
+}
+
+/**
+ * 判定本次左边缘 touchstart 是否应被忽略（表单控件、显式禁用、弹层打开、横向滚动容器）。
+ */
+export function shouldIgnoreSwipeBackStart({
+  target,
+  allowInOverlay = false,
+  doc = typeof document !== 'undefined' ? document : null,
+  getComputedStyleFn = typeof window !== 'undefined' ? window.getComputedStyle : null,
+} = {}) {
+  if (target?.closest?.(SWIPE_BACK_IGNORE_SELECTOR)) return true
+  if (
+    !allowInOverlay
+    && (doc?.documentElement?.classList?.contains?.('budu-overlay-open')
+      || target?.closest?.(SWIPE_BACK_OVERLAY_SELECTOR))
+  ) {
+    return true
+  }
+  return hasHorizontalScrollAncestor(target, { doc, getComputedStyleFn })
+}
+
 /**
  * 手势基础判定：起手位置在左边缘、横向为主、位移足够、时长合理。
  * 返回是否完成由 shouldCompleteSwipe（距离 + 速度）最终决定。

@@ -1,3 +1,4 @@
+import { useEffect } from 'react'
 import { Package, RotateCcw, X } from 'lucide-react'
 import { OverlayHeader, OverlayPanel, OverlayScrollRegion, OverlayViewport } from './overlay/OverlayPrimitives'
 import {
@@ -22,6 +23,15 @@ function refundAmount(refund) {
 
 /** Shared, read-only order fact presentation used by POS and Report Center. */
 export default function OrderDetailSheet({ order, onClose, actions = null, onQueryRefund = null }) {
+  useEffect(() => {
+    if (!order) return undefined
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') onClose?.()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [order, onClose])
+
   if (!order) return null
   const payable = valueOf(order, 'payableCents', 'payableAmount')
   const refunds = order.refunds || []
@@ -31,7 +41,13 @@ export default function OrderDetailSheet({ order, onClose, actions = null, onQue
   const settlementType = order.settlementType || (isExternalOrder(order) ? 'PLATFORM' : String(order.paymentMethod || order.payments?.[0]?.channel || '').toUpperCase())
 
   return (
-    <OverlayViewport className="budu-backdrop-enter fixed inset-0 z-[90] grid place-items-center bg-slate-900/45 p-0 backdrop-blur-sm sm:p-4" role="dialog" aria-modal="true" aria-label="订单明细">
+    <OverlayViewport
+      className="budu-backdrop-enter fixed inset-0 z-[90] grid place-items-center bg-slate-900/45 p-0 backdrop-blur-sm sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="订单明细"
+      onClick={(event) => { if (event.target === event.currentTarget) onClose?.() }}
+    >
       <OverlayPanel className="budu-modal-enter flex h-full min-h-0 w-full max-w-3xl flex-col overflow-hidden bg-surface shadow-modal sm:my-6 sm:h-auto sm:max-h-[calc(100dvh-3rem)] sm:rounded-[28px]">
         <OverlayHeader className="flex items-center border-b border-slate-100 bg-white px-4 py-4 sm:px-6">
           <div className="min-w-0">

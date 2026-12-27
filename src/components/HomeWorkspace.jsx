@@ -327,7 +327,6 @@ function BottomSheet({ title, onClose, children }) {
     <div className="budu-overlay-viewport fixed inset-0 z-50 flex items-end justify-center sm:items-center sm:p-4" role="dialog" aria-modal="true" aria-label={title}>
       <button type="button" className="budu-overlay-backdrop budu-backdrop-enter absolute inset-0 bg-slate-900/35 backdrop-blur-[2px]" onClick={onClose} aria-label="关闭" />
       <div className="budu-overlay-panel budu-sheet-enter relative flex max-h-[82dvh] w-full max-w-xl flex-col overflow-hidden rounded-t-[28px] bg-surface shadow-modal sm:rounded-[28px]">
-        <div className="mx-auto mt-2 h-1 w-10 rounded-full bg-slate-200 sm:hidden" />
         <div className="budu-overlay-header flex items-center justify-between border-b border-slate-100 px-5 py-4">
           <h3 className="font-bold text-ink"><BuduBrandText text={title} height={13} wordmarkClassName="text-ink" /></h3>
           <button type="button" onClick={onClose} className="grid h-11 w-11 place-items-center rounded-xl bg-slate-50 text-ink-secondary hover:bg-slate-100" aria-label="关闭">
@@ -551,6 +550,7 @@ function OperationsCard({ month, store, day, weekStart, periodStores }) {
           <button
             type="button"
             data-testid="peek-revenue-btn"
+            data-pull-to-refresh-ignore="true"
             onPointerDown={(event) => {
               if (event.button != null && event.button !== 0) return
               setPeeking(true)
@@ -564,7 +564,7 @@ function OperationsCard({ month, store, day, weekStart, periodStores }) {
             }}
             onPointerCancel={() => setPeeking(false)}
             onContextMenu={(event) => event.preventDefault()}
-            className={`budu-no-callout mt-2.5 flex w-full select-none touch-manipulation items-center justify-between gap-2 rounded-2xl border px-3.5 py-2.5 text-left transition ${
+            className={`budu-no-callout mt-2.5 flex w-full select-none touch-none items-center justify-between gap-2 rounded-2xl border px-3.5 py-2.5 text-left transition ${
               peeking
                 ? 'border-budu-300 bg-budu-50 text-budu-700 shadow-sm'
                 : 'border-budu-100/90 bg-budu-50/45 text-slate-600 hover:border-budu-200 hover:bg-budu-50/80'

@@ -193,3 +193,25 @@ test('手机底部导航包含 POS点单并可跳转', async ({ page }) => {
   await page.getByRole('button', { name: 'POS点单', exact: true }).click()
   await expect.poll(() => page.evaluate(() => window.__navigated)).toEqual(['store-pos'])
 })
+
+test('订单明细支持点击遮罩与 Escape 关闭，点击面板内部不关闭', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 768 })
+  await page.goto('/tests/order-records-harness.html')
+  await page.getByRole('button', { name: /明细/ }).first().click()
+  const dialog = page.getByRole('dialog', { name: '订单明细' })
+  await expect(dialog).toBeVisible()
+
+  // 点击面板内部不关闭
+  await dialog.getByText('商品明细', { exact: true }).click()
+  await expect(dialog).toBeVisible()
+
+  // 点击遮罩边缘关闭
+  await page.mouse.click(8, 8)
+  await expect(dialog).toHaveCount(0)
+
+  // 再次打开后按 Escape 关闭
+  await page.getByRole('button', { name: /明细/ }).first().click()
+  await expect(dialog).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+})

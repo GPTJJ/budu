@@ -246,3 +246,78 @@ test('桌面模式不启用右滑返回（isTouchDevice=false）', async ({ page
   const layer = await page.evaluate(() => document.getElementById('swipe-prev-layer') ? 'exists' : 'none')
   expect(layer).toBe('none')
 })
+
+test('弹层打开时左边缘右滑不触发底层返回', async ({ page }) => {
+  await gotoSubPage(page, '雇员')
+  await page.evaluate(() => {
+    document.documentElement.classList.add('budu-overlay-open')
+    const dialog = document.createElement('div')
+    dialog.id = 'test-overlay-guard'
+    dialog.setAttribute('role', 'dialog')
+    dialog.setAttribute('aria-modal', 'true')
+    dialog.style.cssText = 'position:fixed;inset:0;z-index:999;background:rgba(0,0,0,0.01);'
+    document.body.appendChild(dialog)
+  })
+  await swipeRightFromEdge(page, { distance: 200, steps: 4, stepMs: 20 })
+  await page.waitForTimeout(400)
+  expect(await page.evaluate(() => document.documentElement.classList.contains('swipe-back-active'))).toBe(false)
+  await expect(page.locator('body')).toContainText('人员管理')
+  await page.evaluate(() => {
+    document.getElementById('test-overlay-guard')?.remove()
+    document.documentElement.classList.remove('budu-overlay-open')
+  })
+})
+
+test('从横向可滚动容器左边缘起手右滑不触发返回', async ({ page }) => {
+  await gotoSubPage(page, '雇员')
+  await page.evaluate(() => {
+    const scroller = document.createElement('div')
+    scroller.id = 'test-hscroll-guard'
+    scroller.style.cssText = 'position:fixed;left:0;top:360px;width:300px;height:80px;overflow-x:auto;z-index:50;background:#fff;'
+    const inner = document.createElement('div')
+    inner.style.cssText = 'width:800px;height:80px;'
+    scroller.appendChild(inner)
+    document.body.appendChild(scroller)
+  })
+  await swipeRightFromEdge(page, { y: 400, distance: 200, steps: 4, stepMs: 20 })
+  await page.waitForTimeout(400)
+  expect(await page.evaluate(() => document.documentElement.classList.contains('swipe-back-active'))).toBe(false)
+  await expect(page.locator('body')).toContainText('人员管理')
+  await page.evaluate(() => document.getElementById('test-hscroll-guard')?.remove())
+})
+
+test('右滑中途失焦（blur）与切后台（visibilitychange）立即清理状态且不返回', async ({ page }) => {
+  await gotoSubPage(page, '雇员')
+
+  // blur 清理
+  await beginSwipeRightFromEdge(page, { distance: 160, steps: 4, stepMs: 20 })
+  expect(await page.evaluate(() => document.documentElement.classList.contains('swipe-back-active'))).toBe(true)
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+  const afterBlur = await page.evaluate(() => ({
+    active: document.documentElement.classList.contains('swipe-back-active'),
+    x: getComputedStyle(document.documentElement).getPropertyValue('--swipe-back-x'),
+  }))
+  expect(afterBlur.active).toBe(false)
+  expect(afterBlur.x).toBe('')
+  await endSwipeRightFromEdge(page)
+  await expect(page.locator('body')).toContainText('人员管理')
+
+  // visibilitychange(hidden=true) 清理
+  await beginSwipeRightFromEdge(page, { distance: 160, steps: 4, stepMs: 20 })
+  expect(await page.evaluate(() => document.documentElement.classList.contains('swipe-back-active'))).toBe(true)
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true })
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  const afterHide = await page.evaluate(() => ({
+    active: document.documentElement.classList.contains('swipe-back-active'),
+    x: getComputedStyle(document.documentElement).getPropertyValue('--swipe-back-x'),
+  }))
+  expect(afterHide.active).toBe(false)
+  expect(afterHide.x).toBe('')
+  await endSwipeRightFromEdge(page)
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false })
+  })
+  await expect(page.locator('body')).toContainText('人员管理')
+})

@@ -918,7 +918,7 @@ export default function DailyInventoryCountTab({
                                     aria-checked={selected}
                                     disabled={!editable}
                                     onClick={() => updateLevel(it.id, opt.value)}
-                                    className={`min-h-[44px] min-w-[46px] rounded-xl border px-2 text-xs font-bold transition-transform active:scale-95 disabled:opacity-60 ${
+                                    className={`min-h-[44px] min-w-[46px] select-none rounded-xl border px-2 text-xs font-bold transition-transform active:scale-95 disabled:opacity-60 ${
                                       selected ? opt.activeCls : opt.idleCls
                                     }`}
                                   >
@@ -934,7 +934,7 @@ export default function DailyInventoryCountTab({
                                 aria-label={`减少 ${it.name}`}
                                 disabled={!editable}
                                 onClick={() => stepInt(it.id, -1)}
-                                className="grid h-11 w-11 place-items-center rounded-xl border border-slate-200 bg-slate-50 text-slate-600 transition active:scale-95 active:bg-slate-200 disabled:opacity-40"
+                                className="grid h-11 w-11 select-none place-items-center rounded-xl border border-slate-200 bg-slate-50 text-slate-600 transition active:scale-95 active:bg-slate-200 disabled:opacity-40"
                               >
                                 <Minus className="h-4 w-4" />
                               </button>
@@ -963,7 +963,7 @@ export default function DailyInventoryCountTab({
                                 aria-label={`增加 ${it.name}`}
                                 disabled={!editable}
                                 onClick={() => stepInt(it.id, 1)}
-                                className="grid h-11 w-11 place-items-center rounded-xl border border-budu-200 bg-budu-50 text-budu-600 transition active:scale-95 active:bg-budu-100 disabled:opacity-40"
+                                className="grid h-11 w-11 select-none place-items-center rounded-xl border border-budu-200 bg-budu-50 text-budu-600 transition active:scale-95 active:bg-budu-100 disabled:opacity-40"
                               >
                                 <Plus className="h-4 w-4" />
                               </button>

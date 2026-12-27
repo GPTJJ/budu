@@ -39,7 +39,7 @@ function Overlay({ title, subtitle, children, actions, onClose }) {
   }, [])
 
   return createPortal(
-    <div data-testid="developer-safe-delete-overlay" className="fixed inset-x-0 z-[220] flex items-end justify-center overflow-hidden bg-slate-950/55 overscroll-none backdrop-blur-sm sm:items-center sm:p-4" style={{ top: `${viewport.top}px`, height: `${viewport.height}px` }} onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+    <div data-testid="developer-safe-delete-overlay" className="fixed inset-x-0 z-[220] flex items-end justify-center overflow-hidden bg-slate-950/55 overscroll-none backdrop-blur-sm sm:items-center sm:p-4" style={{ top: `${viewport.top}px`, height: `${viewport.height}px` }}>
       <section
         role="dialog"
         aria-modal="true"

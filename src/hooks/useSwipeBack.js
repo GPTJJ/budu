@@ -14,9 +14,7 @@
 // - 一次手势 = 一次 onBack，状态锁防双重返回与残留
 // - 仅触屏设备生效；桌面端完全不受影响
 import { useEffect, useRef } from 'react'
-import { SWIPE_BACK_EDGE_PX, shouldCompleteSwipe } from '../utils/swipeBack'
-
-const IGNORE_SELECTOR = 'input, textarea, select, [contenteditable="true"], [data-swipe-back-ignore="true"]'
+import { SWIPE_BACK_EDGE_PX, shouldCompleteSwipe, shouldIgnoreSwipeBackStart } from '../utils/swipeBack'
 
 function isTouchDevice() {
   return navigator.maxTouchPoints > 0 || 'ontouchstart' in window
@@ -95,8 +93,9 @@ function clearSwipeVisual() {
  * 移动触屏设备左侧边缘右滑返回。
  * @returns {{ capture: () => void }} capture：在页面切换前调用，记录当前页为“上一页”
  */
-export default function useSwipeBack({ enabled = true, onBack }) {
+export default function useSwipeBack({ enabled = true, onBack, allowInOverlay = false }) {
   const onBackRef = useRef(onBack)
+  const allowInOverlayRef = useRef(allowInOverlay)
   const gestureRef = useRef(null)
   const rafRef = useRef(0)
   const settleTimerRef = useRef(0)
@@ -105,6 +104,10 @@ export default function useSwipeBack({ enabled = true, onBack }) {
   useEffect(() => {
     onBackRef.current = onBack
   }, [onBack])
+
+  useEffect(() => {
+    allowInOverlayRef.current = allowInOverlay
+  }, [allowInOverlay])
 
   useEffect(() => {
     if (!enabled || !isTouchDevice()) return undefined
@@ -161,7 +164,12 @@ export default function useSwipeBack({ enabled = true, onBack }) {
       if (animatingRef.current) return // 动画中忽略新手势，防连续快速触发
       const touch = event.touches[0]
       const target = event.target instanceof Element ? event.target : null
-      if (touch.clientX > SWIPE_BACK_EDGE_PX || target?.closest(IGNORE_SELECTOR)) return resetGesture()
+      if (
+        touch.clientX > SWIPE_BACK_EDGE_PX
+        || shouldIgnoreSwipeBackStart({ target, allowInOverlay: allowInOverlayRef.current })
+      ) {
+        return resetGesture()
+      }
       gestureRef.current = {
         startX: touch.clientX,
         startY: touch.clientY,
@@ -240,15 +248,35 @@ export default function useSwipeBack({ enabled = true, onBack }) {
 
     const onTouchCancel = () => settle()
 
+    const onInterrupt = () => {
+      if (
+        !gestureRef.current
+        && !animatingRef.current
+        && !document.documentElement.classList.contains(ACTIVE_CLASS)
+      ) {
+        return
+      }
+      resetGesture()
+      stopSettling()
+    }
+
+    const onVisibilityChange = () => {
+      if (document.hidden) onInterrupt()
+    }
+
     window.addEventListener('touchstart', onTouchStart, { passive: true })
     window.addEventListener('touchmove', onTouchMove, { passive: false })
     window.addEventListener('touchend', onTouchEnd, { passive: true })
     window.addEventListener('touchcancel', onTouchCancel, { passive: true })
+    window.addEventListener('blur', onInterrupt)
+    document.addEventListener('visibilitychange', onVisibilityChange)
     return () => {
       window.removeEventListener('touchstart', onTouchStart)
       window.removeEventListener('touchmove', onTouchMove)
       window.removeEventListener('touchend', onTouchEnd)
       window.removeEventListener('touchcancel', onTouchCancel)
+      window.removeEventListener('blur', onInterrupt)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
       animatingRef.current = false
       if (settleTimerRef.current) window.clearTimeout(settleTimerRef.current)
       settleTimerRef.current = 0

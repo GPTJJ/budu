@@ -158,15 +158,25 @@ test('防窥默认开启、按住偷看、顶部眼睛切换、Shift+H 与 30 �
   // 验证长按防选字样式与页面失焦 / visibilitychange 兜底回锁
   const peekStyles = await peekBtn.evaluate((el) => {
     const cs = window.getComputedStyle(el)
+    const htmlCs = window.getComputedStyle(document.documentElement)
+    const bodyCs = window.getComputedStyle(document.body)
     return {
       userSelect: cs.userSelect || cs.webkitUserSelect,
       touchAction: cs.touchAction,
       hasNoCalloutClass: el.classList.contains('budu-no-callout'),
+      pullIgnore: el.getAttribute('data-pull-to-refresh-ignore'),
+      htmlOverscrollY: htmlCs.overscrollBehaviorY,
+      bodyOverscrollY: bodyCs.overscrollBehaviorY,
+      bodyCallout: bodyCs.webkitTouchCallout || bodyCs.getPropertyValue('-webkit-touch-callout'),
     }
   })
   expect(peekStyles.userSelect).toBe('none')
-  expect(peekStyles.touchAction).toBe('manipulation')
+  expect(peekStyles.touchAction).toBe('none')
   expect(peekStyles.hasNoCalloutClass).toBe(true)
+  expect(peekStyles.pullIgnore).toBe('true')
+  expect(peekStyles.htmlOverscrollY).toBe('contain')
+  expect(peekStyles.bodyOverscrollY).toBe('contain')
+  expect(peekStyles.bodyCallout).not.toBe('none')
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
   await page.mouse.down()
   await expect(page.getByTestId('revenue-details-panel')).toBeVisible()
@@ -248,10 +258,11 @@ test('功能工作台支持分组/宫格切换、关键词过滤、子菜单面�
   await expect(page.getByTestId('workbench-compact-grid')).toBeVisible()
   await page.getByTestId('workbench-mode-grouped').click()
 
-  // 子菜单项点击弹出 Bottom Sheet
+  // 子菜单项点击弹出 Bottom Sheet（不含误导性顶部拖拽横条）
   await page.getByTestId('workbench-item-staff').click()
   const staffSheet = page.getByRole('dialog', { name: '人员管理' })
   await expect(staffSheet).toBeVisible()
+  await expect(staffSheet.locator('.h-1.w-10')).toHaveCount(0)
   await expect(staffSheet).toContainText('工资条')
   await staffSheet.getByRole('button', { name: '工资条' }).click()
   await expect.poll(() => page.evaluate(() => document.documentElement.dataset.navigation)).toBe('staff-payroll')

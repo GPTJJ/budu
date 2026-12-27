@@ -561,3 +561,56 @@ test('R2：POS 配置按当前门店拉取（携带 storeId），切换门店重
   await page.getByRole('dialog', { name: '现金收款确认' }).getByRole('button', { name: '确认收款', exact: true }).click()
   await expect(page.getByText('支付成功', { exact: true })).toBeVisible()
 })
+
+test('POS 连点防选字、赠/删除间距热区及手机抽屉滚动隔离（无二次确认弹窗）', async ({ page }) => {
+  // 1. iPad / 桌面视口
+  await page.setViewportSize({ width: 1024, height: 768 })
+  await page.goto('/tests/pos-harness.html?user=gesture-desktop')
+  const card = page.getByTestId('pos-product-card').first()
+  await expect(card).toBeVisible()
+  expect(await card.evaluate((el) => getComputedStyle(el).userSelect || getComputedStyle(el).webkitUserSelect)).toBe('none')
+  await card.click()
+
+  const cartPanel = page.getByTestId('pos-cart-panel')
+  const giftBtn = cartPanel.getByRole('button', { name: /^赠送 / })
+  const delBtn = cartPanel.getByRole('button', { name: /^删除 / })
+  const minusBtn = cartPanel.getByRole('button', { name: /^减少 / })
+  const plusBtn = cartPanel.getByRole('button', { name: /^增加 / })
+  for (const btn of [giftBtn, delBtn, minusBtn, plusBtn]) {
+    expect(await btn.evaluate((el) => getComputedStyle(el).userSelect || getComputedStyle(el).webkitUserSelect)).toBe('none')
+  }
+  const giftBox = await giftBtn.boundingBox()
+  const delBox = await delBtn.boundingBox()
+  expect(giftBox.width).toBeGreaterThanOrEqual(36)
+  expect(giftBox.height).toBeGreaterThanOrEqual(36)
+  expect(delBox.width).toBeGreaterThanOrEqual(36)
+  expect(delBox.height).toBeGreaterThanOrEqual(36)
+  expect(delBox.x - (giftBox.x + giftBox.width)).toBeGreaterThanOrEqual(9.5)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0)
+
+  // 点击删除直接移除，不弹确认框
+  await delBtn.click()
+  await expect(cartPanel.getByText('合计 · 0 件', { exact: true })).toBeVisible()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+
+  // 2. 手机视口
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/tests/pos-harness.html?user=gesture-mobile')
+  await page.getByTestId('pos-product-card').first().click()
+  await page.getByRole('button', { name: '打开购物车', exact: true }).click()
+  const drawer = page.getByRole('dialog', { name: '购物车' })
+  await expect(drawer).toBeVisible()
+  await expect(drawer.locator('.budu-overlay-backdrop')).toHaveCount(1)
+  await expect(drawer.locator('.budu-overlay-scroll')).toHaveCount(1)
+
+  const mGiftBox = await drawer.getByRole('button', { name: /^赠送 / }).boundingBox()
+  const mDelBox = await drawer.getByRole('button', { name: /^删除 / }).boundingBox()
+  const mClearBox = await drawer.getByRole('button', { name: '清空', exact: true }).boundingBox()
+  expect(mGiftBox.height).toBeGreaterThanOrEqual(44)
+  expect(mDelBox.height).toBeGreaterThanOrEqual(44)
+  expect(mDelBox.x - (mGiftBox.x + mGiftBox.width)).toBeGreaterThanOrEqual(11.5)
+  expect(mClearBox.height).toBeGreaterThanOrEqual(44)
+
+  await drawer.getByRole('button', { name: /^删除 / }).click()
+  await expect(drawer.getByText('点击商品加入购物车', { exact: true })).toBeVisible()
+})
