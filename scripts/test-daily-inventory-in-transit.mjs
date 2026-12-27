@@ -440,3 +440,96 @@ test('在途查询与盘点单组装：仅查 ProcurementOrder，调拨单/旧�
   assert.equal(tyMap.get('sku-no06').quantity, 8)
   assert.equal(tyMap.has('sku-no11'), false)
 })
+
+test('candy_box 克重折箱：2500g = 1 箱，支持大小写/kg/混合汇总/部分入库后折算，且不影响非糖果分类', () => {
+  const categoryCodeByItemId = new Map([
+    ['sku-11', 'candy_box'],
+    ['sku-03', 'candy_box'],
+    ['sku-01', 'candy_box'],
+    ['sku-02', 'candy_box'],
+    ['sku-04', 'candy_box'],
+    ['sku-05', 'candy_box'],
+    ['sku-mix', 'candy_box'],
+    ['sku-mix-kg', 'candy_box'],
+    ['sku-partial', 'candy_box'],
+    ['sku-nama-g', 'nama'],
+    ['sku-nama-box', 'nama'],
+    ['sku-ice', 'ice_cream'],
+    ['sku-mat', 'material'],
+  ])
+
+  const orders = [
+    {
+      id: 'po-candy-grams',
+      storeKey: 'guanshe',
+      status: 'ORDERED',
+      lines: [
+        { id: 'l-11', inventoryItemId: 'sku-11', unitSnapshot: 'g', orderedQty: '12500' },     // -> 5 箱
+        { id: 'l-03', inventoryItemId: 'sku-03', unitSnapshot: ' G ', orderedQty: '10000' },   // -> 4 箱（大小写与空格）
+        { id: 'l-01', inventoryItemId: 'sku-01', unitSnapshot: '克', orderedQty: '7500' },     // -> 3 箱
+        { id: 'l-02', inventoryItemId: 'sku-02', unitSnapshot: 'g', orderedQty: '6250' },      // -> 2.5 箱
+        { id: 'l-04', inventoryItemId: 'sku-04', unitSnapshot: 'g', orderedQty: '3125' },      // -> 1.25 箱
+        { id: 'l-05', inventoryItemId: 'sku-05', unitSnapshot: 'kg', orderedQty: '5' },        // -> 2 箱（5kg=5000g）
+        { id: 'l-n1', inventoryItemId: 'sku-nama-g', unitSnapshot: 'g', orderedQty: '12500' }, // 非糖果不折算
+        { id: 'l-n2', inventoryItemId: 'sku-nama-box', unitSnapshot: '盒', orderedQty: '50' },
+        { id: 'l-ic', inventoryItemId: 'sku-ice', unitSnapshot: '盆', orderedQty: '4' },
+        { id: 'l-mt', inventoryItemId: 'sku-mat', unitSnapshot: '包', orderedQty: '6' },
+      ],
+      receipts: [],
+    },
+    {
+      id: 'po-candy-mix-1',
+      storeKey: 'guanshe',
+      status: 'ORDERED',
+      lines: [
+        { id: 'l-m1', inventoryItemId: 'sku-mix', unitSnapshot: 'g', orderedQty: '12500' },   // 5 箱
+        { id: 'l-mk1', inventoryItemId: 'sku-mix-kg', unitSnapshot: 'KG', orderedQty: '2.5' }, // 1 箱
+      ],
+      receipts: [],
+    },
+    {
+      id: 'po-candy-mix-2',
+      storeKey: 'guanshe',
+      status: 'ORDERED',
+      lines: [
+        { id: 'l-m2', inventoryItemId: 'sku-mix', unitSnapshot: '箱', orderedQty: '2' },       // +2 箱 = 7 箱
+        { id: 'l-mk2', inventoryItemId: 'sku-mix-kg', unitSnapshot: 'g', orderedQty: '3750' }, // +1.5 箱 = 2.5 箱
+      ],
+      receipts: [],
+    },
+    {
+      id: 'po-candy-partial',
+      storeKey: 'guanshe',
+      status: 'RECEIVING',
+      lines: [
+        { id: 'l-p1', inventoryItemId: 'sku-partial', unitSnapshot: 'g', orderedQty: '12500' },
+      ],
+      receipts: [
+        { id: 'rc-1', status: 'APPROVED', lines: [{ orderLineId: 'l-p1', receivedQty: '5000' }] }, // 剩 7500g = 3 箱
+        { id: 'rc-2', status: 'PENDING', lines: [{ orderLineId: 'l-p1', receivedQty: '2500' }] },  // 待核准不扣减
+      ],
+    },
+  ]
+
+  const map = computeProcurementInTransitByItem(orders, {
+    storeKey: 'guanshe',
+    categoryCodeByItemId,
+  })
+
+  // candy_box 折箱断言
+  assert.deepEqual(map.get('sku-11'), { quantity: 5, quantityText: '5', unit: '箱', orderCount: 1 })
+  assert.deepEqual(map.get('sku-03'), { quantity: 4, quantityText: '4', unit: '箱', orderCount: 1 })
+  assert.deepEqual(map.get('sku-01'), { quantity: 3, quantityText: '3', unit: '箱', orderCount: 1 })
+  assert.deepEqual(map.get('sku-02'), { quantity: 2.5, quantityText: '2.5', unit: '箱', orderCount: 1 })
+  assert.deepEqual(map.get('sku-04'), { quantity: 1.25, quantityText: '1.25', unit: '箱', orderCount: 1 })
+  assert.deepEqual(map.get('sku-05'), { quantity: 2, quantityText: '2', unit: '箱', orderCount: 1 })
+  // 混合汇总与部分入库折算断言
+  assert.deepEqual(map.get('sku-mix'), { quantity: 7, quantityText: '7', unit: '箱', orderCount: 2 })
+  assert.deepEqual(map.get('sku-mix-kg'), { quantity: 2.5, quantityText: '2.5', unit: '箱', orderCount: 2 })
+  assert.deepEqual(map.get('sku-partial'), { quantity: 3, quantityText: '3', unit: '箱', orderCount: 1 })
+  // 非糖果分类严格保持原值与原单位，不误折算
+  assert.deepEqual(map.get('sku-nama-g'), { quantity: 12500, quantityText: '12500', unit: 'g', orderCount: 1 })
+  assert.deepEqual(map.get('sku-nama-box'), { quantity: 50, quantityText: '50', unit: '盒', orderCount: 1 })
+  assert.deepEqual(map.get('sku-ice'), { quantity: 4, quantityText: '4', unit: '盆', orderCount: 1 })
+  assert.deepEqual(map.get('sku-mat'), { quantity: 6, quantityText: '6', unit: '包', orderCount: 1 })
+})

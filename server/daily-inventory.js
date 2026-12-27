@@ -208,6 +208,8 @@ export function normalizeDailyInventoryHintText(categoryCode, hintText) {
 }
 
 const QTY_SCALE = 1000n
+const CANDY_GRAMS_PER_BOX = 2500n
+const CANDY_BOX_ACCUM_SCALE = CANDY_GRAMS_PER_BOX * QTY_SCALE // 1 箱 = 2,500,000（g * 1000）
 
 function decimalToScaledBigInt(val) {
   if (val === null || val === undefined || val === '') return 0n
@@ -233,6 +235,30 @@ function formatScaledBigInt(scaled) {
   return frac ? `${whole}.${frac}` : whole.toString()
 }
 
+function classifyCandyProcurementUnit(unitSnapshot) {
+  const normalized = String(unitSnapshot || '').trim().toLowerCase()
+  if (normalized === 'g' || normalized === '克') return 'g'
+  if (normalized === 'kg' || normalized === '千克' || normalized === '公斤') return 'kg'
+  if (normalized === '' || normalized === '箱' || normalized === '盒') return 'box'
+  return 'other'
+}
+
+/** 将高精度箱累计值（1 箱 = 2,500,000）格式化为整数或最多 2 位去尾零小数 */
+function formatCandyBoxAccum(totalBoxUnits) {
+  if (totalBoxUnits <= 0n) return '0'
+  let centi = (totalBoxUnits * 100n + (CANDY_BOX_ACCUM_SCALE / 2n)) / CANDY_BOX_ACCUM_SCALE
+  if (centi <= 0n) centi = 1n
+  const whole = centi / 100n
+  const frac = (centi % 100n).toString().padStart(2, '0').replace(/0+$/, '')
+  return frac ? `${whole}.${frac}` : whole.toString()
+}
+
+function resolveCategoryCode(categoryCodeByItemId, itemId) {
+  if (!categoryCodeByItemId || !itemId) return ''
+  if (categoryCodeByItemId instanceof Map) return categoryCodeByItemId.get(itemId) || ''
+  return categoryCodeByItemId[itemId] || ''
+}
+
 const IN_TRANSIT_ORDER_STATUSES = Object.freeze(['ORDERED', 'RECEIVING'])
 
 /**
@@ -240,8 +266,13 @@ const IN_TRANSIT_ORDER_STATUSES = Object.freeze(['ORDERED', 'RECEIVING'])
  * 仅计入 status IN ('ORDERED', 'RECEIVING') 且 storeKey 匹配的 ProcurementOrder；
  * 仅扣减 receipt.status === 'APPROVED' 的已核准收货量；
  * 按每条明细行 max(0, orderedQty - approvedReceivedQty) 独立扣减，不跨单冲抵。
+ * 仅针对 candy_box（太妃糖）分类：将 g/kg（含大小写与空格）按 2500g = 1 箱 换算，
+ * 并可与原「箱」单位精确汇总。其他分类严格保持原值与原单位。
  */
-export function computeProcurementInTransitByItem(orders, { storeKey = '' } = {}) {
+export function computeProcurementInTransitByItem(
+  orders,
+  { storeKey = '', categoryCodeByItemId = null } = {},
+) {
   const agg = new Map()
   for (const order of orders || []) {
     if (!order || !IN_TRANSIT_ORDER_STATUSES.includes(order.status)) continue
@@ -267,18 +298,50 @@ export function computeProcurementInTransitByItem(orders, { storeKey = '' } = {}
 
       let entry = agg.get(line.inventoryItemId)
       if (!entry) {
-        entry = { totalScaled: 0n, orderIds: new Set(), units: new Set() }
+        entry = {
+          totalScaled: 0n,
+          candyBoxUnits: 0n,
+          isCandyBox: false,
+          hasOtherUnit: false,
+          orderIds: new Set(),
+          units: new Set(),
+        }
         agg.set(line.inventoryItemId, entry)
       }
       entry.totalScaled += remainingScaled
       if (order.id) entry.orderIds.add(order.id)
       const u = String(line.unitSnapshot || '').trim()
       if (u) entry.units.add(u)
+
+      if (resolveCategoryCode(categoryCodeByItemId, line.inventoryItemId) === 'candy_box') {
+        entry.isCandyBox = true
+        const unitKind = classifyCandyProcurementUnit(line.unitSnapshot)
+        if (unitKind === 'g') {
+          entry.candyBoxUnits += remainingScaled
+        } else if (unitKind === 'kg') {
+          entry.candyBoxUnits += remainingScaled * 1000n
+        } else if (unitKind === 'box') {
+          entry.candyBoxUnits += remainingScaled * CANDY_GRAMS_PER_BOX
+        } else {
+          entry.hasOtherUnit = true
+        }
+      }
     }
   }
 
   const out = new Map()
   for (const [inventoryItemId, entry] of agg.entries()) {
+    if (entry.isCandyBox && !entry.hasOtherUnit) {
+      if (entry.candyBoxUnits <= 0n) continue
+      const quantityText = formatCandyBoxAccum(entry.candyBoxUnits)
+      out.set(inventoryItemId, {
+        quantity: Number(quantityText),
+        quantityText,
+        unit: '箱',
+        orderCount: entry.orderIds.size,
+      })
+      continue
+    }
     if (entry.totalScaled <= 0n) continue
     const quantityText = formatScaledBigInt(entry.totalScaled)
     out.set(inventoryItemId, {
@@ -291,7 +354,12 @@ export function computeProcurementInTransitByItem(orders, { storeKey = '' } = {}
   return out
 }
 
-export async function loadStoreProcurementInTransit(storeKey, inventoryItemIds, db = prisma) {
+export async function loadStoreProcurementInTransit(
+  storeKey,
+  inventoryItemIds,
+  db = prisma,
+  { categoryCodeByItemId = null } = {},
+) {
   const key = String(storeKey || '').trim()
   const uniqueIds = [...new Set((inventoryItemIds || []).map((id) => String(id || '').trim()).filter(Boolean))]
   if (!key || uniqueIds.length === 0) return new Map()
@@ -328,7 +396,7 @@ export async function loadStoreProcurementInTransit(storeKey, inventoryItemIds, 
       },
     },
   })
-  return computeProcurementInTransitByItem(orders, { storeKey: key })
+  return computeProcurementInTransitByItem(orders, { storeKey: key, categoryCodeByItemId })
 }
 
 /** 计算缺货/偏低记录的统一补货建议与可调拨状态 */
@@ -796,7 +864,15 @@ export async function buildDailyInventorySheetPayload({
   ])
 
   const inventoryItemIds = enabledItems.map((it) => it.inventoryItemId).filter(Boolean)
-  const inTransitMap = await loadStoreProcurementInTransit(storeKey, inventoryItemIds, db)
+  const categoryCodeByItemId = new Map()
+  for (const it of enabledItems) {
+    if (it.inventoryItemId && it.category?.code) {
+      categoryCodeByItemId.set(it.inventoryItemId, it.category.code)
+    }
+  }
+  const inTransitMap = await loadStoreProcurementInTransit(storeKey, inventoryItemIds, db, {
+    categoryCodeByItemId,
+  })
 
   const recordMap = new Map((sheet?.records || []).map((r) => [r.itemId, r]))
   const prevMap = new Map((prevSheet?.records || []).map((r) => [r.itemId, r]))
