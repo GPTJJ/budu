@@ -14,6 +14,7 @@ import { reportCenterRouter } from './report-center.js'
 import { developerSafeDeleteRouter } from './developer-safe-delete.js'
 import { orderPurposeRouter } from './order-purpose.js'
 import { payrollAuditAdminRouter } from './payroll-audit-admin.js'
+import { aiAssistantRouter } from './ai-assistant.js'
 import { productsRouter } from './products.js'
 import { onlineCatalogRouter } from './online-catalog.js'
 import { setShippingRegistrar, setLegacyShippingUploader } from './online-console-bridge.js'
@@ -771,6 +772,7 @@ export function createApp({ onlineCheckoutRuntime = null, storeServiceRuntime = 
   app.use('/api/v2', posRouter)
   app.use('/api/v2', requireBusiness, orderPurposeRouter)
   app.use('/api/v2', requireBusiness, payrollAuditAdminRouter)
+  app.use('/api/v2', requireBusiness, aiAssistantRouter)
   app.use('/api/v2', sweetCardAvailabilityRouter)
   app.use('/api/v2', sweetCardRouter)
   app.use('/api/v2', requireBusiness, storeClosureRouter, storeManagementRouter, createPartnerDomainRouter({ ...(partnerDomainMirrorUsers ? { mirrorUsers: partnerDomainMirrorUsers } : {}) }), reportCenterRouter, developerSafeDeleteRouter, payrollNoticeRouter, productsRouter, onlineCatalogRouter, scheduleRouter, dailyCorrectionRouter, dailyEntryUpgradeRouter, employeeProfileRouter, assetCenterRouter, approvalRouter, dailyInventoryRouter, notificationRouter, createStoreServiceStaffRouter({ db: prisma }), customerRequestRouter, wechatBindRouter, purchaseReceiptRouter, v2Router)

@@ -1533,16 +1533,18 @@ v2Router.post('/stock/waste', wrap(async (req, res) => {
   res.json({ ok: true, records })
 }))
 
-v2Router.get('/stock/alerts', wrap(async (req, res) => {
-  if (!dbReady()) throw bad('数据库未配置', 503)
-  const store = String(req.query.store || '')
-  if (store && !canStore(req.user, store)) throw bad('无权限', 403)
-  const rows = await prisma.stockBalance.findMany({
-    where: { storeKey: whereStores(req.user, store || undefined), minQty: { gt: 0 } },
+export async function listStockAlerts(user, { store = '' } = {}, db = prisma) {
+  if (!user || user.status === 'disabled' || user.role === 'public' || user.role === 'cashier') {
+    throw bad('无权限', 403)
+  }
+  const storeKey = String(store || '').trim()
+  if (storeKey && !canStore(user, storeKey)) throw bad('无权限', 403)
+  const rows = await db.stockBalance.findMany({
+    where: { storeKey: whereStores(user, storeKey || undefined), minQty: { gt: 0 } },
     include: { item: true },
     orderBy: { storeKey: 'asc' },
   })
-  res.json({
+  return {
     rows: rows.filter((r) => r.quantity <= r.minQty).map((r) => ({
       storeKey: r.storeKey,
       itemId: r.itemId,
@@ -1550,7 +1552,12 @@ v2Router.get('/stock/alerts', wrap(async (req, res) => {
       quantity: r.quantity,
       minQty: r.minQty,
     })),
-  })
+  }
+}
+
+v2Router.get('/stock/alerts', wrap(async (req, res) => {
+  if (!dbReady()) throw bad('数据库未配置', 503)
+  res.json(await listStockAlerts(req.user, { store: String(req.query.store || '') }))
 }))
 
 v2Router.get('/waste-records', wrap(async (req, res) => {

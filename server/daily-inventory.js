@@ -1380,31 +1380,58 @@ dailyInventoryRouter.post('/daily-inventory/revise', wrap(async (req, res) => {
 }))
 
 // ---------------- 7. 盘点总览（多店状态 + 缺货/偏低红榜） ----------------
-dailyInventoryRouter.get('/daily-inventory/overview', wrap(async (req, res) => {
-  if (!dbReady()) throw makeError('数据库未配置', 503)
-  if (!isOverviewRole(req.user)) {
+export async function buildDailyInventoryOverview({
+  user,
+  date = '',
+  storeKey = '',
+  includeInTransit = false,
+  now = getShanghaiNow(),
+  db = prisma,
+  ensureTemplates = ensureTemplatesReady,
+} = {}) {
+  if (!isOverviewRole(user)) {
     throw makeError('无权查看盘点总览', 403, 'OVERVIEW_FORBIDDEN')
   }
-  await ensureTemplatesReady()
-  const now = getShanghaiNow()
-  const { dateStr, dateObj } = parseDateStr(req.query.date, now.dateStr)
-  const stores = await accessibleStoresFor(req.user)
+  await ensureTemplates()
+  const { dateStr, dateObj } = parseDateStr(date, now.dateStr)
+  let stores = await accessibleStoresFor(user, db)
+  const requestedStoreKey = String(storeKey || '').trim()
+  if (requestedStoreKey) {
+    assertStoreAccess(user, requestedStoreKey)
+    stores = stores.filter((s) => s.key === requestedStoreKey)
+  }
 
   const storeSummaries = []
   const alerts = []
+  const candyInTransit = []
 
   for (const s of stores) {
     const [enabledItems, cfg, sheet, cashRow] = await Promise.all([
-      loadEnabledStoreItems(s.key),
-      prisma.dailyInventoryStoreConfig.findUnique({ where: { storeKey: s.key } }),
-      prisma.dailyInventorySheet.findUnique({
+      loadEnabledStoreItems(s.key, db),
+      db.dailyInventoryStoreConfig.findUnique({ where: { storeKey: s.key } }),
+      db.dailyInventorySheet.findUnique({
         where: { storeKey_date: { storeKey: s.key, date: dateObj } },
         include: { records: true },
       }),
-      prisma.dailyCashCount.findUnique({
+      db.dailyCashCount.findUnique({
         where: { storeKey_date: { storeKey: s.key, date: dateObj } },
       }),
     ])
+
+    let inTransitMap = new Map()
+    if (includeInTransit) {
+      const inventoryItemIds = enabledItems.map((it) => it.inventoryItemId).filter(Boolean)
+      const categoryCodeByItemId = new Map()
+      for (const it of enabledItems) {
+        if (it.inventoryItemId && it.category?.code) {
+          categoryCodeByItemId.set(it.inventoryItemId, it.category.code)
+        }
+      }
+      inTransitMap = await loadStoreProcurementInTransit(s.key, inventoryItemIds, db, {
+        categoryCodeByItemId,
+      })
+    }
+
     const recMap = new Map((sheet?.records || []).map((r) => [r.itemId, r]))
     let filledCount = 0
     let outCount = 0
@@ -1419,6 +1446,23 @@ dailyInventoryRouter.get('/daily-inventory/overview', wrap(async (req, res) => {
       if (hasValue) filledCount += 1
       if (it.category.showSum && it.inputType === 'integer') {
         catSums[it.category.name] = (catSums[it.category.name] || 0) + (rec?.intValue || 0)
+      }
+      const inTransit = includeInTransit && it.inventoryItemId ? inTransitMap.get(it.inventoryItemId) : null
+      const hasInTransit = Boolean(inTransit && inTransit.quantity > 0)
+      const inTransitUnit = hasInTransit
+        ? normalizeDailyInventoryUnit(it.category.code, inTransit.unit || it.unit)
+        : ''
+      if (includeInTransit && it.category.code === 'candy_box' && hasInTransit) {
+        candyInTransit.push({
+          storeKey: s.key,
+          storeName: s.name,
+          itemId: it.id,
+          itemName: it.name,
+          inTransitQty: inTransit.quantity,
+          inTransitQtyText: inTransit.quantityText,
+          inTransitUnit: '箱',
+          inTransitOrderCount: inTransit.orderCount,
+        })
       }
       if (hasValue) {
         const flag = isLowOrOut(it, rec)
@@ -1445,6 +1489,14 @@ dailyInventoryRouter.get('/daily-inventory/overview', wrap(async (req, res) => {
             valueText: it.inputType === 'level' ? levelLabel(rec.levelValue) : `${rec.intValue}${effectiveUnit}`,
             severity: flag.isOut ? 'out' : 'low',
             replenishment,
+            ...(includeInTransit
+              ? {
+                  inTransitQty: hasInTransit ? inTransit.quantity : 0,
+                  inTransitQtyText: hasInTransit ? inTransit.quantityText : '',
+                  inTransitUnit,
+                  inTransitOrderCount: hasInTransit ? inTransit.orderCount : 0,
+                }
+              : {}),
           })
         }
       }
@@ -1473,13 +1525,24 @@ dailyInventoryRouter.get('/daily-inventory/overview', wrap(async (req, res) => {
     return a.storeName.localeCompare(b.storeName, 'zh-CN') || a.categoryName.localeCompare(b.categoryName, 'zh-CN')
   })
 
-  res.json({
+  return {
     ok: true,
     date: dateStr,
     serverTime: now,
     stores: storeSummaries,
     alerts,
+    ...(includeInTransit ? { candyInTransit } : {}),
+  }
+}
+
+dailyInventoryRouter.get('/daily-inventory/overview', wrap(async (req, res) => {
+  if (!dbReady()) throw makeError('数据库未配置', 503)
+  const payload = await buildDailyInventoryOverview({
+    user: req.user,
+    date: req.query.date,
+    includeInTransit: false,
   })
+  res.json(payload)
 }))
 
 // ---------------- 8. 导出 Excel / CSV（宽表：行=分类+品项+小计，列=日期） ----------------

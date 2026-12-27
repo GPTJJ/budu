@@ -1,0 +1,400 @@
+// 管理层 AI 助手路由（方案 A：零 DB 迁移，内存日限流 + 并发锁 + 无敏感原文结构化审计日志）
+// 挂载在 /api/v2 下：GET /api/v2/ai/status、POST /api/v2/ai/chat
+import { Router } from 'express'
+import crypto from 'node:crypto'
+import { canUseAiAssistant } from '../shared/accountPermissions.js'
+import { getShanghaiNow as defaultGetShanghaiNow } from './daily-inventory.js'
+import { createAiToolRegistry } from './ai-tools.js'
+
+const DEFAULT_BASE_URL = 'https://api.deepseek.com'
+const DEFAULT_MODEL = 'deepseek-chat'
+const DEFAULT_DAILY_LIMIT = 30
+const DEFAULT_SINGLE_TIMEOUT_MS = 20000
+const DEFAULT_TOTAL_TIMEOUT_MS = 48000
+const MAX_HISTORY_MESSAGES = 10
+const MAX_MESSAGE_CHARS = 1000
+const MAX_TOOL_ROUNDS = 4
+const MAX_TOTAL_TOOL_CALLS = 8
+const MIN_ROUND_BUDGET_MS = 3000
+
+function parseFlag(value) {
+  const s = String(value ?? '').trim().toLowerCase()
+  return s === '1' || s === 'true'
+}
+
+function parsePositiveInt(value, fallback, min = 1, max = Number.MAX_SAFE_INTEGER) {
+  const n = Number(value)
+  if (!Number.isInteger(n) || n < min || n > max) return fallback
+  return n
+}
+
+export function readAiAssistantConfig(env = process.env) {
+  const apiKey = String(env.DEEPSEEK_API_KEY || '').trim()
+  const rawBaseUrl = String(env.DEEPSEEK_BASE_URL || DEFAULT_BASE_URL).trim().replace(/\/+$/, '')
+  const baseUrl = /^https?:\/\/[^/\s]+/i.test(rawBaseUrl) ? rawBaseUrl : DEFAULT_BASE_URL
+  const model = String(env.DEEPSEEK_MODEL || DEFAULT_MODEL).trim() || DEFAULT_MODEL
+  const enabled = parseFlag(env.AI_ASSISTANT_ENABLED)
+  const allowBoundManager = parseFlag(env.AI_ASSISTANT_ALLOW_MANAGER)
+  const dailyLimit = parsePositiveInt(env.AI_ASSISTANT_DAILY_LIMIT, DEFAULT_DAILY_LIMIT, 1, 500)
+  const singleTimeoutMs = parsePositiveInt(env.AI_ASSISTANT_SINGLE_TIMEOUT_MS, DEFAULT_SINGLE_TIMEOUT_MS, 1000, 50000)
+  const totalTimeoutMs = parsePositiveInt(env.AI_ASSISTANT_TOTAL_TIMEOUT_MS, DEFAULT_TOTAL_TIMEOUT_MS, 2000, 55000)
+  return {
+    apiKey,
+    configured: Boolean(apiKey),
+    enabled,
+    allowBoundManager,
+    baseUrl,
+    model,
+    dailyLimit,
+    singleTimeoutMs,
+    totalTimeoutMs,
+  }
+}
+
+/** 仅接受最后 N 条 user/assistant 文本消息，丢弃任何客户端伪造的 system/tool 角色。 */
+export function sanitizeChatMessages(rawMessages) {
+  if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
+    return { error: '请输入提问内容' }
+  }
+  const cleaned = []
+  for (const item of rawMessages) {
+    if (!item || typeof item !== 'object') continue
+    const role = item.role
+    if (role !== 'user' && role !== 'assistant') continue
+    const content = String(item.content ?? '').trim()
+    if (!content) continue
+    if (content.length > MAX_MESSAGE_CHARS) {
+      return { error: `单条消息长度不能超过 ${MAX_MESSAGE_CHARS} 字` }
+    }
+    cleaned.push({ role, content })
+  }
+  const trimmed = cleaned.slice(-MAX_HISTORY_MESSAGES)
+  if (trimmed.length === 0 || trimmed[trimmed.length - 1].role !== 'user') {
+    return { error: '消息必须以用户提问结尾' }
+  }
+  return { messages: trimmed }
+}
+
+function buildSystemPrompt(user, todayStr) {
+  const storeScope = user?.role === 'manager'
+    ? `当前账号为受限店长视角，仅可查询已绑定门店：${(user.storeKeys || []).join(', ') || '无'}。`
+    : '当前账号为管理层视角，具体数据范围仍由各只读工具服务端权限严格校验。'
+  return [
+    '你是 budu 甜品门店管理系统的“管理层只读经营助手”，请始终使用简体中文回答，风格简洁、条理清晰、先给结论再列关键数据。',
+    `当前北京时间日期：${todayStr}。`,
+    storeScope,
+    '核心规则：',
+    '1. 涉及营收、订单、热销单品、每日盘点、缺货、糖果工厂在途、待审批、库存预警的数据问题，必须先调用对应只读工具，严禁编造或猜测数字。',
+    '2. 金额统一按“元”展示（保留必要小数）；太妃糖（candy_box）工厂在途与盘点统一按“2500g = 1 箱”口径展示。',
+    '3. 若工具返回的 coverage.state 不是 COMPLETE 或仅覆盖 POS 门店日，必须在回答中简要说明数据覆盖范围。',
+    '4. 若某工具返回 ok=false 或权限不足，如实说明无法查询该项及原因，不得伪造数据，也不得建议绕过权限。',
+    '5. 你是只读助手，不支持直接审批、修改库存、改价或下单。',
+  ].join('\n')
+}
+
+function defaultEmitAudit(entry) {
+  console.log(`[ai-audit] ${JSON.stringify(entry)}`)
+}
+
+function createAbortError(message = 'AI 请求超时') {
+  const err = new Error(message)
+  err.name = 'AbortError'
+  return err
+}
+
+async function callDeepSeek({
+  fetchImpl,
+  config,
+  messages,
+  tools,
+  toolChoice,
+  timeoutMs,
+}) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(createAbortError()), timeoutMs)
+  try {
+    const body = {
+      model: config.model,
+      messages,
+      temperature: 0.2,
+    }
+    if (tools && tools.length > 0 && toolChoice !== 'none') {
+      body.tools = tools
+      body.tool_choice = toolChoice || 'auto'
+    } else if (toolChoice === 'none') {
+      body.tool_choice = 'none'
+    }
+    const res = await fetchImpl(`${config.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${config.apiKey}`,
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    })
+    if (!res.ok) {
+      const upstreamErr = new Error('AI 上游请求失败')
+      upstreamErr.upstreamStatus = res.status
+      throw upstreamErr
+    }
+    return await res.json()
+  } catch (err) {
+    if (err?.name === 'AbortError' || controller.signal.aborted) {
+      const timeoutErr = new Error('AI 分析超时，请缩小查询范围后重试')
+      timeoutErr.status = 504
+      throw timeoutErr
+    }
+    if (err?.upstreamStatus === 429) {
+      const rateErr = new Error('AI 服务当前繁忙，请稍后再试')
+      rateErr.status = 429
+      throw rateErr
+    }
+    if (err?.upstreamStatus) {
+      const badGw = new Error('AI 服务暂时不可用，请稍后重试')
+      badGw.status = 502
+      throw badGw
+    }
+    const netErr = new Error('AI 服务暂时不可用，请稍后重试')
+    netErr.status = 502
+    throw netErr
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export function createAiAssistantRouter({
+  env = process.env,
+  getConfig = () => readAiAssistantConfig(env),
+  fetchImpl = globalThis.fetch,
+  toolRegistry = null,
+  toolDeps = undefined,
+  getShanghaiNow = defaultGetShanghaiNow,
+  emitAudit = defaultEmitAudit,
+  nowMs = () => Date.now(),
+} = {}) {
+  const router = Router()
+  const tools = toolRegistry || createAiToolRegistry({ ...toolDeps, getShanghaiNow })
+  const dailyCounts = new Map()
+  const inFlightUsers = new Set()
+
+  function pruneOldDailyKeys(todayStr) {
+    const suffix = `:${todayStr}`
+    for (const key of dailyCounts.keys()) {
+      if (!key.endsWith(suffix)) dailyCounts.delete(key)
+    }
+  }
+
+  function getUsedToday(userId, todayStr) {
+    if (!userId) return 0
+    return dailyCounts.get(`${userId}:${todayStr}`) || 0
+  }
+
+  function incrementUsedToday(userId, todayStr) {
+    pruneOldDailyKeys(todayStr)
+    const key = `${userId}:${todayStr}`
+    const next = (dailyCounts.get(key) || 0) + 1
+    dailyCounts.set(key, next)
+    return next
+  }
+
+  function writeAudit({ requestId, user, model, toolNames, toolRounds, status, startedAt, promptTokens = 0, completionTokens = 0 }) {
+    try {
+      // 白名单审计字段：严禁记录提问原文、回答原文、工具参数/结果与任何密钥。
+      emitAudit({
+        requestId,
+        userId: String(user?.id || ''),
+        username: String(user?.username || ''),
+        role: String(user?.role || ''),
+        model: String(model || ''),
+        toolNames: Array.isArray(toolNames) ? toolNames.slice(0, 20) : [],
+        toolRounds: Number(toolRounds) || 0,
+        status: String(status || 'unknown'),
+        durationMs: Math.max(0, nowMs() - startedAt),
+        promptTokens: Number(promptTokens) || 0,
+        completionTokens: Number(completionTokens) || 0,
+        timestamp: new Date(nowMs()).toISOString(),
+      })
+    } catch {
+      /* 审计输出异常不得影响主流程 */
+    }
+  }
+
+  router.get('/ai/status', (req, res) => {
+    const config = getConfig()
+    const allowed = canUseAiAssistant(req.user, { allowBoundManager: config.allowBoundManager })
+    const todayStr = getShanghaiNow().dateStr
+    const used = allowed ? getUsedToday(req.user?.id, todayStr) : 0
+    const remainingToday = allowed ? Math.max(0, config.dailyLimit - used) : 0
+    res.json({
+      ok: true,
+      allowed,
+      enabled: allowed ? (config.enabled && config.configured) : false,
+      configured: allowed ? config.configured : false,
+      model: allowed && config.enabled && config.configured ? config.model : '',
+      dailyLimit: allowed ? config.dailyLimit : 0,
+      remainingToday,
+    })
+  })
+
+  router.post('/ai/chat', async (req, res) => {
+    const startedAt = nowMs()
+    const requestId = crypto.randomUUID().slice(0, 8)
+    const config = getConfig()
+    const toolNames = []
+    let toolRounds = 0
+    let promptTokens = 0
+    let completionTokens = 0
+
+    if (!canUseAiAssistant(req.user, { allowBoundManager: config.allowBoundManager })) {
+      writeAudit({ requestId, user: req.user, model: '', toolNames, toolRounds, status: 'forbidden', startedAt })
+      return res.status(403).json({ error: '仅管理员或开发者可使用 AI 助手' })
+    }
+
+    if (!config.enabled || !config.configured) {
+      writeAudit({ requestId, user: req.user, model: config.model, toolNames, toolRounds, status: 'disabled', startedAt })
+      return res.status(503).json({ error: 'AI 助手尚未启用或未完成服务端配置' })
+    }
+
+    const sanitized = sanitizeChatMessages(req.body?.messages)
+    if (sanitized.error) {
+      writeAudit({ requestId, user: req.user, model: config.model, toolNames, toolRounds, status: 'invalid_input', startedAt })
+      return res.status(400).json({ error: sanitized.error })
+    }
+
+    const userId = String(req.user.id || req.user.username || '')
+    const todayStr = getShanghaiNow().dateStr
+    if (inFlightUsers.has(userId)) {
+      writeAudit({ requestId, user: req.user, model: config.model, toolNames, toolRounds, status: 'concurrent_limit', startedAt })
+      return res.status(429).json({ error: '上一条提问仍在处理中，请稍候' })
+    }
+
+    const usedBefore = getUsedToday(userId, todayStr)
+    if (usedBefore >= config.dailyLimit) {
+      res.setHeader('X-RateLimit-Limit', String(config.dailyLimit))
+      res.setHeader('X-RateLimit-Remaining', '0')
+      writeAudit({ requestId, user: req.user, model: config.model, toolNames, toolRounds, status: 'rate_limited', startedAt })
+      return res.status(429).json({ error: '今日 AI 提问次数已达上限，请明天再试' })
+    }
+
+    const usedAfter = incrementUsedToday(userId, todayStr)
+    const remainingToday = Math.max(0, config.dailyLimit - usedAfter)
+    res.setHeader('X-RateLimit-Limit', String(config.dailyLimit))
+    res.setHeader('X-RateLimit-Remaining', String(remainingToday))
+
+    inFlightUsers.add(userId)
+    try {
+      const deadline = nowMs() + config.totalTimeoutMs
+      const conversation = [
+        { role: 'system', content: buildSystemPrompt(req.user, todayStr) },
+        ...sanitized.messages,
+      ]
+      let totalToolCalls = 0
+      let finalReply = ''
+
+      for (let round = 0; round <= MAX_TOOL_ROUNDS; round += 1) {
+        const remainingMs = deadline - nowMs()
+        if (remainingMs < MIN_ROUND_BUDGET_MS) {
+          const timeoutErr = new Error('AI 分析超时，请缩小查询范围后重试')
+          timeoutErr.status = 504
+          throw timeoutErr
+        }
+        const canCallTools = round < MAX_TOOL_ROUNDS && totalToolCalls < MAX_TOTAL_TOOL_CALLS
+        const responseData = await callDeepSeek({
+          fetchImpl,
+          config,
+          messages: conversation,
+          tools: canCallTools ? tools.definitions : [],
+          toolChoice: canCallTools ? 'auto' : 'none',
+          timeoutMs: Math.min(config.singleTimeoutMs, remainingMs),
+        })
+
+        promptTokens += Number(responseData?.usage?.prompt_tokens || 0)
+        completionTokens += Number(responseData?.usage?.completion_tokens || 0)
+        const assistantMessage = responseData?.choices?.[0]?.message
+        if (!assistantMessage || typeof assistantMessage !== 'object') {
+          const badResp = new Error('AI 服务返回格式异常，请稍后重试')
+          badResp.status = 502
+          throw badResp
+        }
+
+        const requestedCalls = Array.isArray(assistantMessage.tool_calls) ? assistantMessage.tool_calls : []
+        if (requestedCalls.length === 0 || !canCallTools) {
+          finalReply = String(assistantMessage.content || '').trim()
+          break
+        }
+
+        const remainingCallSlots = MAX_TOTAL_TOOL_CALLS - totalToolCalls
+        const callsToRun = requestedCalls.slice(0, remainingCallSlots)
+        toolRounds += 1
+        conversation.push({
+          role: 'assistant',
+          content: assistantMessage.content || '',
+          tool_calls: callsToRun,
+        })
+
+        const toolResults = await Promise.all(callsToRun.map(async (call) => {
+          const name = String(call?.function?.name || '')
+          const rawArgs = call?.function?.arguments
+          toolNames.push(name)
+          const content = await tools.execute(name, rawArgs, req.user)
+          return {
+            role: 'tool',
+            tool_call_id: String(call?.id || ''),
+            content,
+          }
+        }))
+        totalToolCalls += callsToRun.length
+        conversation.push(...toolResults)
+      }
+
+      if (!finalReply) {
+        finalReply = '已完成相关数据查询，但暂时未能生成总结，请尝试更具体地提问。'
+      }
+
+      writeAudit({
+        requestId,
+        user: req.user,
+        model: config.model,
+        toolNames,
+        toolRounds,
+        status: 'ok',
+        startedAt,
+        promptTokens,
+        completionTokens,
+      })
+      return res.json({
+        ok: true,
+        reply: finalReply,
+        toolsUsed: [...new Set(toolNames)],
+        model: config.model,
+        remainingToday,
+      })
+    } catch (err) {
+      const status = Number(err?.status) || 502
+      const safeMessage = status === 504
+        ? 'AI 分析超时，请缩小查询范围后重试'
+        : status === 429
+          ? 'AI 服务当前繁忙，请稍后再试'
+          : 'AI 服务暂时不可用，请稍后重试'
+      writeAudit({
+        requestId,
+        user: req.user,
+        model: config.model,
+        toolNames,
+        toolRounds,
+        status: status === 504 ? 'timeout' : status === 429 ? 'upstream_rate_limited' : 'error',
+        startedAt,
+        promptTokens,
+        completionTokens,
+      })
+      return res.status(status).json({ error: safeMessage })
+    } finally {
+      inFlightUsers.delete(userId)
+    }
+  })
+
+  return router
+}
+
+export const aiAssistantRouter = createAiAssistantRouter()

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { ArrowLeft, MapPin, Menu, ChevronDown, Eye, EyeOff, RefreshCw } from 'lucide-react'
+import { ArrowLeft, MapPin, Menu, ChevronDown, Eye, EyeOff, RefreshCw, Sparkles } from 'lucide-react'
 import { allStores } from '../utils/selectors'
 import CalendarPicker from './CalendarPicker'
 import NotificationBell from './NotificationBell'
@@ -61,6 +61,8 @@ export default function Header({
   onBack,
   onNavigate,
   onRefresh,
+  showAiAssistant = false,
+  onOpenAiAssistant,
   user,
 }) {
   const name = user?.username || t('伙伴')
@@ -123,6 +125,19 @@ export default function Header({
 
         <PrivacyToggleButton variant="mobile" />
 
+        {showAiAssistant && (
+          <button
+            type="button"
+            data-testid="ai-assistant-trigger-mobile"
+            onClick={onOpenAiAssistant}
+            className="grid h-11 w-11 shrink-0 place-items-center rounded-xl border border-slate-200/80 bg-surface text-budu-600 shadow-subtle transition hover:border-budu-300 hover:bg-budu-50 md:hidden"
+            aria-label={t('打开 AI 经营助手')}
+            title={t('AI 经营助手')}
+          >
+            <Sparkles className="h-4 w-4" />
+          </button>
+        )}
+
         <button
           onClick={onRefresh}
           className="grid h-11 w-11 shrink-0 place-items-center rounded-xl border border-slate-200/80 bg-surface text-ink-secondary shadow-subtle transition hover:border-budu-300 hover:text-budu-600 md:hidden"
@@ -175,6 +190,19 @@ export default function Header({
           )}
 
           <PrivacyToggleButton variant="desktop" />
+
+          {showAiAssistant && (
+            <button
+              type="button"
+              data-testid="ai-assistant-trigger-desktop"
+              onClick={onOpenAiAssistant}
+              className="hidden h-11 w-11 shrink-0 place-items-center rounded-lg border border-slate-200/70 bg-white/80 text-budu-600 shadow-sm transition hover:border-budu-300 hover:bg-budu-50 md:grid"
+              aria-label={t('打开 AI 经营助手')}
+              title={t('AI 经营助手')}
+            >
+              <Sparkles className="h-4 w-4" />
+            </button>
+          )}
 
           <button
             onClick={onRefresh}

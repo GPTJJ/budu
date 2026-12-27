@@ -14,7 +14,8 @@ import { PublicModeProvider } from '../visibility'
 import ErrorBoundary from './ErrorBoundary'
 import { lazyRetry } from '../utils/lazyRetry'
 import useSwipeBack from '../hooks/useSwipeBack'
-import { firstAccessibleModule, hasModuleAccess, hasPageAccess, hasSweetCardCapability, SWEET_CARD_CAPABILITIES } from '../../shared/accountPermissions'
+import { canUseAiAssistant, firstAccessibleModule, hasModuleAccess, hasPageAccess, hasSweetCardCapability, SWEET_CARD_CAPABILITIES } from '../../shared/accountPermissions'
+import { api } from '../utils/api'
 import { consumeNotificationDeepLink } from '../utils/notificationNavigation'
 
 // 功能页面按需加载（登录后进入对应板块才下载，首屏不再包含它们）
@@ -41,6 +42,7 @@ const InvoicePage = lazy(() => import('./InvoicePage'))
 const ApprovalCenterPage = lazy(() => import('./ApprovalCenterPage'))
 const AssetCenterPage = lazy(() => import('./AssetCenterPage'))
 const SweetCardPage = lazy(() => import('./SweetCardPage'))
+const AiAssistantDrawer = lazy(() => import('./ai/AiAssistantDrawer'))
 
 const pageTitles = {
   analysis: '经营分析',
@@ -76,6 +78,8 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
     (user.bindingComplete === false || (user.bindingComplete === undefined && (!user.storeKeys || user.storeKeys.length === 0))) &&
     user.bindingLegacyExempt !== true
   const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [aiOpen, setAiOpen] = useState(false)
+  const [aiStatus, setAiStatus] = useState({ allowed: false, enabled: false, remainingToday: null, dailyLimit: null })
   const [month, setMonth] = useState(() => {
     const d = new Date()
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
@@ -203,6 +207,32 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
     const fallback = firstAccessibleModule(user)
     if (fallback !== view) setView(fallback)
   }, [user?.permissions, user?.role, view])
+
+  // 仅对可能具备 AI 权限的管理层账号探测一次 /v2/ai/status；staff/cashier/public/finance 彻底静默
+  useEffect(() => {
+    if (!canUseAiAssistant(user, { allowBoundManager: true })) {
+      setAiStatus({ allowed: false, enabled: false, remainingToday: null, dailyLimit: null })
+      setAiOpen(false)
+      return undefined
+    }
+    let cancelled = false
+    api('/v2/ai/status')
+      .then((res) => {
+        if (cancelled || !res?.ok) return
+        setAiStatus({
+          allowed: Boolean(res.allowed),
+          enabled: Boolean(res.enabled),
+          remainingToday: typeof res.remainingToday === 'number' ? res.remainingToday : null,
+          dailyLimit: typeof res.dailyLimit === 'number' ? res.dailyLimit : null,
+        })
+      })
+      .catch(() => {
+        if (!cancelled) setAiStatus({ allowed: false, enabled: false, remainingToday: null, dailyLimit: null })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [user?.id, user?.role, user?.status, user?.bindingComplete]) // eslint-disable-line react-hooks/exhaustive-deps
 
   if (needsBinding) {
     return (
@@ -344,6 +374,8 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
             onMenuClick={() => setSidebarOpen(true)}
             onBack={isSettingsView ? returnToOverview : undefined}
             onRefresh={handleRefresh}
+            showAiAssistant={Boolean(aiStatus.allowed && aiStatus.enabled)}
+            onOpenAiAssistant={() => setAiOpen(true)}
           />
 
           <main className="mx-auto w-full max-w-[1600px] flex-1 space-y-4 px-3 py-4 pb-[calc(6rem+env(safe-area-inset-bottom))] sm:space-y-6 sm:px-5 sm:py-6 sm:pb-[calc(6rem+env(safe-area-inset-bottom))] lg:px-8 lg:pb-6">
@@ -472,6 +504,17 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
           onMore={() => setSidebarOpen(true)}
         />
         <PwaInstallPrompt authenticated />
+        {aiOpen && aiStatus.allowed && aiStatus.enabled && (
+          <Suspense fallback={null}>
+            <AiAssistantDrawer
+              open={aiOpen}
+              remainingToday={aiStatus.remainingToday}
+              dailyLimit={aiStatus.dailyLimit}
+              onRemainingChange={(remainingToday) => setAiStatus((prev) => ({ ...prev, remainingToday }))}
+              onClose={() => setAiOpen(false)}
+            />
+          </Suspense>
+        )}
         </div>
       </PublicModeProvider>
     </PullToRefresh>

@@ -524,3 +524,14 @@ export function canManageProcurement(user) {
 export function canAccessProcurementStore(user, storeKey) {
   return canUseProcurement(user) && (isProcurementDeveloper(user) || (Array.isArray(user.storeKeys) && user.storeKeys.includes(storeKey)))
 }
+
+/** 管理层 AI 助手访问判定：一期默认仅在职 developer / admin；可按配置放开给已绑定门店的 manager。 */
+export function canUseAiAssistant(user, { allowBoundManager = false } = {}) {
+  if (!user || user.status !== 'active') return false
+  if (user.role === 'developer' || user.role === 'admin') return true
+  if (allowBoundManager && user.role === 'manager') {
+    const hasStores = Array.isArray(user.storeKeys) && user.storeKeys.some((key) => String(key || '').trim())
+    return hasStores && user.bindingComplete !== false
+  }
+  return false
+}

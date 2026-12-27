@@ -587,20 +587,25 @@ async function detailOf(requestId) {
   }
 }
 
-approvalRouter.get('/approvals/requests', wrap(async (req, res) => {
-  if (!dbReady()) throw httpError('数据库未配置', 503)
-  const user = req.user
-  if (user.role === 'public' || user.role === 'cashier') throw httpError('无权限', 403)
-  const scope = String(req.query.scope || 'my')
-  const status = String(req.query.status || '')
-  const templateKey = String(req.query.template || '')
+export async function listApprovalRequests(
+  user,
+  { scope = 'my', status = '', templateKey = '', limit = 200 } = {},
+  { db = prisma, loadUserCtx = userCtx } = {},
+) {
+  if (!user || user.status === 'disabled' || user.role === 'public' || user.role === 'cashier') {
+    throw httpError('无权限', 403)
+  }
+  const normalizedScope = String(scope || 'my')
+  const normalizedStatus = String(status || '')
+  const normalizedTemplateKey = String(templateKey || '')
+  const take = Math.min(Math.max(1, Number(limit) || 200), 200)
   const where = {}
-  if (scope === 'my') {
+  if (normalizedScope === 'my') {
     where.submitterUsername = user.username
-  } else if (scope === 'todo') {
+  } else if (normalizedScope === 'todo') {
     where.status = 'pending'
     // 超管审批权一致：todo 包含所有超管级审批节点的单据
-    const ctx = await userCtx()
+    const ctx = await loadUserCtx()
     const approverNames = new Set([user.username])
     if (isSuperUser(user)) {
       for (const r of ['developer', 'finance', 'admin']) {
@@ -608,44 +613,52 @@ approvalRouter.get('/approvals/requests', wrap(async (req, res) => {
       }
     }
     where.nodes = { some: { approverUsername: { in: [...approverNames] }, status: 'pending' } }
-  } else if (scope === 'cc') {
+  } else if (normalizedScope === 'cc') {
     where.ccs = { some: { ccUsername: user.username } }
-  } else if (scope === 'all') {
+  } else if (normalizedScope === 'all') {
     // 超管（开发者/管理员/财务）查看全部；其他角色无权
     if (!isSuperUser(user)) throw httpError('无权查看全部审批', 403)
   } else {
     throw httpError('scope 不正确')
   }
-  if (status && ['draft', 'pending', 'approved', 'rejected', 'withdrawn', 'archived'].includes(status)) where.status = status
-  if (templateKey) where.templateKey = templateKey
-  const rows = await prisma.approvalRequest.findMany({
+  if (normalizedStatus && ['draft', 'pending', 'approved', 'rejected', 'withdrawn', 'archived'].includes(normalizedStatus)) {
+    where.status = normalizedStatus
+  }
+  if (normalizedTemplateKey) where.templateKey = normalizedTemplateKey
+  const rows = await db.approvalRequest.findMany({
     where,
     orderBy: { createdAt: 'desc' },
-    take: 200,
+    take,
     include: { template: { select: { name: true, approverRule: true } } },
   })
   // todo 兜底权限过滤（模板规则变化时防御）
   let list = rows
-  if (scope === 'todo') {
-    const ctx = await userCtx()
+  if (normalizedScope === 'todo') {
     list = rows.filter((r) => isApproverFor(user, r, r.template))
   }
-  res.json({
-    ok: true,
-    rows: list.map((r) => ({
-      id: r.id,
-      requestNo: r.requestNo,
-      templateKey: r.templateKey,
-      templateName: r.template?.name || r.templateKey,
-      title: r.title,
-      status: r.status,
-      amountCents: r.amountCents.toString(),
-      submitterUsername: r.submitterUsername,
-      submitterName: r.submitterName,
-      createdAt: r.createdAt,
-      updatedAt: r.updatedAt,
-    })),
+  return list.map((r) => ({
+    id: r.id,
+    requestNo: r.requestNo,
+    templateKey: r.templateKey,
+    templateName: r.template?.name || r.templateKey,
+    title: r.title,
+    status: r.status,
+    amountCents: r.amountCents.toString(),
+    submitterUsername: r.submitterUsername,
+    submitterName: r.submitterName,
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+  }))
+}
+
+approvalRouter.get('/approvals/requests', wrap(async (req, res) => {
+  if (!dbReady()) throw httpError('数据库未配置', 503)
+  const rows = await listApprovalRequests(req.user, {
+    scope: String(req.query.scope || 'my'),
+    status: String(req.query.status || ''),
+    templateKey: String(req.query.template || ''),
   })
+  res.json({ ok: true, rows })
 }))
 
 approvalRouter.get('/approvals/requests/:id', wrap(async (req, res) => {
