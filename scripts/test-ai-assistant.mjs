@@ -818,7 +818,7 @@ test('v1.2 小程序模块权限矩阵、archiveLatestImportedAt 与顾客隐私
       throw err
     },
   })
-  assert.equal(registry.definitions.length, 11)
+  assert.equal(registry.definitions.length, 12)
 
   const pendingRaw = await registry.execute('get_miniprogram_overview_and_orders', '{"section":"pending_shipments"}', devUser)
   const pending = JSON.parse(pendingRaw)
@@ -962,7 +962,7 @@ test('v1.3 budu 档案馆权限矩阵、DB select 白名单与 search 禁搜证�
   }
 
   const registry = createAiToolRegistry({ db: mockDb })
-  assert.equal(registry.definitions.length, 11)
+  assert.equal(registry.definitions.length, 12)
 
   // 无权限 admin 与 manager（即使带 asset-center 标记）一律 403 fail-closed
   const deniedAdminRes = JSON.parse(await registry.execute('get_archive_assets_summary', '{}', deniedAdmin))
@@ -2291,5 +2291,139 @@ test('v1.6.1 引用式导出 exportDatasetId + format both、max_tokens>=4096 �
 
     const pdfRes = await fetch(`${baseUrl}${pdfMeta.downloadPath}`)
     assert.match(await pdfRes.text(), /MULTI_OK/)
+  })
+})
+
+test('get_mp_coupons：marketing 权限 fail-closed、分转元与无门槛文案、排除规则常量、零隐私泄露与 CloudBase 异常兜底', async () => {
+  const sampleTemplates = [
+    {
+      _id: 'tpl-new-1',
+      name: '新人 20 元券',
+      faceCent: 2000,
+      thresholdCent: 10000,
+      validType: 'days',
+      validDays: 30,
+      totalQty: 500,
+      issuedQty: 120,
+      perUserLimit: 1,
+      status: 'on',
+      source: 'newcomer',
+      remark: '仅新客首次注册领取',
+      openid: 'SECRET_OPENID_SHOULD_NOT_LEAK',
+      phone: '13800138000',
+    },
+    {
+      _id: 'tpl-share-1',
+      name: '分享无门槛 5 元',
+      faceCent: 500,
+      thresholdCent: 0,
+      validType: 'days',
+      validDays: 7,
+      totalQty: null,
+      issuedQty: 45,
+      perUserLimit: 2,
+      status: 'off',
+      source: 'share',
+      remark: '',
+      unionid: 'SECRET_UNIONID_SHOULD_NOT_LEAK',
+    },
+  ]
+
+  const registry = createAiToolRegistry({
+    getOnlineCatalogPublisher: async () => ({
+      listCouponTemplates: async () => sampleTemplates,
+    }),
+  })
+
+  // 1. 有 marketing 权限放行
+  const devUser = { id: 'dev-1', role: 'developer', status: 'active' }
+  const okRes = JSON.parse(await registry.execute('get_mp_coupons', {}, devUser))
+  assert.equal(okRes.ok, true)
+  assert.equal(okRes.summary.total, 2)
+  assert.equal(okRes.summary.enabled, 1)
+  assert.equal(okRes.summary.disabled, 1)
+  assert.equal(okRes.summary.matched, 2)
+  assert.deepEqual(okRes.summary.bySource, { 新人券: 1, 分享券: 1 })
+  assert.deepEqual(okRes.rules.excludedCategories, ['酒水', '12样商店'])
+  assert.equal(okRes.rules.excludeRules.some((r) => r.includes('甜意卡')), true)
+  assert.equal(okRes.rules.excludeRules.some((r) => r.includes('赠品')), true)
+  assert.equal(okRes.coupons[0].faceYuan, '20.00')
+  assert.equal(okRes.coupons[0].thresholdYuan, '100.00')
+  assert.equal(okRes.coupons[0].thresholdLabel, '满 100.00 元可用')
+  assert.equal(okRes.coupons[0].remainingQty, 380)
+  assert.equal(okRes.coupons[1].thresholdYuan, '0.00')
+  assert.equal(okRes.coupons[1].thresholdLabel, '无门槛')
+  assert.equal(okRes.coupons[1].totalQtyLabel, '不限量')
+  assert.equal(okRes.coupons[1].remainingQty, null)
+
+  // 严禁包含任何隐私字段
+  const couponsSerialized = JSON.stringify(okRes.coupons)
+  for (const forbidden of ['SECRET_OPENID', 'SECRET_UNIONID', '13800138000', 'openid', 'unionid']) {
+    assert.equal(couponsSerialized.includes(forbidden), false, `coupons must not contain ${forbidden}`)
+  }
+
+  // 筛选 status=on
+  const onRes = JSON.parse(await registry.execute('get_mp_coupons', { status: 'on' }, devUser))
+  assert.equal(onRes.coupons.length, 1)
+  assert.equal(onRes.coupons[0].name, '新人 20 元券')
+
+  // 2. 无 marketing 权限严格 403（即使显式开启 aiAssistant: true 的 staff 也不放行）
+  const staffWithAi = {
+    id: 'staff-ai-1',
+    role: 'staff',
+    status: 'active',
+    permissions: { aiAssistant: true, modules: {}, mpConsole: { marketing: false } },
+  }
+  const denyRes = JSON.parse(await registry.execute('get_mp_coupons', {}, staffWithAi))
+  assert.equal(denyRes.ok, false)
+  assert.equal(denyRes.status, 403)
+  assert.equal(denyRes.error, '当前账号未获授权查看小程序营销/优惠券数据')
+
+  // 3. CloudBase 未配置兜底
+  const unconfRegistry = createAiToolRegistry({
+    getOnlineCatalogPublisher: async () => {
+      throw new Error('TCB_ENV_ID 未配置')
+    },
+  })
+  const unconfRes = JSON.parse(await unconfRegistry.execute('get_mp_coupons', {}, devUser))
+  assert.equal(unconfRes.ok, false)
+  assert.equal(unconfRes.status, 503)
+  assert.match(unconfRes.error, /尚未完成配置/)
+
+  // 4. system prompt 包含必须调用 get_mp_coupons 约束
+  const seenPrompts = []
+  const router = createAiAssistantRouter({
+    getConfig: () => ({
+      apiKey: 'sk-test-key',
+      configured: true,
+      enabled: true,
+      allowBoundManager: false,
+      baseUrl: 'https://api.deepseek.test',
+      model: 'deepseek-chat',
+      visionModel: 'deepseek-flash',
+      dailyLimit: 30,
+      singleTimeoutMs: 5000,
+      totalTimeoutMs: 10000,
+      maxTokens: 4096,
+    }),
+    toolRegistry: registry,
+    emitAudit: () => {},
+    fetchImpl: async (_url, init) => {
+      const payload = JSON.parse(init.body)
+      seenPrompts.push(payload.messages[0].content)
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: '已查询到优惠券规则。' } }],
+      }), { status: 200 })
+    },
+  })
+  await withServer(router, () => devUser, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messages: [{ role: 'user', content: '小程序有哪些优惠券？' }] }),
+    })
+    assert.equal(res.status, 200)
+    assert.match(seenPrompts[0], /必须先调用 get_mp_coupons/)
+    assert.match(seenPrompts[0], /小程序优惠券=已开通/)
   })
 })

@@ -28,11 +28,22 @@ import {
   canUseAiPayrollTool,
   hasInventoryTransferAll,
   hasModuleAccess,
+  hasMpConsoleAccess,
   hasReportAllStores,
   isSuperUser,
 } from '../shared/accountPermissions.js'
+import { getOnlineCatalogPublisher as defaultGetOnlineCatalogPublisher } from './online-catalog-publisher.js'
+import { serializeCouponTemplate } from './mini-program-coupons.js'
 import { createAiExportStore } from './ai-export.js'
 import { FIXED_STORES, fixedStoreName } from '../shared/storeDirectory.js'
+
+const MP_COUPON_TIMEOUT_MS = 8000
+const MP_COUPON_EXCLUDED_CATEGORIES = Object.freeze(['酒水', '12样商店'])
+const MP_COUPON_EXCLUDE_RULES = Object.freeze([
+  '赠品不计入优惠券门槛金额',
+  '第三方商品（酒水/12样商店）暂不支持使用优惠券',
+  '甜意卡在线结算订单不能使用优惠券',
+])
 
 const MAX_TOOL_OUTPUT_CHARS = 16000
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
@@ -474,6 +485,29 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'get_mp_coupons',
+      description: '查询小程序优惠券模板列表、种类、面额、使用门槛、有效期、发放/剩余数量、启用状态以及权威适用/排除规则（如酒水、12样商店、赠品、甜意卡订单）。仅返回脱敏模板元数据，不含任何顾客个人信息。权限由服务端实时校验，请直接调用。',
+      parameters: {
+        type: 'object',
+        properties: {
+          status: {
+            type: 'string',
+            enum: ['all', 'on', 'off'],
+            description: '可选，按启用状态筛选：all（默认全部）、on（仅启用中）、off（仅已停用）。',
+          },
+          source: {
+            type: 'string',
+            enum: ['all', 'newcomer', 'campaign', 'repurchase', 'share', 'manual', 'repurchase-code'],
+            description: '可选，按券来源筛选：all（默认全部）、newcomer（新人券）、campaign（活动券）、repurchase（首单复购券）、share（分享券）、manual（后台手动发放）、repurchase-code（复购码券）。',
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
 ])
 
 export function createAiToolRegistry({
@@ -492,6 +526,7 @@ export function createAiToolRegistry({
   summarizePendingStoreServices = defaultSummarizePendingStoreServices,
   buildAssetCenterSummarySafe = defaultBuildAssetCenterSummarySafe,
   loadArchiveCardsByIds = defaultLoadArchiveCardsByIds,
+  getOnlineCatalogPublisher = defaultGetOnlineCatalogPublisher,
   exportStore = null,
   getShanghaiNow = defaultGetShanghaiNow,
   db = prisma,
@@ -1546,6 +1581,112 @@ export function createAiToolRegistry({
         message: '文件已生成，系统会自动在回答下方附带可预览与下载的文件卡片。',
         ...(createdFiles.length === 1 ? { file: createdFiles[0] } : {}),
         files: createdFiles,
+      }
+    },
+
+    async get_mp_coupons(user, args = {}) {
+      if (!hasMpConsoleAccess(user, 'marketing')) {
+        return { ok: false, status: 403, error: '当前账号未获授权查看小程序营销/优惠券数据' }
+      }
+      const statusFilter = ['all', 'on', 'off'].includes(String(args.status || 'all'))
+        ? String(args.status || 'all')
+        : 'all'
+      const sourceFilter = ['all', 'newcomer', 'campaign', 'repurchase', 'share', 'manual', 'repurchase-code'].includes(String(args.source || 'all'))
+        ? String(args.source || 'all')
+        : 'all'
+
+      let timeoutId = null
+      let rawRows = []
+      try {
+        rawRows = await Promise.race([
+          (async () => {
+            const publisher = await getOnlineCatalogPublisher()
+            const rows = await publisher.listCouponTemplates()
+            return Array.isArray(rows) ? rows : []
+          })(),
+          new Promise((_, reject) => {
+            timeoutId = setTimeout(() => {
+              const err = new Error('查询小程序优惠券超时，请稍后重试')
+              err.status = 504
+              reject(err)
+            }, MP_COUPON_TIMEOUT_MS)
+          }),
+        ])
+      } catch (err) {
+        const status = Number(err?.status || err?.statusCode || 503)
+        if (status === 504) {
+          return { ok: false, status: 504, error: '查询小程序优惠券超时（超过 8 秒），请稍后重试' }
+        }
+        const msg = String(err?.message || '')
+        if (/TCB_|CloudBase|未配置|初始化/.test(msg)) {
+          return { ok: false, status: 503, error: '小程序云开发尚未完成配置，暂无法读取优惠券模板' }
+        }
+        return { ok: false, status: 503, error: '暂无法读取小程序优惠券模板，请稍后重试' }
+      } finally {
+        if (timeoutId !== null) clearTimeout(timeoutId)
+      }
+
+      const normalized = rawRows
+        .map((doc) => serializeCouponTemplate(doc))
+        .filter(Boolean)
+
+      const bySource = {}
+      let enabledCount = 0
+      let disabledCount = 0
+      for (const item of normalized) {
+        if (item.status === 'on') enabledCount += 1
+        else disabledCount += 1
+        const label = item.sourceLabel || item.source || '其他'
+        bySource[label] = (bySource[label] || 0) + 1
+      }
+
+      const filtered = normalized.filter((item) => {
+        if (statusFilter !== 'all' && item.status !== statusFilter) return false
+        if (sourceFilter !== 'all' && item.source !== sourceFilter) return false
+        return true
+      })
+
+      const coupons = filtered.map((item) => {
+        const remainingQty = item.totalQty === null ? null : Math.max(0, item.totalQty - item.issuedQty)
+        return {
+          name: item.name,
+          source: item.source,
+          sourceLabel: item.sourceLabel,
+          status: item.status,
+          statusLabel: item.status === 'on' ? '启用中' : '已停用',
+          faceYuan: centsToYuanText(item.faceCent),
+          thresholdYuan: centsToYuanText(item.thresholdCent),
+          thresholdLabel: item.thresholdCent > 0 ? `满 ${centsToYuanText(item.thresholdCent)} 元可用` : '无门槛',
+          validType: item.validType,
+          validDays: item.validDays,
+          totalQty: item.totalQty,
+          totalQtyLabel: item.totalQty === null ? '不限量' : `${item.totalQty} 张`,
+          issuedQty: item.issuedQty,
+          remainingQty,
+          perUserLimit: item.perUserLimit,
+          remark: item.remark,
+        }
+      })
+
+      return {
+        ok: true,
+        sourceAuthority: 'CloudBase coupon_templates（实时只读，不含领取明细与顾客隐私）',
+        unit: '元（yuan）',
+        privacyNotice: '仅返回优惠券模板元数据与权威排除规则，不含 openid、unionid、手机号或明细订单',
+        filters: { status: statusFilter, source: sourceFilter },
+        summary: {
+          total: normalized.length,
+          enabled: enabledCount,
+          disabled: disabledCount,
+          matched: coupons.length,
+          bySource,
+        },
+        rules: {
+          excludedCategories: [...MP_COUPON_EXCLUDED_CATEGORIES],
+          excludeRules: [...MP_COUPON_EXCLUDE_RULES],
+          note: '排除规则由小程序云函数服务端统一校验，适用于全部券模板；已发出的券在领取时已快照面额/门槛/有效期。',
+        },
+        coupons,
       }
     },
   }

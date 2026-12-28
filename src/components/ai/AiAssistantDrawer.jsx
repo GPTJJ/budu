@@ -167,6 +167,7 @@ const TOOL_LABELS = {
   get_schedule_shifts: '门店排班与值班',
   get_staff_payroll_and_roi: '员工薪酬与人效',
   get_miniprogram_overview_and_orders: '小程序成交与商品',
+  get_mp_coupons: '小程序优惠券',
   get_sweet_card_and_service_queue: '甜意卡与邮寄开票',
   get_archive_assets_summary: 'budu 档案馆摘要',
   get_store_transfers: '门店调拨记录',
