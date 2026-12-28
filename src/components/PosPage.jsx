@@ -1121,9 +1121,9 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
         </aside>}
 
         <main data-testid="pos-catalog-panel" className="flex min-h-0 min-w-0 flex-1 flex-col bg-canvas">
-          <div className={`flex shrink-0 border-b border-slate-200/70 bg-surface ${isDesktop ? 'items-center px-3.5 py-2.5' : 'items-center px-3 py-2.5'}`}>
-            <div className={`no-scrollbar ${isDesktop ? 'grid grid-cols-5' : 'flex overflow-x-auto'} min-w-0 flex-1 gap-2`} aria-label="商品分类" data-swipe-back-ignore="true">
-              {categories.map((item) => <button key={item} onClick={() => setCategory(item)} title={item} className={`${isDesktop ? 'min-h-10 min-w-0 overflow-hidden rounded-full px-3 text-[13px]' : `min-h-10 shrink-0 whitespace-nowrap ${isIpad ? 'rounded-full px-4 text-[13px]' : 'rounded-full px-4 text-[13px]'}`} border font-semibold active:scale-[0.98] ${category === item ? 'border-budu-500 bg-budu-500 text-white shadow-sm' : 'border-slate-200/80 bg-canvas text-ink-secondary hover:border-slate-300 hover:text-ink'}`}><span className={isDesktop ? 'block truncate' : undefined}>{item}</span></button>)}
+          <div className={`flex shrink-0 border-b border-slate-200/70 bg-surface ${isDesktop ? 'items-center px-3.5 py-2.5' : 'items-center px-2.5 py-2'}`}>
+            <div className={`no-scrollbar ${isDesktop ? 'grid grid-cols-5 gap-2' : 'grid grid-flow-col grid-rows-2 auto-cols-max gap-1.5 overflow-x-auto'} min-w-0 flex-1`} aria-label="商品分类" data-swipe-back-ignore="true">
+              {categories.map((item) => <button key={item} onClick={() => setCategory(item)} title={item} className={`${isDesktop ? 'min-h-10 min-w-0 overflow-hidden rounded-full px-3 text-[13px]' : `shrink-0 whitespace-nowrap rounded-full ${isIpad ? 'min-h-9 px-3.5 text-[13px]' : 'min-h-8 px-3 py-1 text-[12px] leading-tight'}`} border font-semibold active:scale-[0.98] ${category === item ? 'border-budu-500 bg-budu-500 text-white shadow-sm' : 'border-slate-200/80 bg-canvas text-ink-secondary hover:border-slate-300 hover:text-ink'}`}><span className={isDesktop ? 'block truncate' : undefined}>{item}</span></button>)}
             </div>
             {isDesktop && <span className="ml-3 shrink-0 text-xs font-semibold tabular-nums text-ink-tertiary">{catalogItems.length} 项{catalogItems.length === visibleProducts.length ? '' : ` · ${visibleProducts.length} 个 SKU`}</span>}
           </div>
