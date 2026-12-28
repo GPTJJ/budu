@@ -3250,3 +3250,35 @@ model DailyCashCountAudit {
   @@index([cashCountId, createdAt])
   @@map("daily_cash_count_audits")
 }
+
+// ================= 柚白 AI 可控写入待确认提案（AiActionProposal） =================
+
+model AiActionProposal {
+  id               String    @id
+  actionType       String    @map("action_type") // daily_inventory_count | daily_cash_count
+  status           String    @default("PENDING") // PENDING | EXECUTING | CONFIRMED | CANCELLED | EXPIRED | FAILED | CONFLICTED
+  userId           String    @map("user_id")
+  username         String    @default("")
+  userRole         String    @default("") @map("user_role")
+  storeKey         String    @map("store_key")
+  storeName        String    @default("") @map("store_name")
+  businessDate     DateTime  @map("business_date") @db.Date
+  idempotencyKey   String?   @unique @map("idempotency_key")
+  baseVersion      Int?      @map("base_version")
+  baseSnapshotJson Json?     @map("base_snapshot_json")
+  payloadJson      Json      @map("payload_json")
+  previewJson      Json      @map("preview_json")
+  resultJson       Json?     @map("result_json")
+  errorCode        String    @default("") @map("error_code")
+  errorMessage     String    @default("") @map("error_message")
+  source           String    @default("youbai")
+  expiresAt        DateTime  @map("expires_at")
+  confirmedAt      DateTime? @map("confirmed_at")
+  cancelledAt      DateTime? @map("cancelled_at")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  @@index([userId, status, expiresAt])
+  @@index([storeKey, businessDate, actionType])
+  @@map("ai_action_proposals")
+}

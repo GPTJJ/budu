@@ -31,6 +31,7 @@ import { api } from '../../utils/api'
 import { compressImageToDataUrl, createWavRecorder, isAudioRecordingSupported } from '../../utils/aiMedia'
 import { downloadFile } from '../../utils/downloadFile'
 import { usePrivacyMode } from '../../visibility'
+import AiActionProposalCard from './AiActionProposalCard'
 
 const CLIENT_TIMEOUT_MS = 55000
 const TRANSCRIBE_TIMEOUT_MS = 25000
@@ -172,6 +173,8 @@ const TOOL_LABELS = {
   get_archive_assets_summary: 'budu 档案馆摘要',
   get_store_transfers: '门店调拨记录',
   generate_export_file: '生成导出文件',
+  propose_daily_inventory_count: '生成盘点确认卡',
+  propose_daily_cash_count: '生成现金盘点确认卡',
 }
 
 function toExportApiPath(rawPath) {
@@ -927,6 +930,7 @@ export default function AiAssistantDrawer({
   ]
   const { effectivePrivacy } = usePrivacyMode()
   const [messages, setMessages] = useState([])
+  const [pendingProposals, setPendingProposals] = useState([])
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -1068,6 +1072,40 @@ export default function AiAssistantDrawer({
   }, [input])
 
   useEffect(() => () => abortInFlight(), [])
+
+  // 跨刷新/重开抽屉自动恢复本人未过期的待确认提案卡
+  useEffect(() => {
+    if (!open || !allowed || !serviceEnabled) return undefined
+    let cancelled = false
+    api('/v2/ai/actions?status=PENDING')
+      .then((res) => {
+        if (cancelled) return
+        const rows = Array.isArray(res?.proposals) ? res.proposals : []
+        setPendingProposals(rows)
+      })
+      .catch(() => {
+        /* 静默失败：不影响正常对话查询 */
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [open, allowed, serviceEnabled])
+
+  const handleProposalStatusChange = (updatedProposal) => {
+    if (!updatedProposal?.id) return
+    setPendingProposals((prev) => prev
+      .map((item) => (item.id === updatedProposal.id ? updatedProposal : item))
+      .filter((item) => item.status === 'PENDING' || item.id === updatedProposal.id))
+    setMessages((prev) => prev.map((msg) => {
+      if (!Array.isArray(msg.actionProposals) || msg.actionProposals.length === 0) return msg
+      const hasMatch = msg.actionProposals.some((p) => p.id === updatedProposal.id)
+      if (!hasMatch) return msg
+      return {
+        ...msg,
+        actionProposals: msg.actionProposals.map((p) => (p.id === updatedProposal.id ? updatedProposal : p)),
+      }
+    }))
+  }
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' })
@@ -1334,6 +1372,7 @@ export default function AiAssistantDrawer({
           toolsUsed: Array.isArray(data?.toolsUsed) ? data.toolsUsed : [],
           archiveCards: Array.isArray(data?.archiveCards) ? data.archiveCards : [],
           generatedFiles: Array.isArray(data?.generatedFiles) ? data.generatedFiles : [],
+          actionProposals: Array.isArray(data?.actionProposals) ? data.actionProposals : [],
         },
       ])
     } catch (err) {
@@ -1371,6 +1410,11 @@ export default function AiAssistantDrawer({
       void sendMessage()
     }
   }
+
+  const msgProposalIds = new Set(
+    messages.flatMap((m) => (Array.isArray(m.actionProposals) ? m.actionProposals.map((p) => p?.id).filter(Boolean) : [])),
+  )
+  const recoveredPendingProposals = pendingProposals.filter((p) => p?.id && !msgProposalIds.has(p.id))
 
   if (!rendered) return null
 
@@ -1496,12 +1540,31 @@ export default function AiAssistantDrawer({
                 当前服务端尚未开启或完成配置，请稍后再试。
               </p>
             </div>
-          ) : messages.length === 0 ? (
+          ) : (
+            <>
+              {recoveredPendingProposals.length > 0 && (
+                <div
+                  data-testid="ai-recovered-proposals"
+                  className="flex flex-col gap-2 rounded-2xl border border-amber-200/90 bg-amber-50/90 p-2.5"
+                >
+                  <p className="px-0.5 text-[11px] font-semibold text-amber-900">
+                    待确认录入（{recoveredPendingProposals.filter((p) => p.status === 'PENDING').length}）
+                  </p>
+                  {recoveredPendingProposals.map((proposal) => (
+                    <AiActionProposalCard
+                      key={proposal.id}
+                      proposal={proposal}
+                      onStatusChange={handleProposalStatusChange}
+                    />
+                  ))}
+                </div>
+              )}
+              {messages.length === 0 ? (
             <div className="flex flex-1 flex-col justify-center gap-4 py-4">
               <div className="text-center">
                 <p className="text-sm font-semibold text-ink">想先看哪项经营数据？</p>
                 <p className="mt-1 text-xs text-ink-tertiary">
-                  所有查询实时走现有只读口径，不会修改任何业务数据。
+                  查询实时走只读口径；盘点与现金录入均需通过确认卡核对点击后才落库。
                 </p>
               </div>
               <div className="flex flex-col gap-2">
@@ -1573,6 +1636,17 @@ export default function AiAssistantDrawer({
                     ))}
                   </div>
                 )}
+                {msg.role === 'assistant' && Array.isArray(msg.actionProposals) && msg.actionProposals.length > 0 && (
+                  <div className="mt-2 flex w-[94%] max-w-full flex-col gap-2">
+                    {msg.actionProposals.map((proposal) => (
+                      <AiActionProposalCard
+                        key={proposal.id}
+                        proposal={proposal}
+                        onStatusChange={handleProposalStatusChange}
+                      />
+                    ))}
+                  </div>
+                )}
                 {msg.role === 'assistant' && Array.isArray(msg.toolsUsed) && msg.toolsUsed.length > 0 && (
                   <div className="mt-1 flex flex-wrap gap-1 px-1">
                     {msg.toolsUsed.map((name) => (
@@ -1587,6 +1661,8 @@ export default function AiAssistantDrawer({
                 )}
               </div>
             ))
+          )}
+            </>
           )}
 
           {loading && (

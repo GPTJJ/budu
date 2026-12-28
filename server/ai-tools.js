@@ -8,7 +8,23 @@ import {
 import {
   buildDailyInventoryOverview as defaultBuildDailyInventoryOverview,
   getShanghaiNow as defaultGetShanghaiNow,
+  accessibleDailyInventoryStoresFor as defaultAccessibleDailyInventoryStoresFor,
+  listDailyInventoryOperatingStores as defaultListDailyInventoryOperatingStores,
+  loadEnabledDailyInventoryStoreItems as defaultLoadEnabledDailyInventoryStoreItems,
+  evaluateDailyInventorySheetPermissions as defaultEvaluateDailyInventorySheetPermissions,
+  evaluateDailyCashPermissions as defaultEvaluateDailyCashPermissions,
+  parseDailyInventoryDateStr as defaultParseDailyInventoryDateStr,
+  formatDailyDateOnly,
+  normalizeDailyInventoryUnit,
+  normalizeCashBreakdown,
+  CASH_DENOMINATIONS,
+  levelLabel,
 } from './daily-inventory.js'
+import { STORE_EARLIEST_TIMES } from './daily-inventory-seed.js'
+import {
+  ACTION_TYPES,
+  serializeActionProposalForClient,
+} from './ai-actions.js'
 import { listApprovalRequests as defaultListApprovalRequests } from './approvals.js'
 import { listStockAlerts as defaultListStockAlerts, summarizePendingStoreServices as defaultSummarizePendingStoreServices } from './v2.js'
 import { listScheduleShifts as defaultListScheduleShifts } from './schedule.js'
@@ -588,7 +604,263 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'propose_daily_inventory_count',
+      description: '为「每日盘点」生成待确认提案卡（绝不直接写入数据库！）。当用户要求录入、修改或提交某门店某日的每日盘点品项数量/三档水位时调用。系统会自动做门店权限校验、启用品项匹配、跨分类重名消歧与整数/三档严格校验；若存在任何重名歧义、未启用、未匹配或非法值（如小数），工具会返回 needsClarification 与候选列表，你必须先向用户反问确认，严禁猜测。生成提案卡后，必须提示用户在下方卡片核对并点击「确认录入」才会落库，严禁声称已保存或已提交。',
+      parameters: {
+        type: 'object',
+        properties: {
+          storeName: {
+            type: 'string',
+            description: '门店名称或 key（例如：通盈、北京官舍店、guanshe）。',
+          },
+          date: {
+            type: 'string',
+            description: '可选，盘点日期 YYYY-MM-DD，默认当前北京时间今日，不可为未来日期。',
+          },
+          mode: {
+            type: 'string',
+            enum: ['draft', 'submit', 'revise'],
+            description: '可选，默认规则：部分报数默认 draft（卡片可切 submit），当日已提交单固定走当日修改 submit，历史日期固定走管理员修正 revise。',
+          },
+          items: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 100,
+            description: '待录入的盘点品项列表。',
+            items: {
+              type: 'object',
+              properties: {
+                itemName: {
+                  type: 'string',
+                  description: '用户报出的品项名称（如 No.1树莓、手提袋、柚子生巧）。',
+                },
+                categoryHint: {
+                  type: 'string',
+                  description: '可选，分类名称或 code（用于消除跨分类重名歧义，如「礼盒-成品」「物料」「生巧」「生巧试吃」）。',
+                },
+                value: {
+                  description: '盘点值：整数品项必须传非负整数（0–999999，禁止小数）；三档品项传 0/1/2 或「缺货」「偏低」「充足」。',
+                },
+                note: {
+                  type: 'string',
+                  description: '可选，备注（最多 200 字）。',
+                },
+              },
+              required: ['itemName', 'value'],
+              additionalProperties: false,
+            },
+          },
+          reason: {
+            type: 'string',
+            description: '可选，提前提交或隔天管理员修正原因。',
+          },
+        },
+        required: ['items'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'propose_daily_cash_count',
+      description: '为「每日盘点 · 现金盘点」生成待确认提案卡（绝不直接写入数据库！）。仅支持按 100/50/20/10/5/1 元六档人民币面额张数录入早班开档（opening）、晚班闭店（closing）或管理员修正（revise）。如果用户只报了总金额而完全没报面额张数，工具会返回 NEEDS_BREAKDOWN 强制反问明细，严禁 AI 猜测拆分；如果用户只报了部分面额，未提及面额会在确认卡显式补 0 供核对。生成提案卡后，必须提示用户在下方卡片核对并点击「确认录入」才会落库，严禁声称已录入。',
+      parameters: {
+        type: 'object',
+        properties: {
+          storeName: {
+            type: 'string',
+            description: '门店名称或 key（例如：通盈、北京官舍店、guanshe）。',
+          },
+          date: {
+            type: 'string',
+            description: '可选，现金盘点日期 YYYY-MM-DD，默认当前北京时间今日，不可为未来日期。',
+          },
+          shift: {
+            type: 'string',
+            enum: ['opening', 'closing', 'revise'],
+            description: '班次类型：opening（早班开档）、closing（晚班闭店）、revise（管理员修正）。',
+          },
+          breakdown: {
+            type: 'object',
+            description: '面额张数映射，键仅支持 "100"、"50"、"20"、"10"、"5"、"1"，值为 0–9999 非负整数。只填用户明确报出的面额，未报出的不要编造（服务端会显式补 0 并在卡片高亮）。若用户完全未报面额，请传空对象 {} 并填写 reportedTotalYuan。',
+            additionalProperties: { type: 'integer', minimum: 0, maximum: 9999 },
+          },
+          reportedTotalYuan: {
+            type: 'number',
+            description: '可选，用户口头报出的总金额（元），仅用于检测是否缺少面额或与面额汇总核对不一致。',
+          },
+          diffReason: {
+            type: 'string',
+            description: '可选，当晚班与早班存在差额时的差额说明（如 当日现金收款）。',
+          },
+          reason: {
+            type: 'string',
+            description: '可选，编辑备注或管理员隔天修正原因。',
+          },
+        },
+        required: ['shift'],
+        additionalProperties: false,
+      },
+    },
+  },
 ])
+
+function normalizeInventoryMatchToken(raw) {
+  return String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s\u3000]+/g, '')
+    .replace(/[（）()]/g, (ch) => (ch === '（' ? '(' : ch === '）' ? ')' : ch))
+    .replace(/[—–−－]/g, '-')
+    .replace(/ｎｏ\./gi, 'no.')
+}
+
+function parseInventoryLevelInput(raw) {
+  if (typeof raw === 'number') {
+    if (Number.isInteger(raw) && [0, 1, 2].includes(raw)) return { ok: true, value: raw }
+    return { ok: false, error: '三档品项仅支持 0（缺货）/ 1（偏低）/ 2（充足）' }
+  }
+  const s = String(raw ?? '').trim()
+  if (!s) return { ok: false, error: '盘点值不能为空' }
+  if (/^[012]$/.test(s)) return { ok: true, value: Number(s) }
+  if (/^-?\d+(\.\d+)?$/.test(s)) {
+    return { ok: false, error: '三档品项不按数量录入，仅支持 0（缺货）/ 1（偏低）/ 2（充足）' }
+  }
+  if (/^(缺货|无货|没了|没有了|断货|空|零)$/.test(s)) return { ok: true, value: 0 }
+  if (/^(偏低|偏低需补|少|不多|快没了|快完了|需补|要补|少量|紧张)$/.test(s)) return { ok: true, value: 1 }
+  if (/^(充足|够|足够|有货|很多|多|正常|满)$/.test(s)) return { ok: true, value: 2 }
+  return { ok: false, error: '三档品项仅支持「充足」(2) /「偏低」(1) /「缺货」(0)' }
+}
+
+function parseInventoryIntegerInput(raw) {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return { ok: false, error: '数量必须是有效数字' }
+    if (!Number.isInteger(raw)) return { ok: false, error: '每日盘点数量仅支持非负整数，不支持小数' }
+    if (raw < 0 || raw > 999999) return { ok: false, error: '数量必须为 0–999999 的非负整数' }
+    return { ok: true, value: raw }
+  }
+  const s = String(raw ?? '').trim()
+  if (!s) return { ok: false, error: '盘点值不能为空' }
+  if (/^(缺货|无货|偏低|充足|够|有货)/.test(s)) {
+    return { ok: false, error: '该品项按整数录入，请输入 0–999999 的非负整数' }
+  }
+  // 去掉常见末尾量词（仅限安全匹配，绝不改动数字本身）
+  const cleaned = s.replace(/(箱|盒|个|盆|瓶|套|罐|包|张|袋|根)$/, '').trim()
+  if (!/^-?\d+(\.\d+)?$/.test(cleaned)) {
+    return { ok: false, error: '数量必须是 0–999999 的非负整数' }
+  }
+  if (cleaned.startsWith('-')) return { ok: false, error: '数量不能为负数' }
+  if (cleaned.includes('.')) return { ok: false, error: '每日盘点数量仅支持非负整数，不支持小数（例如太妃糖整箱 2500g 以上计 1 箱）' }
+  const n = Number(cleaned)
+  if (!Number.isInteger(n) || n < 0 || n > 999999) {
+    return { ok: false, error: '数量必须为 0–999999 的非负整数' }
+  }
+  return { ok: true, value: n }
+}
+
+function formatInventoryDisplayValue(item, intValue, levelValue) {
+  if (item.inputType === 'level') {
+    return levelValue === null || levelValue === undefined ? '未填' : levelLabel(levelValue)
+  }
+  if (intValue === null || intValue === undefined) return '未填'
+  const unit = normalizeDailyInventoryUnit(item?.category?.code, item.unit)
+  return `${intValue}${unit}`
+}
+
+function computeInventoryAlertSeverity(item, intValue, levelValue) {
+  if (item.inputType === 'level') {
+    if (levelValue === 0) return 'out'
+    if (levelValue === 1) return 'low'
+    return ''
+  }
+  if (intValue === null || intValue === undefined) return ''
+  if (intValue === 0) return 'out'
+  if (intValue <= (item.lowThreshold ?? 0)) return 'low'
+  return ''
+}
+
+function formatYuanFromCents(cents) {
+  if (cents === null || cents === undefined) return '未填'
+  const abs = Math.abs(cents) / 100
+  const numStr = Number.isInteger(abs)
+    ? abs.toLocaleString('zh-CN')
+    : abs.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  return `${cents < 0 ? '-' : ''}¥${numStr}`
+}
+
+async function resolveDailyInventoryStoreForProposal({
+  user,
+  rawStoreName,
+  accessibleStoresFor,
+  listOperatingStores,
+  db,
+}) {
+  const accessible = await accessibleStoresFor(user, db)
+  if (accessible.length === 0) {
+    return { ok: false, status: 403, error: '当前账号未绑定可操作的门店' }
+  }
+  const clean = String(rawStoreName || '').trim()
+  if (!clean) {
+    if (accessible.length === 1) {
+      return { ok: true, store: accessible[0] }
+    }
+    return {
+      ok: false,
+      needsClarification: true,
+      error: '请先说明要录入哪家门店',
+      storeCandidates: accessible.map((s) => ({ key: s.key, name: s.name })),
+    }
+  }
+
+  const token = normalizeInventoryMatchToken(clean)
+  const exactInAccessible = accessible.filter((s) => (
+    normalizeInventoryMatchToken(s.key) === token
+    || normalizeInventoryMatchToken(s.name) === token
+  ))
+  if (exactInAccessible.length === 1) return { ok: true, store: exactInAccessible[0] }
+
+  const fuzzyInAccessible = accessible.filter((s) => (
+    normalizeInventoryMatchToken(s.name).includes(token)
+    || normalizeInventoryMatchToken(s.key).includes(token)
+    || token.includes(normalizeInventoryMatchToken(s.name))
+  ))
+  if (fuzzyInAccessible.length === 1) return { ok: true, store: fuzzyInAccessible[0] }
+  if (fuzzyInAccessible.length > 1) {
+    return {
+      ok: false,
+      needsClarification: true,
+      error: `门店「${clean}」匹配到多家门店，请确认具体门店`,
+      storeCandidates: fuzzyInAccessible.map((s) => ({ key: s.key, name: s.name })),
+    }
+  }
+
+  // 检查是否命中了无权访问的其他门店 -> 明确返回 403
+  const allStores = await listOperatingStores(db)
+  const hitForbidden = allStores.find((s) => {
+    const k = normalizeInventoryMatchToken(s.key)
+    const n = normalizeInventoryMatchToken(s.name)
+    return k === token || n === token || n.includes(token) || token.includes(n)
+  })
+  if (hitForbidden) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'STORE_FORBIDDEN',
+      error: `无权操作「${hitForbidden.name}」的每日盘点（权限受当前账号门店范围限制）`,
+    }
+  }
+
+  return {
+    ok: false,
+    needsClarification: true,
+    error: `未找到门店「${clean}」，请确认门店名称`,
+    storeCandidates: accessible.map((s) => ({ key: s.key, name: s.name })),
+  }
+}
 
 export function createAiToolRegistry({
   reportQueryService = defaultReportQueryService,
@@ -614,6 +886,13 @@ export function createAiToolRegistry({
   queryInventoryAndCatalogHealth = defaultQueryInventoryAndCatalogHealth,
   querySweetCardDetailsSafe = defaultQuerySweetCardDetailsSafe,
   queryActualAttendanceAggregate = defaultQueryActualAttendanceAggregate,
+  actionStore = null,
+  accessibleDailyInventoryStoresFor = defaultAccessibleDailyInventoryStoresFor,
+  listDailyInventoryOperatingStores = defaultListDailyInventoryOperatingStores,
+  loadEnabledDailyInventoryStoreItems = defaultLoadEnabledDailyInventoryStoreItems,
+  evaluateDailyInventorySheetPermissions = defaultEvaluateDailyInventorySheetPermissions,
+  evaluateDailyCashPermissions = defaultEvaluateDailyCashPermissions,
+  parseDailyInventoryDateStr = defaultParseDailyInventoryDateStr,
   exportStore = null,
   getShanghaiNow = defaultGetShanghaiNow,
   db = prisma,
@@ -2719,6 +2998,639 @@ export function createAiToolRegistry({
         },
         coupons,
         ...(includeReport ? { report, ...(reportError ? { reportError } : {}) } : {}),
+      }
+    },
+
+    async propose_daily_inventory_count(user, args = {}, context = null) {
+      if (!hasModuleAccess(user, MODULE_KEYS.INVENTORY_DAILY_COUNT)) {
+        return { ok: false, status: 403, code: 'MODULE_FORBIDDEN', error: '当前账号无每日盘点权限' }
+      }
+      if (!actionStore) {
+        return { ok: false, status: 503, error: '提案服务尚未就绪' }
+      }
+
+      const storeResolution = await resolveDailyInventoryStoreForProposal({
+        user,
+        rawStoreName: args.storeName,
+        accessibleStoresFor: accessibleDailyInventoryStoresFor,
+        listOperatingStores: listDailyInventoryOperatingStores,
+        db,
+      })
+      if (!storeResolution.ok) return storeResolution
+      const store = storeResolution.store
+      const now = getShanghaiNow()
+      let dateStr
+      let dateObj
+      try {
+        const parsed = parseDailyInventoryDateStr(args.date, now.dateStr)
+        dateStr = parsed.dateStr
+        dateObj = parsed.dateObj
+      } catch (err) {
+        return { ok: false, status: 400, error: err?.message || '日期格式无效（应为 YYYY-MM-DD）' }
+      }
+      if (dateStr > now.dateStr) {
+        return { ok: false, status: 400, code: 'FUTURE_DATE_FORBIDDEN', error: '不可对未来日期进行盘点' }
+      }
+
+      const rawItems = Array.isArray(args.items) ? args.items : []
+      if (rawItems.length === 0) {
+        return { ok: false, status: 400, error: '请至少提供 1 项待录入的盘点品项' }
+      }
+
+      const [enabledItems, existingSheet, prevSheet, storeConfig] = await Promise.all([
+        loadEnabledDailyInventoryStoreItems(store.key, db),
+        db.dailyInventorySheet.findUnique({
+          where: { storeKey_date: { storeKey: store.key, date: dateObj } },
+          include: { records: true },
+        }),
+        db.dailyInventorySheet.findFirst({
+          where: { storeKey: store.key, status: 'submitted', date: { lt: dateObj } },
+          orderBy: { date: 'desc' },
+          include: { records: true },
+        }),
+        db.dailyInventoryStoreConfig.findUnique({ where: { storeKey: store.key } }),
+      ])
+
+      const perms = evaluateDailyInventorySheetPermissions(user, dateStr, existingSheet, now.dateStr)
+      const isHistorical = dateStr < now.dateStr
+      if (isHistorical) {
+        if (!perms.canRevise) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'LOCKED_PAST_DATE',
+            error: perms.lockReason || '隔天盘点已自动锁定，仅管理员或开发者可修正',
+          }
+        }
+      } else if (!perms.canSubmit && !perms.canEdit) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'SUBMIT_FORBIDDEN',
+          error: perms.lockReason || '当前盘点单不可修改',
+        }
+      }
+
+      const resolvedItems = []
+      const ambiguousItems = []
+      const unmatchedItems = []
+      const invalidItems = []
+      const seenItemIds = new Set()
+
+      let allTemplateItemsCache = null
+      const loadAllTemplateItems = async () => {
+        if (allTemplateItemsCache !== null) return allTemplateItemsCache
+        if (db?.dailyInventoryItem?.findMany) {
+          allTemplateItemsCache = await db.dailyInventoryItem.findMany({
+            include: { category: true },
+          })
+        } else {
+          allTemplateItemsCache = []
+        }
+        return allTemplateItemsCache
+      }
+
+      for (const entry of rawItems) {
+        const queryName = String(entry?.itemName || '').trim()
+        const categoryHint = String(entry?.categoryHint || '').trim()
+        const note = String(entry?.note ?? '').trim().slice(0, 200)
+        if (!queryName) continue
+
+        let pool = enabledItems
+        if (categoryHint) {
+          const catToken = normalizeInventoryMatchToken(categoryHint)
+          const exactCat = enabledItems.filter((it) => (
+            normalizeInventoryMatchToken(it.category?.name) === catToken
+            || normalizeInventoryMatchToken(it.category?.code) === catToken
+          ))
+          const narrowed = exactCat.length > 0
+            ? exactCat
+            : enabledItems.filter((it) => normalizeInventoryMatchToken(it.category?.name).includes(catToken))
+          if (narrowed.length > 0) {
+            pool = narrowed
+          } else {
+            unmatchedItems.push({ queryName, categoryHint, reason: `未找到分类「${categoryHint}」` })
+            continue
+          }
+        }
+
+        const qToken = normalizeInventoryMatchToken(queryName)
+        const exactHits = pool.filter((it) => normalizeInventoryMatchToken(it.name) === qToken)
+        let matchedItem = null
+
+        if (exactHits.length === 1) {
+          matchedItem = exactHits[0]
+        } else if (exactHits.length > 1) {
+          // 跨分类重名绝不猜测：必须列候选反问用户指明分类
+          ambiguousItems.push({
+            queryName,
+            reason: '存在跨分类同名品项，请指明所属分类',
+            candidates: exactHits.map((it) => ({
+              categoryName: it.category?.name || '',
+              categoryCode: it.category?.code || '',
+              itemName: it.name,
+              unit: normalizeDailyInventoryUnit(it.category?.code, it.unit),
+              inputType: it.inputType,
+            })),
+          })
+          continue
+        } else {
+          const fuzzyHits = pool.filter((it) => {
+            const itToken = normalizeInventoryMatchToken(it.name)
+            return itToken.includes(qToken) || (qToken.length >= 2 && qToken.includes(itToken))
+          })
+          if (fuzzyHits.length === 1) {
+            matchedItem = fuzzyHits[0]
+          } else if (fuzzyHits.length > 1) {
+            ambiguousItems.push({
+              queryName,
+              reason: `匹配到 ${fuzzyHits.length} 个相近品项，请确认具体哪一项`,
+              candidates: fuzzyHits.slice(0, 8).map((it) => ({
+                categoryName: it.category?.name || '',
+                categoryCode: it.category?.code || '',
+                itemName: it.name,
+                unit: normalizeDailyInventoryUnit(it.category?.code, it.unit),
+                inputType: it.inputType,
+              })),
+            })
+            continue
+          } else {
+            const allTemplates = await loadAllTemplateItems()
+            const disabledHit = allTemplates.find((it) => (
+              normalizeInventoryMatchToken(it.name) === qToken
+              || normalizeInventoryMatchToken(it.name).includes(qToken)
+            ))
+            unmatchedItems.push({
+              queryName,
+              reason: disabledHit
+                ? `「${disabledHit.name}」（${disabledHit.category?.name || ''}）在${store.name}未启用，不能录入`
+                : `在${store.name}启用清单中未找到该品项`,
+            })
+            continue
+          }
+        }
+
+        if (seenItemIds.has(matchedItem.id)) {
+          invalidItems.push({
+            queryName,
+            itemName: matchedItem.name,
+            categoryName: matchedItem.category?.name || '',
+            reason: '同一提案内品项重复，请合并后重试',
+          })
+          continue
+        }
+
+        const parsedVal = matchedItem.inputType === 'level'
+          ? parseInventoryLevelInput(entry.value)
+          : parseInventoryIntegerInput(entry.value)
+
+        if (!parsedVal.ok) {
+          invalidItems.push({
+            queryName,
+            itemName: matchedItem.name,
+            categoryName: matchedItem.category?.name || '',
+            inputType: matchedItem.inputType,
+            unit: normalizeDailyInventoryUnit(matchedItem.category?.code, matchedItem.unit),
+            rawValue: entry.value,
+            reason: parsedVal.error,
+          })
+          continue
+        }
+
+        seenItemIds.add(matchedItem.id)
+        resolvedItems.push({
+          item: matchedItem,
+          intValue: matchedItem.inputType === 'level' ? null : parsedVal.value,
+          levelValue: matchedItem.inputType === 'level' ? parsedVal.value : null,
+          note,
+        })
+      }
+
+      if (ambiguousItems.length > 0 || unmatchedItems.length > 0 || invalidItems.length > 0) {
+        return {
+          ok: false,
+          needsClarification: true,
+          proposalCreated: false,
+          storeName: store.name,
+          date: dateStr,
+          resolvedCount: resolvedItems.length,
+          resolvedItems: resolvedItems.map((r) => ({
+            categoryName: r.item.category?.name || '',
+            itemName: r.item.name,
+            valueText: formatInventoryDisplayValue(r.item, r.intValue, r.levelValue),
+          })),
+          ambiguousItems,
+          unmatchedItems,
+          invalidItems,
+          message: '存在需澄清、未启用或校验未通过的品项，尚未生成确认卡，请向用户说明并确认后再重新发起。',
+        }
+      }
+
+      if (resolvedItems.length === 0) {
+        return { ok: false, status: 400, error: '未解析出有效盘点品项' }
+      }
+
+      const existingRecMap = new Map((existingSheet?.records || []).map((r) => [r.itemId, r]))
+      const prevRecMap = new Map((prevSheet?.records || []).map((r) => [r.itemId, r]))
+
+      const totalEnabledCount = enabledItems.length
+      const projectedFilledIds = new Set()
+      for (const it of enabledItems) {
+        const rec = existingRecMap.get(it.id)
+        if (rec && (it.inputType === 'level' ? rec.levelValue !== null && rec.levelValue !== undefined : rec.intValue !== null && rec.intValue !== undefined)) {
+          projectedFilledIds.add(it.id)
+        }
+      }
+      for (const r of resolvedItems) projectedFilledIds.add(r.item.id)
+      const projectedFilledCount = projectedFilledIds.size
+      const unfilledCount = Math.max(0, totalEnabledCount - projectedFilledCount)
+
+      const wasSubmitted = existingSheet?.status === 'submitted'
+      const earliestTime = storeConfig?.earliestTime || STORE_EARLIEST_TIMES[store.key] || '21:45'
+      const requiresEarlyConfirm = !isHistorical && dateStr === now.dateStr && now.timeStr < earliestTime
+
+      let defaultMode = 'draft'
+      let allowModeSwitch = true
+      if (isHistorical) {
+        defaultMode = 'revise'
+        allowModeSwitch = false
+      } else if (wasSubmitted) {
+        defaultMode = 'submit'
+        allowModeSwitch = false
+      } else {
+        // 已拍板决策 2：部分报数默认 draft，全量覆盖时可按 args.mode 或默认 submit
+        const isPartial = unfilledCount > 0
+        if (isPartial) {
+          defaultMode = args.mode === 'submit' ? 'submit' : 'draft'
+        } else {
+          defaultMode = args.mode === 'draft' ? 'draft' : 'submit'
+        }
+        allowModeSwitch = true
+      }
+
+      const warnings = []
+      if (isHistorical) {
+        warnings.push('历史日期已锁定，确认时需填写不少于 2 字的修正原因（仅管理员/开发者可操作）。')
+      } else if (wasSubmitted) {
+        warnings.push(`当日盘点已由 ${existingSheet.counterName || '他人'} 提交，确认将执行当日修改并覆盖所列 ${resolvedItems.length} 项（其余未提及品项保持不变）。`)
+      }
+      if (unfilledCount > 0 && !isHistorical) {
+        warnings.push(`本次更新 ${resolvedItems.length} 项，整单尚有 ${unfilledCount} 项未填。`)
+      }
+      if (requiresEarlyConfirm) {
+        warnings.push(`当前时间 ${now.timeStr} 早于本店规定盘点时间 ${earliestTime}，若直接提交需勾选确认提前提交。`)
+      }
+
+      const previewItems = resolvedItems.map((r) => {
+        const it = r.item
+        const oldRec = existingRecMap.get(it.id) || null
+        const prevRec = prevRecMap.get(it.id) || null
+        const oldValue = it.inputType === 'level' ? (oldRec?.levelValue ?? null) : (oldRec?.intValue ?? null)
+        const newValue = it.inputType === 'level' ? r.levelValue : r.intValue
+        const prevValue = it.inputType === 'level' ? (prevRec?.levelValue ?? null) : (prevRec?.intValue ?? null)
+        return {
+          itemId: it.id,
+          categoryName: it.category?.name || '',
+          itemName: it.name,
+          unit: normalizeDailyInventoryUnit(it.category?.code, it.unit),
+          inputType: it.inputType,
+          oldValue,
+          oldText: formatInventoryDisplayValue(it, oldRec?.intValue ?? null, oldRec?.levelValue ?? null),
+          newValue,
+          newText: formatInventoryDisplayValue(it, r.intValue, r.levelValue),
+          changed: oldValue !== newValue,
+          prevText: prevRec ? formatInventoryDisplayValue(it, prevRec.intValue ?? null, prevRec.levelValue ?? null) : '',
+          alertSeverity: computeInventoryAlertSeverity(it, r.intValue, r.levelValue),
+          note: r.note,
+        }
+      })
+
+      const payloadJson = {
+        storeKey: store.key,
+        dateStr,
+        defaultMode,
+        allowModeSwitch,
+        records: resolvedItems.map((r) => ({
+          itemId: r.item.id,
+          intValue: r.intValue,
+          levelValue: r.levelValue,
+          note: r.note,
+        })),
+        reason: String(args.reason || '').trim().slice(0, 200),
+      }
+
+      const previewJson = {
+        title: isHistorical ? '每日盘点 · 管理员修正' : (wasSubmitted ? '每日盘点 · 当日修改' : '每日盘点录入'),
+        defaultMode,
+        allowModeSwitch,
+        willOverwriteSubmitted: wasSubmitted,
+        isHistorical,
+        requiresReviseReason: isHistorical,
+        earliestTime,
+        currentTime: now.timeStr,
+        requiresEarlyConfirm,
+        totalEnabledCount,
+        updateCount: resolvedItems.length,
+        projectedFilledCount,
+        unfilledCount,
+        warnings,
+        items: previewItems,
+      }
+
+      const proposal = await actionStore.createProposal({
+        actionType: ACTION_TYPES.DAILY_INVENTORY_COUNT,
+        user,
+        storeKey: store.key,
+        storeName: store.name,
+        businessDate: dateStr,
+        baseVersion: existingSheet ? Number(existingSheet.version) || 0 : 0,
+        baseSnapshotJson: {
+          sheetId: existingSheet?.id || null,
+          status: existingSheet?.status || 'none',
+          version: existingSheet ? Number(existingSheet.version) || 0 : 0,
+        },
+        payloadJson,
+        previewJson,
+      })
+
+      const card = serializeActionProposalForClient(proposal)
+      if (context && Array.isArray(context.actionProposals) && card) {
+        context.actionProposals.push(card)
+      }
+
+      return {
+        ok: true,
+        proposalCreated: true,
+        persisted: false,
+        actionId: card.id,
+        storeName: store.name,
+        date: dateStr,
+        defaultMode,
+        updateCount: resolvedItems.length,
+        unfilledCount,
+        willOverwriteSubmitted: wasSubmitted,
+        requiresEarlyConfirm,
+        hint: '仅已生成待确认提案卡，尚未写入数据库。请简洁告知用户核对下方确认卡并点击「确认录入」才会落库，严禁声称已保存或已提交。',
+      }
+    },
+
+    async propose_daily_cash_count(user, args = {}, context = null) {
+      if (!hasModuleAccess(user, MODULE_KEYS.INVENTORY_DAILY_COUNT)) {
+        return { ok: false, status: 403, code: 'MODULE_FORBIDDEN', error: '当前账号无每日盘点权限' }
+      }
+      if (!actionStore) {
+        return { ok: false, status: 503, error: '提案服务尚未就绪' }
+      }
+
+      const shift = args.shift === 'opening' || args.shift === 'closing' || args.shift === 'revise'
+        ? args.shift
+        : ''
+      if (!shift) {
+        return { ok: false, status: 400, error: '请明确现金盘点班次：早班开档（opening）、晚班闭店（closing）或管理员修正（revise）' }
+      }
+
+      const storeResolution = await resolveDailyInventoryStoreForProposal({
+        user,
+        rawStoreName: args.storeName,
+        accessibleStoresFor: accessibleDailyInventoryStoresFor,
+        listOperatingStores: listDailyInventoryOperatingStores,
+        db,
+      })
+      if (!storeResolution.ok) return storeResolution
+      const store = storeResolution.store
+      const now = getShanghaiNow()
+      let dateStr
+      let dateObj
+      try {
+        const parsed = parseDailyInventoryDateStr(args.date, now.dateStr)
+        dateStr = parsed.dateStr
+        dateObj = parsed.dateObj
+      } catch (err) {
+        return { ok: false, status: 400, error: err?.message || '日期格式无效（应为 YYYY-MM-DD）' }
+      }
+      if (dateStr > now.dateStr) {
+        return { ok: false, status: 400, code: 'FUTURE_DATE_FORBIDDEN', error: '不可对未来日期进行现金盘点' }
+      }
+
+      // 严格校验面额键与是否完全未报面额
+      const rawBd = args.breakdown && typeof args.breakdown === 'object' && !Array.isArray(args.breakdown)
+        ? args.breakdown
+        : {}
+      const allowedKeys = new Set(CASH_DENOMINATIONS.map((d) => String(d)))
+      for (const k of Object.keys(rawBd)) {
+        if (!allowedKeys.has(String(k))) {
+          return {
+            ok: false,
+            code: 'INVALID_CASH_BREAKDOWN',
+            needsClarification: true,
+            error: `不支持的现金面额「${k}」，仅支持 100 / 50 / 20 / 10 / 5 / 1 元六档纸币面额`,
+          }
+        }
+      }
+
+      const mentionedSet = new Set()
+      for (const denom of CASH_DENOMINATIONS) {
+        const key = String(denom)
+        const val = Object.prototype.hasOwnProperty.call(rawBd, key) ? rawBd[key] : rawBd[denom]
+        if (val !== undefined && val !== null && val !== '') {
+          mentionedSet.add(key)
+        }
+      }
+
+      // 已拍板决策 3：完全没报面额只报总金额时，强制反问明细，严禁 AI 猜测拆分
+      if (mentionedSet.size === 0) {
+        return {
+          ok: false,
+          code: 'NEEDS_BREAKDOWN',
+          needsClarification: true,
+          proposalCreated: false,
+          storeName: store.name,
+          date: dateStr,
+          shift,
+          error: '现金盘点需要按 100 / 50 / 20 / 10 / 5 / 1 元六档面额张数录入，不能仅按总金额估算拆分。请告知各面额张数（只需报有的面额，未提及面额将在确认卡中补 0 供核对）。',
+        }
+      }
+
+      let parsedBd
+      try {
+        parsedBd = normalizeCashBreakdown(rawBd)
+      } catch (err) {
+        return {
+          ok: false,
+          code: err?.code || 'INVALID_CASH_BREAKDOWN',
+          needsClarification: true,
+          error: err?.message || '现金面额张数格式不正确',
+        }
+      }
+
+      const [existing, prevClosing] = await Promise.all([
+        db.dailyCashCount.findUnique({
+          where: { storeKey_date: { storeKey: store.key, date: dateObj } },
+        }),
+        db.dailyCashCount.findFirst({
+          where: { storeKey: store.key, date: { lt: dateObj }, closingCents: { not: null } },
+          orderBy: { date: 'desc' },
+        }),
+      ])
+
+      const perms = evaluateDailyCashPermissions(user, dateStr, existing, now.dateStr)
+      const isHistorical = dateStr < now.dateStr
+      if (shift === 'revise') {
+        if (!perms.canRevise && !['developer', 'admin'].includes(user?.role)) {
+          return { ok: false, status: 403, code: 'ADMIN_REQUIRED', error: '仅管理员或开发者可执行现金受控修正' }
+        }
+      } else if (isHistorical) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'LOCKED_PAST_DATE',
+          error: perms.lockReason || '隔天已自动锁定，仅管理员或开发者可通过修正模式修改',
+        }
+      } else if (shift === 'opening' && !perms.canEditOpening) {
+        return { ok: false, status: 403, code: 'EDIT_FORBIDDEN', error: perms.openingLockReason || '无权修改早班现金盘点' }
+      } else if (shift === 'closing' && !perms.canEditClosing) {
+        return { ok: false, status: 403, code: 'EDIT_FORBIDDEN', error: perms.closingLockReason || '无权修改晚班现金盘点' }
+      }
+
+      const isOpeningTarget = shift === 'opening' || (shift === 'revise' && (!existing || existing.openingCents !== null) && args.shift === 'revise')
+      const targetShiftLabel = shift === 'opening' ? '早班开档' : (shift === 'closing' ? '晚班闭店' : '管理员修正（早班）')
+      const oldCents = shift === 'closing'
+        ? (existing?.closingCents ?? null)
+        : (existing?.openingCents ?? null)
+      const oldBreakdown = shift === 'closing'
+        ? (existing?.closingBreakdownJson ?? null)
+        : (existing?.openingBreakdownJson ?? null)
+
+      const newCents = parsedBd.cents
+      let expectedDiffCents = null
+      if (shift === 'opening' || (shift === 'revise' && isOpeningTarget)) {
+        if (existing?.closingCents !== null && existing?.closingCents !== undefined) {
+          expectedDiffCents = existing.closingCents - newCents
+        }
+      } else if (shift === 'closing') {
+        if (existing?.openingCents !== null && existing?.openingCents !== undefined) {
+          expectedDiffCents = newCents - existing.openingCents
+        }
+      }
+
+      const warnings = []
+      const willOverwrite = oldCents !== null && oldCents !== undefined
+      if (willOverwrite) {
+        const ownerName = shift === 'closing' ? existing?.closingUserName : existing?.openingUserName
+        warnings.push(`${targetShiftLabel}已由 ${ownerName || '他人'} 提交（原总额 ${formatYuanFromCents(oldCents)}），确认将覆盖该班次记录并保留审计留痕。`)
+      }
+
+      const autoZeroCount = CASH_DENOMINATIONS.filter((d) => !mentionedSet.has(String(d))).length
+      if (autoZeroCount > 0) {
+        warnings.push(`有 ${autoZeroCount} 档未提及面额已显式补 0，请在确认卡逐档核对。`)
+      }
+
+      if (args.reportedTotalYuan !== undefined && args.reportedTotalYuan !== null && Number.isFinite(Number(args.reportedTotalYuan))) {
+        const reportedCents = Math.round(Number(args.reportedTotalYuan) * 100)
+        if (reportedCents !== newCents) {
+          warnings.push(`口报金额 ${formatYuanFromCents(reportedCents)} 与面额点钞汇总 ${formatYuanFromCents(newCents)} 不一致，系统严格以面额汇总为准。`)
+        }
+      }
+
+      const requiresDiffReason = expectedDiffCents !== null && expectedDiffCents !== 0
+      const requiresReviseReason = shift === 'revise'
+      const cleanDiffReason = String(args.diffReason || '').trim().slice(0, 300)
+      if (requiresDiffReason && cleanDiffReason.length < 2) {
+        warnings.push(`晚班与早班存在差额 ${expectedDiffCents > 0 ? '+' : ''}${formatYuanFromCents(expectedDiffCents)}，确认前需填写不少于 2 字的差额原因。`)
+      }
+
+      const denominations = CASH_DENOMINATIONS.map((denom) => {
+        const key = String(denom)
+        const count = parsedBd.breakdown[key] || 0
+        const oldCount = oldBreakdown && typeof oldBreakdown === 'object' ? (Number(oldBreakdown[key]) || 0) : null
+        return {
+          denom,
+          count,
+          oldCount,
+          subtotalYuan: denom * count,
+          mentioned: mentionedSet.has(key),
+        }
+      })
+
+      const payloadJson = shift === 'revise'
+        ? {
+            storeKey: store.key,
+            dateStr,
+            shift: 'revise',
+            openingBreakdown: parsedBd.breakdown,
+            diffReason: cleanDiffReason || undefined,
+            reason: String(args.reason || '').trim().slice(0, 200),
+          }
+        : {
+            storeKey: store.key,
+            dateStr,
+            shift,
+            breakdown: parsedBd.breakdown,
+            diffReason: cleanDiffReason || undefined,
+            reason: String(args.reason || '').trim().slice(0, 200),
+          }
+
+      const previewJson = {
+        title: `现金盘点 · ${targetShiftLabel}`,
+        shift,
+        shiftLabel: targetShiftLabel,
+        willOverwrite,
+        oldCents,
+        oldTotalText: formatYuanFromCents(oldCents),
+        newCents,
+        newTotalText: formatYuanFromCents(newCents),
+        totalCount: parsedBd.totalCount,
+        expectedDiffCents,
+        expectedDiffText: expectedDiffCents === null ? '' : `${expectedDiffCents > 0 ? '+' : ''}${formatYuanFromCents(expectedDiffCents)}`,
+        requiresDiffReason,
+        diffReason: cleanDiffReason,
+        requiresReviseReason,
+        previousClosing: prevClosing
+          ? {
+              date: formatDailyDateOnly(prevClosing.date),
+              closingCents: prevClosing.closingCents,
+              closingText: formatYuanFromCents(prevClosing.closingCents),
+            }
+          : null,
+        denominations,
+        warnings,
+      }
+
+      const proposal = await actionStore.createProposal({
+        actionType: ACTION_TYPES.DAILY_CASH_COUNT,
+        user,
+        storeKey: store.key,
+        storeName: store.name,
+        businessDate: dateStr,
+        baseVersion: existing ? Number(existing.version) || 0 : 0,
+        baseSnapshotJson: {
+          cashCountId: existing?.id || null,
+          version: existing ? Number(existing.version) || 0 : 0,
+          openingCents: existing?.openingCents ?? null,
+          closingCents: existing?.closingCents ?? null,
+        },
+        payloadJson,
+        previewJson,
+      })
+
+      const card = serializeActionProposalForClient(proposal)
+      if (context && Array.isArray(context.actionProposals) && card) {
+        context.actionProposals.push(card)
+      }
+
+      return {
+        ok: true,
+        proposalCreated: true,
+        persisted: false,
+        actionId: card.id,
+        storeName: store.name,
+        date: dateStr,
+        shift,
+        totalYuan: formatYuanFromCents(newCents),
+        autoZeroCount,
+        expectedDiffText: previewJson.expectedDiffText,
+        requiresDiffReason,
+        hint: '仅已生成现金盘点待确认卡，尚未写入数据库。请提醒用户逐档核对（尤其标「补0」的面额）并点击下方「确认录入」才会落库，严禁声称已录入。',
       }
     },
   }

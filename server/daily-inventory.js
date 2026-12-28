@@ -1068,51 +1068,116 @@ dailyInventoryRouter.post('/daily-inventory/copy-previous', wrap(async (req, res
   })
 }))
 
-// ---------------- 4. 保存草稿 ----------------
-dailyInventoryRouter.post('/daily-inventory/draft', wrap(async (req, res) => {
-  if (!dbReady()) throw makeError('数据库未配置', 503)
-  await ensureTemplatesReady()
-  const now = getShanghaiNow()
-  const storeKey = assertStoreAccess(req.user, req.body?.storeKey)
-  const { dateStr, dateObj } = parseDateStr(req.body?.date, now.dateStr)
+export function formatDailyDateOnly(value) {
+  return formatDateOnly(value)
+}
+
+export function parseDailyInventoryDateStr(raw, fallbackDateStr = '') {
+  return parseDateStr(raw, fallbackDateStr)
+}
+
+export function assertDailyInventoryStoreAccess(user, storeKey) {
+  return assertStoreAccess(user, storeKey)
+}
+
+export async function accessibleDailyInventoryStoresFor(user, db = prisma) {
+  return accessibleStoresFor(user, db)
+}
+
+export async function listDailyInventoryOperatingStores(db = prisma) {
+  return listOperatingStores(db)
+}
+
+export function evaluateDailyInventorySheetPermissions(user, dateStr, sheet, todayStr) {
+  return evaluateSheetPermissions(user, dateStr, sheet, todayStr)
+}
+
+export function evaluateDailyCashPermissions(user, dateStr, row, todayStr) {
+  return evaluateCashPermissions(user, dateStr, row, todayStr)
+}
+
+export async function loadEnabledDailyInventoryStoreItems(storeKey, db = prisma, { ensureTemplates = ensureTemplatesReady } = {}) {
+  if (typeof ensureTemplates === 'function') {
+    await ensureTemplates()
+  }
+  return loadEnabledStoreItems(storeKey, db)
+}
+
+function withAuditSource(sourcePrefix, rawReason, fallbackReason, maxLen = 200) {
+  const prefix = String(sourcePrefix || '')
+  const body = String(rawReason || '').trim()
+  if (!prefix) return body.slice(0, maxLen)
+  const text = body ? `${prefix}${body}` : `${prefix}${fallbackReason}`
+  return text.slice(0, maxLen)
+}
+
+function assertExpectedVersion(existing, expectedVersion, label = '盘点单') {
+  if (expectedVersion === undefined || expectedVersion === null) return
+  const currentVersion = existing ? (Number(existing.version) || 0) : 0
+  if (currentVersion !== Number(expectedVersion)) {
+    throw makeError(`${label}已被他人修改，请重新核对后再确认录入`, 409, 'CONFLICT_STALE_DATA')
+  }
+}
+
+async function runInTx(db, tx, fn) {
+  if (tx) return fn(tx)
+  return db.$transaction(fn)
+}
+
+export async function commitDailyInventoryDraft({
+  db = prisma,
+  tx = null,
+  user,
+  storeKey: rawStoreKey,
+  date,
+  records = [],
+  expectedVersion = undefined,
+  now = getShanghaiNow(),
+  ensureTemplates = ensureTemplatesReady,
+} = {}) {
+  if (typeof ensureTemplates === 'function') await ensureTemplates()
+  const storeKey = assertStoreAccess(user, rawStoreKey)
+  const { dateStr, dateObj } = parseDateStr(date, now.dateStr)
   assertNotFutureDate(dateStr, now.dateStr)
 
-  const existing = await prisma.dailyInventorySheet.findUnique({
-    where: { storeKey_date: { storeKey, date: dateObj } },
-  })
   if (dateStr < now.dateStr) {
     throw makeError('隔天盘点已自动锁定，不可保存草稿', 403, 'LOCKED_PAST_DATE')
   }
-  if (existing?.status === 'submitted') {
-    throw makeError('当日盘点已提交，请直接核对后重新提交以保留修改留痕', 409, 'ALREADY_SUBMITTED')
-  }
 
-  const enabledItems = await loadEnabledStoreItems(storeKey)
-  const enabledMap = new Map(enabledItems.map((it) => [it.id, it]))
-  const normalized = validateAndNormalizeRecords(req.body?.records || [], enabledMap)
+  return runInTx(db, tx, async (client) => {
+    const existing = await client.dailyInventorySheet.findUnique({
+      where: { storeKey_date: { storeKey, date: dateObj } },
+    })
+    assertExpectedVersion(existing, expectedVersion, '盘点单')
+    if (existing?.status === 'submitted') {
+      throw makeError('当日盘点已提交，请直接核对后重新提交以保留修改留痕', 409, 'ALREADY_SUBMITTED')
+    }
 
-  const sheet = await prisma.$transaction(async (tx) => {
+    const enabledItems = await loadEnabledStoreItems(storeKey, client)
+    const enabledMap = new Map(enabledItems.map((it) => [it.id, it]))
+    const normalized = validateAndNormalizeRecords(records, enabledMap)
+
     const sh = existing
-      ? await tx.dailyInventorySheet.update({
+      ? await client.dailyInventorySheet.update({
           where: { id: existing.id },
           data: {
-            counterUserId: req.user.id || existing.counterUserId,
-            counterName: userDisplayName(req.user) || existing.counterName,
+            counterUserId: user.id || existing.counterUserId,
+            counterName: userDisplayName(user) || existing.counterName,
             updatedAt: new Date(),
           },
         })
-      : await tx.dailyInventorySheet.create({
+      : await client.dailyInventorySheet.create({
           data: {
             id: `dis-${crypto.randomUUID()}`,
             storeKey,
             date: dateObj,
             status: 'draft',
-            counterUserId: req.user.id || '',
-            counterName: userDisplayName(req.user),
+            counterUserId: user.id || '',
+            counterName: userDisplayName(user),
           },
         })
     for (const row of normalized) {
-      await tx.dailyInventoryRecord.upsert({
+      await client.dailyInventoryRecord.upsert({
         where: { sheetId_itemId: { sheetId: sh.id, itemId: row.itemId } },
         update: { intValue: row.intValue, levelValue: row.levelValue, note: row.note },
         create: {
@@ -1125,12 +1190,558 @@ dailyInventoryRouter.post('/daily-inventory/draft', wrap(async (req, res) => {
         },
       })
     }
-    return sh
+    return { savedCount: normalized.length, sheet: sh }
+  })
+}
+
+export async function commitDailyInventorySubmit({
+  db = prisma,
+  tx = null,
+  user,
+  storeKey: rawStoreKey,
+  date,
+  records = [],
+  earlyConfirmed = false,
+  reason: rawReason = '',
+  expectedVersion = undefined,
+  sourcePrefix = '',
+  now = getShanghaiNow(),
+  ensureTemplates = ensureTemplatesReady,
+} = {}) {
+  if (typeof ensureTemplates === 'function') await ensureTemplates()
+  const storeKey = assertStoreAccess(user, rawStoreKey)
+  const { dateStr, dateObj } = parseDateStr(date, now.dateStr)
+  assertNotFutureDate(dateStr, now.dateStr)
+
+  if (dateStr < now.dateStr) {
+    throw makeError('隔天起已自动锁定，仅管理员或开发者可通过受控修正修改', 403, 'LOCKED_PAST_DATE')
+  }
+
+  return runInTx(db, tx, async (client) => {
+    const existing = await client.dailyInventorySheet.findUnique({
+      where: { storeKey_date: { storeKey, date: dateObj } },
+      include: { records: true },
+    })
+    assertExpectedVersion(existing, expectedVersion, '盘点单')
+    const perms = evaluateSheetPermissions(user, dateStr, existing, now.dateStr)
+    if (!perms.canSubmit) {
+      throw makeError(perms.lockReason || '无权提交或修改该盘点单', 403, 'SUBMIT_FORBIDDEN')
+    }
+
+    const storeConfig = await client.dailyInventoryStoreConfig.findUnique({ where: { storeKey } })
+    const earliestTime = storeConfig?.earliestTime || STORE_EARLIEST_TIMES[storeKey] || '21:45'
+    const isEarlyConfirmed = earlyConfirmed === true
+    if (dateStr === now.dateStr && now.timeStr < earliestTime && !isEarlyConfirmed) {
+      throw makeError(
+        `当前早于本店规定盘点时间（${earliestTime}），确认提前提交？`,
+        409,
+        'EARLY_CONFIRM_REQUIRED',
+        { earliestTime, currentTime: now.timeStr },
+      )
+    }
+
+    const enabledItems = await loadEnabledStoreItems(storeKey, client)
+    const enabledMap = new Map(enabledItems.map((it) => [it.id, it]))
+    const normalized = validateAndNormalizeRecords(records, enabledMap)
+    const filledCount = normalized.filter((r) => r.intValue !== null || r.levelValue !== null).length
+    if (filledCount === 0) {
+      throw makeError('请至少填写 1 项盘点数据后再提交', 400, 'EMPTY_RECORDS')
+    }
+
+    const wasSubmitted = existing?.status === 'submitted'
+    const beforeSnap = wasSubmitted ? snapshotRecords(existing.records, enabledMap) : null
+    const operatorId = user.id || ''
+    const operatorName = userDisplayName(user)
+    const action = wasSubmitted ? 'same_day_edit' : 'submit'
+    const baseReason = String(rawReason || '').trim().slice(0, 200)
+      || (isEarlyConfirmed && now.timeStr < earliestTime ? `提前提交（当前 ${now.timeStr} < ${earliestTime}）` : '')
+    const fallbackLabel = wasSubmitted ? '当日盘点修改' : '每日盘点录入'
+    const auditReason = withAuditSource(sourcePrefix, baseReason, fallbackLabel, 200)
+
+    const submittedAt = new Date()
+    const sh = existing
+      ? await client.dailyInventorySheet.update({
+          where: { id: existing.id },
+          data: {
+            status: 'submitted',
+            // 首次提交绑定原盘点人；当天修改保留原盘点人，修改人记入审计日志
+            counterUserId: wasSubmitted && existing.counterUserId ? existing.counterUserId : operatorId,
+            counterName: wasSubmitted && existing.counterName ? existing.counterName : operatorName,
+            submittedAt: wasSubmitted && existing.submittedAt ? existing.submittedAt : submittedAt,
+            version: { increment: 1 },
+          },
+        })
+      : await client.dailyInventorySheet.create({
+          data: {
+            id: `dis-${crypto.randomUUID()}`,
+            storeKey,
+            date: dateObj,
+            status: 'submitted',
+            counterUserId: operatorId,
+            counterName: operatorName,
+            submittedAt,
+            version: 1,
+          },
+        })
+
+    for (const row of normalized) {
+      await client.dailyInventoryRecord.upsert({
+        where: { sheetId_itemId: { sheetId: sh.id, itemId: row.itemId } },
+        update: { intValue: row.intValue, levelValue: row.levelValue, note: row.note },
+        create: {
+          id: `dir-${crypto.randomUUID()}`,
+          sheetId: sh.id,
+          itemId: row.itemId,
+          intValue: row.intValue,
+          levelValue: row.levelValue,
+          note: row.note,
+        },
+      })
+    }
+
+    const latestRecords = await client.dailyInventoryRecord.findMany({ where: { sheetId: sh.id } })
+    const afterSnap = snapshotRecords(latestRecords, enabledMap)
+    const au = await client.dailyInventoryAudit.create({
+      data: {
+        id: `dia-${crypto.randomUUID()}`,
+        sheetId: sh.id,
+        action,
+        operatorUserId: operatorId,
+        operatorName,
+        reason: auditReason,
+        beforeJson: beforeSnap,
+        afterJson: afterSnap,
+      },
+    })
+    return { action, sheet: sh, audit: au }
+  })
+}
+
+export async function commitDailyInventoryRevise({
+  db = prisma,
+  tx = null,
+  user,
+  storeKey: rawStoreKey,
+  date,
+  records = [],
+  reason: rawReason = '',
+  expectedVersion = undefined,
+  sourcePrefix = '',
+  now = getShanghaiNow(),
+  ensureTemplates = ensureTemplatesReady,
+} = {}) {
+  if (!isAdminOrDev(user)) {
+    throw makeError('仅管理员或开发者可执行受控修正', 403, 'ADMIN_REQUIRED')
+  }
+  if (typeof ensureTemplates === 'function') await ensureTemplates()
+  const storeKey = assertStoreAccess(user, rawStoreKey)
+  const { dateStr, dateObj } = parseDateStr(date, now.dateStr)
+  assertNotFutureDate(dateStr, now.dateStr)
+  const cleanReason = String(rawReason || '').trim()
+  if (cleanReason.length < 2) {
+    throw makeError('受控修正必须填写不少于 2 个字的修正原因', 400, 'REASON_REQUIRED')
+  }
+
+  return runInTx(db, tx, async (client) => {
+    const enabledItems = await loadEnabledStoreItems(storeKey, client)
+    const enabledMap = new Map(enabledItems.map((it) => [it.id, it]))
+    const normalized = validateAndNormalizeRecords(records, enabledMap)
+
+    const existing = await client.dailyInventorySheet.findUnique({
+      where: { storeKey_date: { storeKey, date: dateObj } },
+      include: { records: true },
+    })
+    assertExpectedVersion(existing, expectedVersion, '盘点单')
+    const beforeSnap = existing ? snapshotRecords(existing.records, enabledMap) : null
+    const operatorId = user.id || ''
+    const operatorName = userDisplayName(user)
+    const auditReason = withAuditSource(sourcePrefix, cleanReason, '管理员受控修正', 300)
+
+    const sh = existing
+      ? await client.dailyInventorySheet.update({
+          where: { id: existing.id },
+          data: {
+            status: 'submitted',
+            submittedAt: existing.submittedAt || new Date(),
+            counterUserId: existing.counterUserId || operatorId,
+            counterName: existing.counterName || operatorName,
+            version: { increment: 1 },
+          },
+        })
+      : await client.dailyInventorySheet.create({
+          data: {
+            id: `dis-${crypto.randomUUID()}`,
+            storeKey,
+            date: dateObj,
+            status: 'submitted',
+            counterUserId: operatorId,
+            counterName: operatorName,
+            submittedAt: new Date(),
+            version: 1,
+          },
+        })
+
+    for (const row of normalized) {
+      await client.dailyInventoryRecord.upsert({
+        where: { sheetId_itemId: { sheetId: sh.id, itemId: row.itemId } },
+        update: { intValue: row.intValue, levelValue: row.levelValue, note: row.note },
+        create: {
+          id: `dir-${crypto.randomUUID()}`,
+          sheetId: sh.id,
+          itemId: row.itemId,
+          intValue: row.intValue,
+          levelValue: row.levelValue,
+          note: row.note,
+        },
+      })
+    }
+
+    const latestRecords = await client.dailyInventoryRecord.findMany({ where: { sheetId: sh.id } })
+    const afterSnap = snapshotRecords(latestRecords, enabledMap)
+    const au = await client.dailyInventoryAudit.create({
+      data: {
+        id: `dia-${crypto.randomUUID()}`,
+        sheetId: sh.id,
+        action: 'admin_revise',
+        operatorUserId: operatorId,
+        operatorName,
+        reason: auditReason,
+        beforeJson: beforeSnap,
+        afterJson: afterSnap,
+      },
+    })
+    return { sheet: sh, audit: au }
+  })
+}
+
+export async function commitDailyCashOpening({
+  db = prisma,
+  tx = null,
+  user,
+  storeKey: rawStoreKey,
+  date,
+  breakdown: rawBreakdown,
+  diffReason: rawDiffReason = undefined,
+  reason: rawReason = '',
+  expectedVersion = undefined,
+  sourcePrefix = '',
+  now = getShanghaiNow(),
+} = {}) {
+  const storeKey = assertStoreAccess(user, rawStoreKey)
+  const { dateStr, dateObj } = parseDateStr(date, now.dateStr)
+  assertNotFutureDate(dateStr, now.dateStr)
+
+  if (dateStr < now.dateStr) {
+    throw makeError('隔天起已自动锁定，仅管理员或开发者可通过受控修正修改', 403, 'LOCKED_PAST_DATE')
+  }
+
+  const { breakdown, cents } = normalizeCashBreakdown(rawBreakdown)
+
+  return runInTx(db, tx, async (client) => {
+    const existing = await client.dailyCashCount.findUnique({
+      where: { storeKey_date: { storeKey, date: dateObj } },
+    })
+    assertExpectedVersion(existing, expectedVersion, '现金盘点单')
+    const perms = evaluateCashPermissions(user, dateStr, existing, now.dateStr)
+    if (!perms.canEditOpening) {
+      throw makeError(perms.openingLockReason || '无权提交或修改早班现金盘点', 403, 'EDIT_FORBIDDEN')
+    }
+
+    const hasExistingClosing = existing?.closingCents !== null && existing?.closingCents !== undefined
+    const nextDiffCents = hasExistingClosing ? existing.closingCents - cents : null
+    const incomingDiffReason = rawDiffReason !== undefined
+      ? String(rawDiffReason || '').trim().slice(0, 300)
+      : (existing?.diffReason || '')
+
+    if (nextDiffCents !== null && nextDiffCents !== 0 && incomingDiffReason.length < 2) {
+      throw makeError('晚班与早班存在差额，请填写不少于 2 个字的差额原因', 400, 'DIFF_REASON_REQUIRED')
+    }
+
+    const wasSubmitted = existing?.openingCents !== null && existing?.openingCents !== undefined
+    const action = wasSubmitted ? 'opening_edit' : 'opening_submit'
+    const operatorId = user.id || ''
+    const operatorName = userDisplayName(user)
+    const beforeSnap = snapshotCashCount(existing)
+    const editReason = String(rawReason || '').trim().slice(0, 200)
+    const fallbackLabel = wasSubmitted ? '早班现金修改' : '早班现金点钞录入'
+    const auditReason = withAuditSource(sourcePrefix, editReason, fallbackLabel, 200)
+
+    const submittedAt = new Date()
+    const saved = existing
+      ? await client.dailyCashCount.update({
+          where: { id: existing.id },
+          data: {
+            openingCents: cents,
+            openingBreakdownJson: breakdown,
+            openingUserId: wasSubmitted && existing.openingUserId ? existing.openingUserId : operatorId,
+            openingUserName: wasSubmitted && existing.openingUserName ? existing.openingUserName : operatorName,
+            openingSubmittedAt: wasSubmitted && existing.openingSubmittedAt ? existing.openingSubmittedAt : submittedAt,
+            diffCents: nextDiffCents,
+            diffReason: incomingDiffReason,
+            version: { increment: 1 },
+          },
+        })
+      : await client.dailyCashCount.create({
+          data: {
+            id: `dcc-${crypto.randomUUID()}`,
+            storeKey,
+            date: dateObj,
+            openingCents: cents,
+            openingBreakdownJson: breakdown,
+            openingUserId: operatorId,
+            openingUserName: operatorName,
+            openingSubmittedAt: submittedAt,
+            diffCents: null,
+            diffReason: incomingDiffReason,
+            version: 1,
+          },
+        })
+
+    const au = await client.dailyCashCountAudit.create({
+      data: {
+        id: `dcca-${crypto.randomUUID()}`,
+        cashCountId: saved.id,
+        action,
+        operatorUserId: operatorId,
+        operatorName,
+        reason: auditReason,
+        beforeJson: beforeSnap,
+        afterJson: snapshotCashCount(saved),
+      },
+    })
+    return { action, row: saved, audit: au }
+  })
+}
+
+export async function commitDailyCashClosing({
+  db = prisma,
+  tx = null,
+  user,
+  storeKey: rawStoreKey,
+  date,
+  breakdown: rawBreakdown,
+  diffReason: rawDiffReason = '',
+  reason: rawReason = '',
+  expectedVersion = undefined,
+  sourcePrefix = '',
+  now = getShanghaiNow(),
+} = {}) {
+  const storeKey = assertStoreAccess(user, rawStoreKey)
+  const { dateStr, dateObj } = parseDateStr(date, now.dateStr)
+  assertNotFutureDate(dateStr, now.dateStr)
+
+  if (dateStr < now.dateStr) {
+    throw makeError('隔天起已自动锁定，仅管理员或开发者可通过受控修正修改', 403, 'LOCKED_PAST_DATE')
+  }
+
+  const { breakdown, cents } = normalizeCashBreakdown(rawBreakdown)
+
+  return runInTx(db, tx, async (client) => {
+    const existing = await client.dailyCashCount.findUnique({
+      where: { storeKey_date: { storeKey, date: dateObj } },
+    })
+    assertExpectedVersion(existing, expectedVersion, '现金盘点单')
+    const perms = evaluateCashPermissions(user, dateStr, existing, now.dateStr)
+    if (!perms.canEditClosing) {
+      throw makeError(perms.closingLockReason || '无权提交或修改晚班现金盘点', 403, 'EDIT_FORBIDDEN')
+    }
+
+    const hasExistingOpening = existing?.openingCents !== null && existing?.openingCents !== undefined
+    const nextDiffCents = hasExistingOpening ? cents - existing.openingCents : null
+    const nextDiffReason = String(rawDiffReason ?? '').trim().slice(0, 300)
+
+    if (nextDiffCents !== null && nextDiffCents !== 0 && nextDiffReason.length < 2) {
+      throw makeError('晚班与早班存在差额，请填写不少于 2 个字的差额原因', 400, 'DIFF_REASON_REQUIRED')
+    }
+
+    const wasSubmitted = existing?.closingCents !== null && existing?.closingCents !== undefined
+    const action = wasSubmitted ? 'closing_edit' : 'closing_submit'
+    const operatorId = user.id || ''
+    const operatorName = userDisplayName(user)
+    const beforeSnap = snapshotCashCount(existing)
+    const editReason = String(rawReason || '').trim().slice(0, 200)
+    const baseReason = editReason || (nextDiffCents !== null && nextDiffCents !== 0 ? `差额说明：${nextDiffReason}` : '')
+    const fallbackLabel = wasSubmitted ? '晚班现金修改' : '晚班现金点钞录入'
+    const auditReason = withAuditSource(sourcePrefix, baseReason, fallbackLabel, 200)
+
+    const submittedAt = new Date()
+    const saved = existing
+      ? await client.dailyCashCount.update({
+          where: { id: existing.id },
+          data: {
+            closingCents: cents,
+            closingBreakdownJson: breakdown,
+            closingUserId: wasSubmitted && existing.closingUserId ? existing.closingUserId : operatorId,
+            closingUserName: wasSubmitted && existing.closingUserName ? existing.closingUserName : operatorName,
+            closingSubmittedAt: wasSubmitted && existing.closingSubmittedAt ? existing.closingSubmittedAt : submittedAt,
+            diffCents: nextDiffCents,
+            diffReason: nextDiffReason,
+            version: { increment: 1 },
+          },
+        })
+      : await client.dailyCashCount.create({
+          data: {
+            id: `dcc-${crypto.randomUUID()}`,
+            storeKey,
+            date: dateObj,
+            closingCents: cents,
+            closingBreakdownJson: breakdown,
+            closingUserId: operatorId,
+            closingUserName: operatorName,
+            closingSubmittedAt: submittedAt,
+            diffCents: null,
+            diffReason: nextDiffReason,
+            version: 1,
+          },
+        })
+
+    const au = await client.dailyCashCountAudit.create({
+      data: {
+        id: `dcca-${crypto.randomUUID()}`,
+        cashCountId: saved.id,
+        action,
+        operatorUserId: operatorId,
+        operatorName,
+        reason: auditReason,
+        beforeJson: beforeSnap,
+        afterJson: snapshotCashCount(saved),
+      },
+    })
+    return { action, row: saved, audit: au }
+  })
+}
+
+export async function commitDailyCashRevise({
+  db = prisma,
+  tx = null,
+  user,
+  storeKey: rawStoreKey,
+  date,
+  openingBreakdown = undefined,
+  closingBreakdown = undefined,
+  diffReason: rawDiffReason = undefined,
+  reviseReason: rawReviseReason = '',
+  expectedVersion = undefined,
+  sourcePrefix = '',
+  now = getShanghaiNow(),
+} = {}) {
+  if (!isAdminOrDev(user)) {
+    throw makeError('仅管理员或开发者可执行受控修正', 403, 'ADMIN_REQUIRED')
+  }
+  const storeKey = assertStoreAccess(user, rawStoreKey)
+  const { dateStr, dateObj } = parseDateStr(date, now.dateStr)
+  assertNotFutureDate(dateStr, now.dateStr)
+
+  const reviseReason = String(rawReviseReason || '').trim()
+  if (reviseReason.length < 2) {
+    throw makeError('受控修正必须填写不少于 2 个字的修正原因', 400, 'REASON_REQUIRED')
+  }
+
+  const hasOpeningInput = openingBreakdown !== undefined && openingBreakdown !== null
+  const hasClosingInput = closingBreakdown !== undefined && closingBreakdown !== null
+  const openingParsed = hasOpeningInput ? normalizeCashBreakdown(openingBreakdown) : null
+  const closingParsed = hasClosingInput ? normalizeCashBreakdown(closingBreakdown) : null
+
+  return runInTx(db, tx, async (client) => {
+    const existing = await client.dailyCashCount.findUnique({
+      where: { storeKey_date: { storeKey, date: dateObj } },
+    })
+    assertExpectedVersion(existing, expectedVersion, '现金盘点单')
+    if (!hasOpeningInput && !hasClosingInput && !existing) {
+      throw makeError('请至少填写早班或晚班点钞张数', 400, 'EMPTY_CASH_REVISE')
+    }
+
+    const nextOpeningCents = openingParsed ? openingParsed.cents : (existing?.openingCents ?? null)
+    const nextOpeningBreakdown = openingParsed ? openingParsed.breakdown : (existing?.openingBreakdownJson ?? null)
+    const nextClosingCents = closingParsed ? closingParsed.cents : (existing?.closingCents ?? null)
+    const nextClosingBreakdown = closingParsed ? closingParsed.breakdown : (existing?.closingBreakdownJson ?? null)
+
+    const nextDiffCents = nextOpeningCents !== null && nextClosingCents !== null
+      ? nextClosingCents - nextOpeningCents
+      : null
+    const nextDiffReason = rawDiffReason !== undefined
+      ? String(rawDiffReason || '').trim().slice(0, 300)
+      : (existing?.diffReason || '')
+
+    if (nextDiffCents !== null && nextDiffCents !== 0 && nextDiffReason.length < 2) {
+      throw makeError('晚班与早班存在差额，请填写不少于 2 个字的差额原因', 400, 'DIFF_REASON_REQUIRED')
+    }
+
+    const operatorId = user.id || ''
+    const operatorName = userDisplayName(user)
+    const beforeSnap = snapshotCashCount(existing)
+    const auditReason = withAuditSource(sourcePrefix, reviseReason, '现金管理员受控修正', 300)
+
+    const nowTime = new Date()
+    const saved = existing
+      ? await client.dailyCashCount.update({
+          where: { id: existing.id },
+          data: {
+            openingCents: nextOpeningCents,
+            openingBreakdownJson: nextOpeningBreakdown,
+            openingUserId: openingParsed && !existing.openingUserId ? operatorId : existing.openingUserId,
+            openingUserName: openingParsed && !existing.openingUserName ? operatorName : existing.openingUserName,
+            openingSubmittedAt: openingParsed && !existing.openingSubmittedAt ? nowTime : existing.openingSubmittedAt,
+            closingCents: nextClosingCents,
+            closingBreakdownJson: nextClosingBreakdown,
+            closingUserId: closingParsed && !existing.closingUserId ? operatorId : existing.closingUserId,
+            closingUserName: closingParsed && !existing.closingUserName ? operatorName : existing.closingUserName,
+            closingSubmittedAt: closingParsed && !existing.closingSubmittedAt ? nowTime : existing.closingSubmittedAt,
+            diffCents: nextDiffCents,
+            diffReason: nextDiffReason,
+            version: { increment: 1 },
+          },
+        })
+      : await client.dailyCashCount.create({
+          data: {
+            id: `dcc-${crypto.randomUUID()}`,
+            storeKey,
+            date: dateObj,
+            openingCents: nextOpeningCents,
+            openingBreakdownJson: nextOpeningBreakdown,
+            openingUserId: openingParsed ? operatorId : '',
+            openingUserName: openingParsed ? operatorName : '',
+            openingSubmittedAt: openingParsed ? nowTime : null,
+            closingCents: nextClosingCents,
+            closingBreakdownJson: nextClosingBreakdown,
+            closingUserId: closingParsed ? operatorId : '',
+            closingUserName: closingParsed ? operatorName : '',
+            closingSubmittedAt: closingParsed ? nowTime : null,
+            diffCents: nextDiffCents,
+            diffReason: nextDiffReason,
+            version: 1,
+          },
+        })
+
+    const au = await client.dailyCashCountAudit.create({
+      data: {
+        id: `dcca-${crypto.randomUUID()}`,
+        cashCountId: saved.id,
+        action: 'admin_revise',
+        operatorUserId: operatorId,
+        operatorName,
+        reason: auditReason,
+        beforeJson: beforeSnap,
+        afterJson: snapshotCashCount(saved),
+      },
+    })
+    return { row: saved, audit: au }
+  })
+}
+
+// ---------------- 4. 保存草稿 ----------------
+dailyInventoryRouter.post('/daily-inventory/draft', wrap(async (req, res) => {
+  if (!dbReady()) throw makeError('数据库未配置', 503)
+  const { savedCount, sheet } = await commitDailyInventoryDraft({
+    user: req.user,
+    storeKey: req.body?.storeKey,
+    date: req.body?.date,
+    records: req.body?.records || [],
   })
 
   res.json({
     ok: true,
-    savedCount: normalized.length,
+    savedCount,
     sheet: {
       id: sheet.id,
       storeKey: sheet.storeKey,
@@ -1145,109 +1756,13 @@ dailyInventoryRouter.post('/daily-inventory/draft', wrap(async (req, res) => {
 // ---------------- 5. 提交盘点（含当天修改留痕 + 最早时间软提醒） ----------------
 dailyInventoryRouter.post('/daily-inventory/submit', wrap(async (req, res) => {
   if (!dbReady()) throw makeError('数据库未配置', 503)
-  await ensureTemplatesReady()
-  const now = getShanghaiNow()
-  const storeKey = assertStoreAccess(req.user, req.body?.storeKey)
-  const { dateStr, dateObj } = parseDateStr(req.body?.date, now.dateStr)
-  assertNotFutureDate(dateStr, now.dateStr)
-
-  if (dateStr < now.dateStr) {
-    throw makeError('隔天起已自动锁定，仅管理员或开发者可通过受控修正修改', 403, 'LOCKED_PAST_DATE')
-  }
-
-  const existing = await prisma.dailyInventorySheet.findUnique({
-    where: { storeKey_date: { storeKey, date: dateObj } },
-    include: { records: true },
-  })
-  const perms = evaluateSheetPermissions(req.user, dateStr, existing, now.dateStr)
-  if (!perms.canSubmit) {
-    throw makeError(perms.lockReason || '无权提交或修改该盘点单', 403, 'SUBMIT_FORBIDDEN')
-  }
-
-  const storeConfig = await prisma.dailyInventoryStoreConfig.findUnique({ where: { storeKey } })
-  const earliestTime = storeConfig?.earliestTime || STORE_EARLIEST_TIMES[storeKey] || '21:45'
-  const earlyConfirmed = req.body?.earlyConfirmed === true
-  if (dateStr === now.dateStr && now.timeStr < earliestTime && !earlyConfirmed) {
-    throw makeError(
-      `当前早于本店规定盘点时间（${earliestTime}），确认提前提交？`,
-      409,
-      'EARLY_CONFIRM_REQUIRED',
-      { earliestTime, currentTime: now.timeStr },
-    )
-  }
-
-  const enabledItems = await loadEnabledStoreItems(storeKey)
-  const enabledMap = new Map(enabledItems.map((it) => [it.id, it]))
-  const normalized = validateAndNormalizeRecords(req.body?.records || [], enabledMap)
-  const filledCount = normalized.filter((r) => r.intValue !== null || r.levelValue !== null).length
-  if (filledCount === 0) {
-    throw makeError('请至少填写 1 项盘点数据后再提交', 400, 'EMPTY_RECORDS')
-  }
-
-  const wasSubmitted = existing?.status === 'submitted'
-  const beforeSnap = wasSubmitted ? snapshotRecords(existing.records, enabledMap) : null
-  const operatorId = req.user.id || ''
-  const operatorName = userDisplayName(req.user)
-  const action = wasSubmitted ? 'same_day_edit' : 'submit'
-  const reason = String(req.body?.reason || '').trim().slice(0, 200) || (earlyConfirmed && now.timeStr < earliestTime ? `提前提交（当前 ${now.timeStr} < ${earliestTime}）` : '')
-
-  const { sheet, audit } = await prisma.$transaction(async (tx) => {
-    const submittedAt = new Date()
-    const sh = existing
-      ? await tx.dailyInventorySheet.update({
-          where: { id: existing.id },
-          data: {
-            status: 'submitted',
-            // 首次提交绑定原盘点人；当天修改保留原盘点人，修改人记入审计日志
-            counterUserId: wasSubmitted && existing.counterUserId ? existing.counterUserId : operatorId,
-            counterName: wasSubmitted && existing.counterName ? existing.counterName : operatorName,
-            submittedAt: wasSubmitted && existing.submittedAt ? existing.submittedAt : submittedAt,
-            version: { increment: 1 },
-          },
-        })
-      : await tx.dailyInventorySheet.create({
-          data: {
-            id: `dis-${crypto.randomUUID()}`,
-            storeKey,
-            date: dateObj,
-            status: 'submitted',
-            counterUserId: operatorId,
-            counterName: operatorName,
-            submittedAt,
-            version: 1,
-          },
-        })
-
-    for (const row of normalized) {
-      await tx.dailyInventoryRecord.upsert({
-        where: { sheetId_itemId: { sheetId: sh.id, itemId: row.itemId } },
-        update: { intValue: row.intValue, levelValue: row.levelValue, note: row.note },
-        create: {
-          id: `dir-${crypto.randomUUID()}`,
-          sheetId: sh.id,
-          itemId: row.itemId,
-          intValue: row.intValue,
-          levelValue: row.levelValue,
-          note: row.note,
-        },
-      })
-    }
-
-    const latestRecords = await tx.dailyInventoryRecord.findMany({ where: { sheetId: sh.id } })
-    const afterSnap = snapshotRecords(latestRecords, enabledMap)
-    const au = await tx.dailyInventoryAudit.create({
-      data: {
-        id: `dia-${crypto.randomUUID()}`,
-        sheetId: sh.id,
-        action,
-        operatorUserId: operatorId,
-        operatorName,
-        reason,
-        beforeJson: beforeSnap,
-        afterJson: afterSnap,
-      },
-    })
-    return { sheet: sh, audit: au }
+  const { action, sheet, audit } = await commitDailyInventorySubmit({
+    user: req.user,
+    storeKey: req.body?.storeKey,
+    date: req.body?.date,
+    records: req.body?.records || [],
+    earlyConfirmed: req.body?.earlyConfirmed === true,
+    reason: req.body?.reason,
   })
 
   res.json({
@@ -1276,86 +1791,12 @@ dailyInventoryRouter.post('/daily-inventory/submit', wrap(async (req, res) => {
 // ---------------- 6. 隔天受控修正（仅 developer / admin，必填修正原因 >= 2 字） ----------------
 dailyInventoryRouter.post('/daily-inventory/revise', wrap(async (req, res) => {
   if (!dbReady()) throw makeError('数据库未配置', 503)
-  if (!isAdminOrDev(req.user)) {
-    throw makeError('仅管理员或开发者可执行受控修正', 403, 'ADMIN_REQUIRED')
-  }
-  await ensureTemplatesReady()
-  const now = getShanghaiNow()
-  const storeKey = assertStoreAccess(req.user, req.body?.storeKey)
-  const { dateStr, dateObj } = parseDateStr(req.body?.date, now.dateStr)
-  assertNotFutureDate(dateStr, now.dateStr)
-  const reason = String(req.body?.reason || '').trim()
-  if (reason.length < 2) {
-    throw makeError('受控修正必须填写不少于 2 个字的修正原因', 400, 'REASON_REQUIRED')
-  }
-
-  const enabledItems = await loadEnabledStoreItems(storeKey)
-  const enabledMap = new Map(enabledItems.map((it) => [it.id, it]))
-  const normalized = validateAndNormalizeRecords(req.body?.records || [], enabledMap)
-
-  const existing = await prisma.dailyInventorySheet.findUnique({
-    where: { storeKey_date: { storeKey, date: dateObj } },
-    include: { records: true },
-  })
-  const beforeSnap = existing ? snapshotRecords(existing.records, enabledMap) : null
-  const operatorId = req.user.id || ''
-  const operatorName = userDisplayName(req.user)
-
-  const { sheet, audit } = await prisma.$transaction(async (tx) => {
-    const sh = existing
-      ? await tx.dailyInventorySheet.update({
-          where: { id: existing.id },
-          data: {
-            status: 'submitted',
-            submittedAt: existing.submittedAt || new Date(),
-            counterUserId: existing.counterUserId || operatorId,
-            counterName: existing.counterName || operatorName,
-            version: { increment: 1 },
-          },
-        })
-      : await tx.dailyInventorySheet.create({
-          data: {
-            id: `dis-${crypto.randomUUID()}`,
-            storeKey,
-            date: dateObj,
-            status: 'submitted',
-            counterUserId: operatorId,
-            counterName: operatorName,
-            submittedAt: new Date(),
-            version: 1,
-          },
-        })
-
-    for (const row of normalized) {
-      await tx.dailyInventoryRecord.upsert({
-        where: { sheetId_itemId: { sheetId: sh.id, itemId: row.itemId } },
-        update: { intValue: row.intValue, levelValue: row.levelValue, note: row.note },
-        create: {
-          id: `dir-${crypto.randomUUID()}`,
-          sheetId: sh.id,
-          itemId: row.itemId,
-          intValue: row.intValue,
-          levelValue: row.levelValue,
-          note: row.note,
-        },
-      })
-    }
-
-    const latestRecords = await tx.dailyInventoryRecord.findMany({ where: { sheetId: sh.id } })
-    const afterSnap = snapshotRecords(latestRecords, enabledMap)
-    const au = await tx.dailyInventoryAudit.create({
-      data: {
-        id: `dia-${crypto.randomUUID()}`,
-        sheetId: sh.id,
-        action: 'admin_revise',
-        operatorUserId: operatorId,
-        operatorName,
-        reason: reason.slice(0, 300),
-        beforeJson: beforeSnap,
-        afterJson: afterSnap,
-      },
-    })
-    return { sheet: sh, audit: au }
+  const { sheet, audit } = await commitDailyInventoryRevise({
+    user: req.user,
+    storeKey: req.body?.storeKey,
+    date: req.body?.date,
+    records: req.body?.records || [],
+    reason: req.body?.reason,
   })
 
   res.json({
@@ -2116,86 +2557,13 @@ dailyInventoryRouter.get('/daily-inventory/cash', wrap(async (req, res) => {
 
 dailyInventoryRouter.post('/daily-inventory/cash/opening', wrap(async (req, res) => {
   if (!dbReady()) throw makeError('数据库未配置', 503)
-  const now = getShanghaiNow()
-  const storeKey = assertStoreAccess(req.user, req.body?.storeKey)
-  const { dateStr, dateObj } = parseDateStr(req.body?.date, now.dateStr)
-  assertNotFutureDate(dateStr, now.dateStr)
-
-  if (dateStr < now.dateStr) {
-    throw makeError('隔天起已自动锁定，仅管理员或开发者可通过受控修正修改', 403, 'LOCKED_PAST_DATE')
-  }
-
-  const existing = await prisma.dailyCashCount.findUnique({
-    where: { storeKey_date: { storeKey, date: dateObj } },
-  })
-  const perms = evaluateCashPermissions(req.user, dateStr, existing, now.dateStr)
-  if (!perms.canEditOpening) {
-    throw makeError(perms.openingLockReason || '无权提交或修改早班现金盘点', 403, 'EDIT_FORBIDDEN')
-  }
-
-  const { breakdown, cents } = normalizeCashBreakdown(req.body?.breakdown)
-  const hasExistingClosing = existing?.closingCents !== null && existing?.closingCents !== undefined
-  const nextDiffCents = hasExistingClosing ? existing.closingCents - cents : null
-  const incomingDiffReason = req.body?.diffReason !== undefined
-    ? String(req.body.diffReason || '').trim().slice(0, 300)
-    : (existing?.diffReason || '')
-
-  if (nextDiffCents !== null && nextDiffCents !== 0 && incomingDiffReason.length < 2) {
-    throw makeError('晚班与早班存在差额，请填写不少于 2 个字的差额原因', 400, 'DIFF_REASON_REQUIRED')
-  }
-
-  const wasSubmitted = existing?.openingCents !== null && existing?.openingCents !== undefined
-  const action = wasSubmitted ? 'opening_edit' : 'opening_submit'
-  const operatorId = req.user.id || ''
-  const operatorName = userDisplayName(req.user)
-  const beforeSnap = snapshotCashCount(existing)
-  const editReason = String(req.body?.reason || '').trim().slice(0, 200)
-
-  const { row, audit } = await prisma.$transaction(async (tx) => {
-    const submittedAt = new Date()
-    const saved = existing
-      ? await tx.dailyCashCount.update({
-          where: { id: existing.id },
-          data: {
-            openingCents: cents,
-            openingBreakdownJson: breakdown,
-            openingUserId: wasSubmitted && existing.openingUserId ? existing.openingUserId : operatorId,
-            openingUserName: wasSubmitted && existing.openingUserName ? existing.openingUserName : operatorName,
-            openingSubmittedAt: wasSubmitted && existing.openingSubmittedAt ? existing.openingSubmittedAt : submittedAt,
-            diffCents: nextDiffCents,
-            diffReason: incomingDiffReason,
-            version: { increment: 1 },
-          },
-        })
-      : await tx.dailyCashCount.create({
-          data: {
-            id: `dcc-${crypto.randomUUID()}`,
-            storeKey,
-            date: dateObj,
-            openingCents: cents,
-            openingBreakdownJson: breakdown,
-            openingUserId: operatorId,
-            openingUserName: operatorName,
-            openingSubmittedAt: submittedAt,
-            diffCents: null,
-            diffReason: incomingDiffReason,
-            version: 1,
-          },
-        })
-
-    const au = await tx.dailyCashCountAudit.create({
-      data: {
-        id: `dcca-${crypto.randomUUID()}`,
-        cashCountId: saved.id,
-        action,
-        operatorUserId: operatorId,
-        operatorName,
-        reason: editReason,
-        beforeJson: beforeSnap,
-        afterJson: snapshotCashCount(saved),
-      },
-    })
-    return { row: saved, audit: au }
+  const { action, row, audit } = await commitDailyCashOpening({
+    user: req.user,
+    storeKey: req.body?.storeKey,
+    date: req.body?.date,
+    breakdown: req.body?.breakdown,
+    diffReason: req.body?.diffReason,
+    reason: req.body?.reason,
   })
 
   res.json({
@@ -2214,84 +2582,13 @@ dailyInventoryRouter.post('/daily-inventory/cash/opening', wrap(async (req, res)
 
 dailyInventoryRouter.post('/daily-inventory/cash/closing', wrap(async (req, res) => {
   if (!dbReady()) throw makeError('数据库未配置', 503)
-  const now = getShanghaiNow()
-  const storeKey = assertStoreAccess(req.user, req.body?.storeKey)
-  const { dateStr, dateObj } = parseDateStr(req.body?.date, now.dateStr)
-  assertNotFutureDate(dateStr, now.dateStr)
-
-  if (dateStr < now.dateStr) {
-    throw makeError('隔天起已自动锁定，仅管理员或开发者可通过受控修正修改', 403, 'LOCKED_PAST_DATE')
-  }
-
-  const existing = await prisma.dailyCashCount.findUnique({
-    where: { storeKey_date: { storeKey, date: dateObj } },
-  })
-  const perms = evaluateCashPermissions(req.user, dateStr, existing, now.dateStr)
-  if (!perms.canEditClosing) {
-    throw makeError(perms.closingLockReason || '无权提交或修改晚班现金盘点', 403, 'EDIT_FORBIDDEN')
-  }
-
-  const { breakdown, cents } = normalizeCashBreakdown(req.body?.breakdown)
-  const hasExistingOpening = existing?.openingCents !== null && existing?.openingCents !== undefined
-  const nextDiffCents = hasExistingOpening ? cents - existing.openingCents : null
-  const nextDiffReason = String(req.body?.diffReason ?? '').trim().slice(0, 300)
-
-  if (nextDiffCents !== null && nextDiffCents !== 0 && nextDiffReason.length < 2) {
-    throw makeError('晚班与早班存在差额，请填写不少于 2 个字的差额原因', 400, 'DIFF_REASON_REQUIRED')
-  }
-
-  const wasSubmitted = existing?.closingCents !== null && existing?.closingCents !== undefined
-  const action = wasSubmitted ? 'closing_edit' : 'closing_submit'
-  const operatorId = req.user.id || ''
-  const operatorName = userDisplayName(req.user)
-  const beforeSnap = snapshotCashCount(existing)
-  const editReason = String(req.body?.reason || '').trim().slice(0, 200)
-
-  const { row, audit } = await prisma.$transaction(async (tx) => {
-    const submittedAt = new Date()
-    const saved = existing
-      ? await tx.dailyCashCount.update({
-          where: { id: existing.id },
-          data: {
-            closingCents: cents,
-            closingBreakdownJson: breakdown,
-            closingUserId: wasSubmitted && existing.closingUserId ? existing.closingUserId : operatorId,
-            closingUserName: wasSubmitted && existing.closingUserName ? existing.closingUserName : operatorName,
-            closingSubmittedAt: wasSubmitted && existing.closingSubmittedAt ? existing.closingSubmittedAt : submittedAt,
-            diffCents: nextDiffCents,
-            diffReason: nextDiffReason,
-            version: { increment: 1 },
-          },
-        })
-      : await tx.dailyCashCount.create({
-          data: {
-            id: `dcc-${crypto.randomUUID()}`,
-            storeKey,
-            date: dateObj,
-            closingCents: cents,
-            closingBreakdownJson: breakdown,
-            closingUserId: operatorId,
-            closingUserName: operatorName,
-            closingSubmittedAt: submittedAt,
-            diffCents: null,
-            diffReason: nextDiffReason,
-            version: 1,
-          },
-        })
-
-    const au = await tx.dailyCashCountAudit.create({
-      data: {
-        id: `dcca-${crypto.randomUUID()}`,
-        cashCountId: saved.id,
-        action,
-        operatorUserId: operatorId,
-        operatorName,
-        reason: editReason || (nextDiffCents !== null && nextDiffCents !== 0 ? `差额说明：${nextDiffReason}` : ''),
-        beforeJson: beforeSnap,
-        afterJson: snapshotCashCount(saved),
-      },
-    })
-    return { row: saved, audit: au }
+  const { action, row, audit } = await commitDailyCashClosing({
+    user: req.user,
+    storeKey: req.body?.storeKey,
+    date: req.body?.date,
+    breakdown: req.body?.breakdown,
+    diffReason: req.body?.diffReason,
+    reason: req.body?.reason,
   })
 
   res.json({
@@ -2310,107 +2607,14 @@ dailyInventoryRouter.post('/daily-inventory/cash/closing', wrap(async (req, res)
 
 dailyInventoryRouter.post('/daily-inventory/cash/revise', wrap(async (req, res) => {
   if (!dbReady()) throw makeError('数据库未配置', 503)
-  if (!isAdminOrDev(req.user)) {
-    throw makeError('仅管理员或开发者可执行受控修正', 403, 'ADMIN_REQUIRED')
-  }
-  const now = getShanghaiNow()
-  const storeKey = assertStoreAccess(req.user, req.body?.storeKey)
-  const { dateStr, dateObj } = parseDateStr(req.body?.date, now.dateStr)
-  assertNotFutureDate(dateStr, now.dateStr)
-
-  const reviseReason = String(req.body?.reviseReason ?? req.body?.reason ?? '').trim()
-  if (reviseReason.length < 2) {
-    throw makeError('受控修正必须填写不少于 2 个字的修正原因', 400, 'REASON_REQUIRED')
-  }
-
-  const existing = await prisma.dailyCashCount.findUnique({
-    where: { storeKey_date: { storeKey, date: dateObj } },
-  })
-
-  const hasOpeningInput = req.body?.openingBreakdown !== undefined && req.body?.openingBreakdown !== null
-  const hasClosingInput = req.body?.closingBreakdown !== undefined && req.body?.closingBreakdown !== null
-  if (!hasOpeningInput && !hasClosingInput && !existing) {
-    throw makeError('请至少填写早班或晚班点钞张数', 400, 'EMPTY_CASH_REVISE')
-  }
-
-  const openingParsed = hasOpeningInput ? normalizeCashBreakdown(req.body.openingBreakdown) : null
-  const closingParsed = hasClosingInput ? normalizeCashBreakdown(req.body.closingBreakdown) : null
-
-  const nextOpeningCents = openingParsed ? openingParsed.cents : (existing?.openingCents ?? null)
-  const nextOpeningBreakdown = openingParsed ? openingParsed.breakdown : (existing?.openingBreakdownJson ?? null)
-  const nextClosingCents = closingParsed ? closingParsed.cents : (existing?.closingCents ?? null)
-  const nextClosingBreakdown = closingParsed ? closingParsed.breakdown : (existing?.closingBreakdownJson ?? null)
-
-  const nextDiffCents = nextOpeningCents !== null && nextClosingCents !== null
-    ? nextClosingCents - nextOpeningCents
-    : null
-  const nextDiffReason = req.body?.diffReason !== undefined
-    ? String(req.body.diffReason || '').trim().slice(0, 300)
-    : (existing?.diffReason || '')
-
-  if (nextDiffCents !== null && nextDiffCents !== 0 && nextDiffReason.length < 2) {
-    throw makeError('晚班与早班存在差额，请填写不少于 2 个字的差额原因', 400, 'DIFF_REASON_REQUIRED')
-  }
-
-  const operatorId = req.user.id || ''
-  const operatorName = userDisplayName(req.user)
-  const beforeSnap = snapshotCashCount(existing)
-
-  const { row, audit } = await prisma.$transaction(async (tx) => {
-    const nowTime = new Date()
-    const saved = existing
-      ? await tx.dailyCashCount.update({
-          where: { id: existing.id },
-          data: {
-            openingCents: nextOpeningCents,
-            openingBreakdownJson: nextOpeningBreakdown,
-            openingUserId: openingParsed && !existing.openingUserId ? operatorId : existing.openingUserId,
-            openingUserName: openingParsed && !existing.openingUserName ? operatorName : existing.openingUserName,
-            openingSubmittedAt: openingParsed && !existing.openingSubmittedAt ? nowTime : existing.openingSubmittedAt,
-            closingCents: nextClosingCents,
-            closingBreakdownJson: nextClosingBreakdown,
-            closingUserId: closingParsed && !existing.closingUserId ? operatorId : existing.closingUserId,
-            closingUserName: closingParsed && !existing.closingUserName ? operatorName : existing.closingUserName,
-            closingSubmittedAt: closingParsed && !existing.closingSubmittedAt ? nowTime : existing.closingSubmittedAt,
-            diffCents: nextDiffCents,
-            diffReason: nextDiffReason,
-            version: { increment: 1 },
-          },
-        })
-      : await tx.dailyCashCount.create({
-          data: {
-            id: `dcc-${crypto.randomUUID()}`,
-            storeKey,
-            date: dateObj,
-            openingCents: nextOpeningCents,
-            openingBreakdownJson: nextOpeningBreakdown,
-            openingUserId: openingParsed ? operatorId : '',
-            openingUserName: openingParsed ? operatorName : '',
-            openingSubmittedAt: openingParsed ? nowTime : null,
-            closingCents: nextClosingCents,
-            closingBreakdownJson: nextClosingBreakdown,
-            closingUserId: closingParsed ? operatorId : '',
-            closingUserName: closingParsed ? operatorName : '',
-            closingSubmittedAt: closingParsed ? nowTime : null,
-            diffCents: nextDiffCents,
-            diffReason: nextDiffReason,
-            version: 1,
-          },
-        })
-
-    const au = await tx.dailyCashCountAudit.create({
-      data: {
-        id: `dcca-${crypto.randomUUID()}`,
-        cashCountId: saved.id,
-        action: 'admin_revise',
-        operatorUserId: operatorId,
-        operatorName,
-        reason: reviseReason.slice(0, 300),
-        beforeJson: beforeSnap,
-        afterJson: snapshotCashCount(saved),
-      },
-    })
-    return { row: saved, audit: au }
+  const { row, audit } = await commitDailyCashRevise({
+    user: req.user,
+    storeKey: req.body?.storeKey,
+    date: req.body?.date,
+    openingBreakdown: req.body?.openingBreakdown,
+    closingBreakdown: req.body?.closingBreakdown,
+    diffReason: req.body?.diffReason,
+    reviseReason: req.body?.reviseReason ?? req.body?.reason ?? '',
   })
 
   res.json({
