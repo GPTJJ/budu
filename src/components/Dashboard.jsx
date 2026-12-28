@@ -523,18 +523,22 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
         <MobileBottomNav
           view={view}
           user={user}
+          aiOpen={aiOpen}
           onNavigate={handleNavigate}
           onMore={() => setSidebarOpen(true)}
+          onOpenAi={openAiAssistant}
         />
         <PwaInstallPrompt authenticated />
-        {aiStatus.allowed && aiStatus.enabled && !isPosView && (
+        {!isPosView && (
           <AiAssistantFab onClick={openAiAssistant} hidden={aiOpen} />
         )}
-        {(aiMounted || aiOpen) && aiStatus.allowed && aiStatus.enabled && (
+        {(aiMounted || aiOpen) && (
           <Suspense fallback={null}>
             <AiAssistantDrawer
               open={aiOpen}
               origin={aiOrigin}
+              allowed={Boolean(aiStatus.allowed)}
+              serviceEnabled={Boolean(aiStatus.enabled)}
               remainingToday={aiStatus.remainingToday}
               dailyLimit={aiStatus.dailyLimit}
               canViewPayroll={Boolean(aiStatus.canViewPayroll)}

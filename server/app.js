@@ -1096,11 +1096,39 @@ export function createApp({ onlineCheckoutRuntime = null, storeServiceRuntime = 
       ...req.body,
       // 账号管理页不编辑小程序管理台授权时，保留原值，避免被重置为角色默认
       mpConsole: req.body.mpConsole ?? target.permissions?.mpConsole,
+      aiAssistant: req.body.aiAssistant !== undefined ? req.body.aiAssistant === true : target.permissions?.aiAssistant === true,
       sweetCardProductionTest: hasSweetCardProductionTestAccess(target),
     }, target.role, target.assetCenter === true)
     const updated = await updateUser(target.id, {
       permissions,
       assetCenter: permissions.modules[MODULE_KEYS.ASSET_CENTER] === true,
+      permissionsUpdatedAt: new Date().toISOString(),
+      permissionsUpdatedBy: req.user.username,
+    })
+    res.json({ user: userPublic(updated) })
+  })
+
+  // 柚白（AI 助手）逐人使用权限开关：仅 developer / admin 可调用，严格只改 permissions.aiAssistant 布尔值，绝不触碰任何其他权限字段
+  app.put('/api/admin/users/:id/ai-access', requireAuth, async (req, res) => {
+    if (!req.user || req.user.status !== 'active' || (req.user.role !== 'developer' && req.user.role !== 'admin')) {
+      return res.status(403).json({ error: '仅开发者或管理员可调整柚白使用权限' })
+    }
+    const users = await listUsers()
+    const target = findInternalUser(users, req.params.id)
+    if (!target) return res.status(404).json({ error: '账号不存在' })
+    if (target.role === 'developer' || target.role === 'admin') {
+      return res.status(400).json({ error: '开发者与管理员默认已开通柚白使用权限' })
+    }
+    const enabled = req.body?.enabled === true
+    const currentPerms = target.permissions && typeof target.permissions === 'object' && !Array.isArray(target.permissions)
+      ? target.permissions
+      : {}
+    const permissions = normalizeAccountPermissions({
+      ...currentPerms,
+      aiAssistant: enabled,
+    }, target.role, target.assetCenter === true)
+    const updated = await updateUser(target.id, {
+      permissions,
       permissionsUpdatedAt: new Date().toISOString(),
       permissionsUpdatedBy: req.user.username,
     })

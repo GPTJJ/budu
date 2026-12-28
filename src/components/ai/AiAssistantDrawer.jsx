@@ -902,6 +902,8 @@ function ArchivePreviewModal({ card, onClose }) {
 export default function AiAssistantDrawer({
   open = true,
   origin = null,
+  allowed = true,
+  serviceEnabled = true,
   remainingToday = null,
   dailyLimit = null,
   canViewPayroll = false,
@@ -1434,7 +1436,7 @@ export default function AiAssistantDrawer({
                 <h2 className="truncate text-sm font-bold text-ink">柚白</h2>
                 <p className="truncate text-[11px] text-ink-tertiary">
                   budu 经营中枢
-                  {typeof remainingToday === 'number' && typeof dailyLimit === 'number'
+                  {allowed && typeof remainingToday === 'number' && typeof dailyLimit === 'number'
                     ? ` · 今日剩余 ${remainingToday}/${dailyLimit}`
                     : ''}
                 </p>
@@ -1464,7 +1466,7 @@ export default function AiAssistantDrawer({
             </div>
           </div>
 
-          {effectivePrivacy && (
+          {allowed && serviceEnabled && effectivePrivacy && (
             <div className="flex items-center gap-1.5 rounded-lg border border-amber-200/80 bg-amber-50/80 px-2.5 py-1.5 text-[11px] text-amber-800">
               <EyeOff className="h-3.5 w-3.5 shrink-0" />
               <span>当前处于防窥模式，回答可能包含经营金额，请注意周围环境。</span>
@@ -1477,7 +1479,23 @@ export default function AiAssistantDrawer({
           data-pull-to-refresh-ignore="true"
           className="flex flex-1 flex-col gap-3 px-4 py-4"
         >
-          {messages.length === 0 ? (
+          {!allowed ? (
+            <div data-testid="ai-assistant-unauthorized" className="flex flex-1 flex-col items-center justify-center gap-3 px-4 text-center">
+              <div className="grid h-14 w-14 place-items-center rounded-full bg-budusky-50 text-2xl" aria-hidden="true">🔒</div>
+              <p className="text-[15px] font-bold text-ink">暂未开通柚白使用权限</p>
+              <p className="max-w-[260px] text-xs leading-6 text-ink-secondary">
+                暂未开通柚白使用权限，如需使用请联系管理员在「账号授权」中开通。
+              </p>
+            </div>
+          ) : !serviceEnabled ? (
+            <div data-testid="ai-assistant-disabled" className="flex flex-1 flex-col items-center justify-center gap-3 px-4 text-center">
+              <div className="grid h-14 w-14 place-items-center rounded-full bg-slate-100 text-2xl" aria-hidden="true">⏳</div>
+              <p className="text-[15px] font-bold text-ink">柚白服务暂未启用</p>
+              <p className="max-w-[260px] text-xs leading-6 text-ink-secondary">
+                当前服务端尚未开启或完成配置，请稍后再试。
+              </p>
+            </div>
+          ) : messages.length === 0 ? (
             <div className="flex flex-1 flex-col justify-center gap-4 py-4">
               <div className="text-center">
                 <p className="text-sm font-semibold text-ink">想先看哪项经营数据？</p>
@@ -1587,6 +1605,7 @@ export default function AiAssistantDrawer({
           <div ref={scrollEndRef} />
         </OverlayScrollRegion>
 
+        {allowed && serviceEnabled && (
         <OverlayFooter className="border-t border-slate-200/60 bg-[#FFFEFB]/75 px-3 pt-2.5 pb-3">
           <input
             ref={fileInputRef}
@@ -1814,6 +1833,7 @@ export default function AiAssistantDrawer({
             </div>
           </div>
         </OverlayFooter>
+        )}
         </section>
       </div>
       {previewCard && <ArchivePreviewModal card={previewCard} onClose={() => setPreviewCard(null)} />}

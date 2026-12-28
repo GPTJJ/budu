@@ -353,10 +353,18 @@ export function createAiAssistantRouter({
     const todayStr = getShanghaiNow().dateStr
     const used = allowed ? getUsedToday(req.user?.id, todayStr) : 0
     const remainingToday = allowed ? Math.max(0, config.dailyLimit - used) : 0
+    const serviceReady = config.enabled && config.configured
+    let reason = 'ok'
+    if (!req.user || req.user.status !== 'active') reason = 'inactive'
+    else if (!allowed) reason = 'forbidden'
+    else if (!config.enabled) reason = 'disabled'
+    else if (!config.configured) reason = 'unconfigured'
     res.json({
       ok: true,
+      canUse: allowed,
       allowed,
-      enabled: allowed ? (config.enabled && config.configured) : false,
+      reason,
+      enabled: allowed ? serviceReady : false,
       configured: allowed ? config.configured : false,
       model: allowed && config.enabled && config.configured ? config.model : '',
       dailyLimit: allowed ? config.dailyLimit : 0,
@@ -392,7 +400,7 @@ export function createAiAssistantRouter({
 
       if (!canUseAiAssistant(req.user, { allowBoundManager: config.allowBoundManager })) {
         writeTranscribeAudit({ requestId, user: req.user, status: 'forbidden', startedAt })
-        return res.status(403).json({ error: '仅管理员或开发者可使用语音转写' })
+        return res.status(403).json({ error: '暂未开通柚白使用权限' })
       }
       if (!config.enabled || !config.configured) {
         writeTranscribeAudit({ requestId, user: req.user, status: 'disabled', startedAt })
@@ -494,7 +502,7 @@ export function createAiAssistantRouter({
   router.get('/ai/exports/:exportId', (req, res) => {
     const config = getConfig()
     if (!canUseAiAssistant(req.user, { allowBoundManager: config.allowBoundManager })) {
-      return res.status(403).json({ error: '仅管理员或开发者可下载导出文件' })
+      return res.status(403).json({ error: '暂未开通柚白使用权限' })
     }
     const result = activeExportStore.get(req.params.exportId, req.user)
     if (!result.ok) {
@@ -524,7 +532,7 @@ export function createAiAssistantRouter({
 
     if (!canUseAiAssistant(req.user, { allowBoundManager: config.allowBoundManager })) {
       writeAudit({ requestId, user: req.user, model: '', toolNames, toolRounds, status: 'forbidden', startedAt, imageCount, fileCount, fileExts })
-      return res.status(403).json({ error: '仅管理员或开发者可使用 AI 助手' })
+      return res.status(403).json({ error: '暂未开通柚白使用权限' })
     }
 
     if (!config.enabled || !config.configured) {

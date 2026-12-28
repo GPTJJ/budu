@@ -217,7 +217,7 @@ export default function AiAssistantFab({ onClick, hidden = false }) {
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerCancel}
       onClick={handleClick}
-      className={`budu-no-callout youbai-fab-transition fixed right-4 bottom-[calc(5.75rem+env(safe-area-inset-bottom))] z-30 inline-flex h-[58px] w-[58px] min-h-[58px] min-w-[58px] appearance-none select-none items-center justify-center border-0 bg-transparent p-0 [box-shadow:none] [outline:none] [filter:none] [-webkit-tap-highlight-color:transparent] lg:bottom-7 lg:right-7 ${
+      className={`budu-no-callout youbai-fab-transition fixed right-4 bottom-[calc(5.75rem+env(safe-area-inset-bottom))] z-30 hidden h-[58px] w-[58px] min-h-[58px] min-w-[58px] appearance-none select-none items-center justify-center border-0 bg-transparent p-0 [box-shadow:none] [outline:none] [filter:none] [-webkit-tap-highlight-color:transparent] lg:bottom-7 lg:right-7 lg:inline-flex ${
         hidden
           ? 'pointer-events-none scale-[0.72] opacity-0'
           : dragging

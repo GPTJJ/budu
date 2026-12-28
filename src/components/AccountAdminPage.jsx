@@ -442,6 +442,7 @@ function PermissionModal({ user, onClose, onSaved }) {
   const [reportCostView, setReportCostView] = useState(user.permissions?.reportCostView === true)
   const [reportLaborView, setReportLaborView] = useState(user.permissions?.reportLaborView === true)
   const [reportCostManage, setReportCostManage] = useState(user.permissions?.reportCostManage === true)
+  const [aiAssistant, setAiAssistant] = useState(user.permissions?.aiAssistant === true)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
@@ -469,6 +470,7 @@ function PermissionModal({ user, onClose, onSaved }) {
     setReportCostView(false)
     setReportLaborView(false)
     setReportCostManage(false)
+    setAiAssistant(user.role === 'developer' || user.role === 'admin')
   }
   const submit = async () => {
     setBusy(true)
@@ -491,6 +493,7 @@ function PermissionModal({ user, onClose, onSaved }) {
           reportCostView,
           reportLaborView,
           reportCostManage: reportCostView && reportLaborView && reportCostManage,
+          aiAssistant: user.role === 'developer' || user.role === 'admin' || aiAssistant,
         }),
       })
       await onSaved()
@@ -629,6 +632,25 @@ function PermissionModal({ user, onClose, onSaved }) {
           <label className="flex min-h-10 cursor-pointer items-center gap-2 text-xs font-medium text-slate-600"><input type="checkbox" checked={reportLaborView} onChange={(event) => { setReportLaborView(event.target.checked); if (!event.target.checked) setReportCostManage(false) }} className="h-4 w-4 accent-budu-500" />{t('允许查看工资及人工附加成本')}</label>
           <label className={`flex min-h-10 items-center gap-2 text-xs font-medium ${reportCostView && reportLaborView ? 'cursor-pointer text-slate-600' : 'cursor-not-allowed text-slate-300'}`}><input type="checkbox" checked={reportCostManage} disabled={!reportCostView || !reportLaborView} onChange={(event) => setReportCostManage(event.target.checked)} className="h-4 w-4 accent-budu-500 disabled:opacity-40" />{t('允许维护成本配置（独立高风险能力）')}</label>
         </section>
+        <section className="mt-3 rounded-xl border border-budusky-200/80 bg-budusky-50/60 p-3">
+          <p className="text-xs font-bold text-slate-700">{t('柚白（AI 助手）使用权限')}</p>
+          <p className="mt-1 text-[11px] leading-5 text-slate-500">{t('仅控制是否可打开并使用柚白对话；薪酬、档案馆、开票及跨店数据范围仍严格按账号原有权限校验。')}</p>
+          {user.role === 'developer' || user.role === 'admin' ? (
+            <p className="mt-2 inline-flex items-center gap-1 rounded-lg bg-budusky-100 px-2.5 py-1 text-xs font-semibold text-budusky-700">
+              ✓ {t('默认已开通（角色内置）')}
+            </p>
+          ) : (
+            <label className="mt-2 flex min-h-10 cursor-pointer items-center gap-2 text-xs font-semibold text-slate-700">
+              <input
+                type="checkbox"
+                checked={aiAssistant}
+                onChange={(event) => setAiAssistant(event.target.checked)}
+                className="h-4 w-4 accent-budu-500"
+              />
+              {t('允许使用柚白（AI 助手）')}
+            </label>
+          )}
+        </section>
         {user.permissionsUpdatedAt && <p className="mt-3 text-[11px] text-slate-400">{t('最近修改：{time} · {operator}', { time: new Date(user.permissionsUpdatedAt).toLocaleString(), operator: user.permissionsUpdatedBy || '开发者' })}</p>}
         {error && <p className="mt-3 text-xs font-medium text-rose-500">{error}</p>}
         <div className="mt-5 flex flex-wrap gap-2">
@@ -645,12 +667,15 @@ function PermissionModal({ user, onClose, onSaved }) {
  * 账号卡片（移动端单列 / 桌面端双列网格）
  * 纯视觉重构：数据、角色切换、操作入口与弹窗逻辑与改造前完全一致。
  */
-function AccountCard({ u, isSelf, currentUser, onChangeRole, onPermission, onBindStore, onSetName, onBindStaff, onResetPassword, onDelete }) {
+function AccountCard({ u, isSelf, currentUser, onChangeRole, onPermission, onToggleAiAccess, aiBusy, onBindStore, onSetName, onBindStaff, onResetPassword, onDelete }) {
   const showStoreBind = u.role !== 'developer' && u.role !== 'public'
   const showStaffBind = ['staff', 'manager'].includes(u.role)
   const showPermissions = !['public', 'developer', 'cashier'].includes(u.role)
   const showBindStoreBtn = u.role !== 'developer' && u.role !== 'public' && u.role !== 'finance' && u.role !== 'admin'
   const showSetNameBtn = u.role !== 'public' && !isSelf
+  const isAiBuiltin = u.role === 'developer' || u.role === 'admin'
+  const aiEnabled = isAiBuiltin || u.permissions?.aiAssistant === true
+  const canToggleAi = Boolean(currentUser && (currentUser.role === 'developer' || currentUser.role === 'admin') && !isAiBuiltin && u.role !== 'public')
 
   return (
     <div className="rounded-[20px] bg-white p-[18px] shadow-[0_4px_20px_rgba(27,37,61,0.05)] transition-shadow hover:shadow-[0_6px_24px_rgba(27,37,61,0.09)]">
@@ -703,6 +728,32 @@ function AccountCard({ u, isSelf, currentUser, onChangeRole, onPermission, onBin
 
           {/* 特殊权限 Tag（自动换行） */}
           <div className="mt-2 flex flex-wrap gap-1.5">
+            {isAiBuiltin ? (
+              <span className="inline-flex items-center gap-1 rounded-lg bg-budusky-50 px-2 py-1 text-xs font-medium text-budusky-700">
+                ✓ {t('柚白：默认已开通（角色内置）')}
+              </span>
+            ) : canToggleAi ? (
+              <button
+                type="button"
+                role="switch"
+                aria-checked={aiEnabled}
+                disabled={aiBusy}
+                onClick={() => onToggleAiAccess(u, !aiEnabled)}
+                data-testid={`ai-access-toggle-${u.id}`}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-xs font-semibold transition disabled:opacity-50 ${
+                  aiEnabled
+                    ? 'border-budusky-200 bg-budusky-50 text-budusky-700 hover:bg-budusky-100'
+                    : 'border-slate-200 bg-slate-50 text-slate-500 hover:bg-slate-100'
+                }`}
+              >
+                <span className={`inline-block h-2 w-2 rounded-full ${aiEnabled ? 'bg-budusky-500' : 'bg-slate-300'}`} />
+                {aiBusy ? t('保存中…') : aiEnabled ? t('柚白使用权限：已开通') : t('柚白使用权限：未开通')}
+              </button>
+            ) : (
+              <span className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium ${aiEnabled ? 'bg-budusky-50 text-budusky-700' : 'bg-slate-100 text-slate-500'}`}>
+                {aiEnabled ? `✓ ${t('柚白：已开通')}` : t('柚白：未开通')}
+              </span>
+            )}
             {u.permissions?.inventoryTransferAll && (
               <span className="inline-flex items-center gap-1 rounded-lg bg-[#ecfaf1] px-2 py-1 text-xs font-medium text-[#24a65a]">
                 ✓ {t('库存调拨全权限')}
@@ -828,6 +879,28 @@ export default function AccountAdminPage({ currentUser, onBack }) {
   const [permissionTarget, setPermissionTarget] = useState(null)
   const [roleTarget, setRoleTarget] = useState(null)
   const [createOpen, setCreateOpen] = useState(false)
+  const [aiBusyId, setAiBusyId] = useState('')
+
+  const toggleAiAccess = async (target, enabled) => {
+    setAiBusyId(target.id)
+    setError('')
+    try {
+      await api(`/admin/users/${target.id}/ai-access`, {
+        method: 'PUT',
+        body: JSON.stringify({ enabled }),
+      })
+      await load()
+      try {
+        const bc = 'BroadcastChannel' in window ? new BroadcastChannel('budu-auth-sync') : null
+        bc?.postMessage({ type: 'auth-changed' })
+        bc?.close()
+      } catch { /* 轮询兜底 */ }
+    } catch (err) {
+      setError(t(err.message))
+    } finally {
+      setAiBusyId('')
+    }
+  }
 
   const load = async () => {
     setLoading(true)
@@ -949,6 +1022,8 @@ export default function AccountAdminPage({ currentUser, onBack }) {
               currentUser={currentUser}
               onChangeRole={changeRole}
               onPermission={setPermissionTarget}
+              aiBusy={aiBusyId === u.id}
+              onToggleAiAccess={toggleAiAccess}
               onBindStore={(target) => (['manager', 'staff'].includes(target.role) ? setRoleTarget({ user: target, role: target.role }) : setBindTarget(target))}
               onSetName={(target) => {
                 const name = window.prompt(t('设置持有人姓名（用于审批/抄送显示）'), target.displayName || '')

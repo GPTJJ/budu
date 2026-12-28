@@ -188,6 +188,7 @@ export const ACCOUNT_PERMISSION_KEYS = Object.freeze({
   DAILY_ENTRY: 'dailyEntry',
   SWEET_CARD: 'sweetCard',
   SWEET_CARD_PRODUCTION_TEST: 'sweetCardProductionTest',
+  AI_ASSISTANT: 'aiAssistant',
   SWEET_CARD_POS_REDEEM: 'sweetCardPosRedeem',
 })
 
@@ -307,6 +308,8 @@ export function normalizeAccountPermissions(value, role = 'staff', legacyAssetCe
     [ACCOUNT_PERMISSION_KEYS.REPORT_COST_MANAGE]:
       role === 'developer' || (role !== 'cashier' && source[ACCOUNT_PERMISSION_KEYS.REPORT_COST_MANAGE] === true),
     [ACCOUNT_PERMISSION_KEYS.DEVELOPER_SENSITIVE_RECORD_DELETE]: role === 'developer',
+    [ACCOUNT_PERMISSION_KEYS.AI_ASSISTANT]:
+      role === 'developer' || role === 'admin' || source[ACCOUNT_PERMISSION_KEYS.AI_ASSISTANT] === true,
     [ACCOUNT_PERMISSION_KEYS.DAILY_ENTRY]: normalizeDailyEntryCapabilities(
       source[ACCOUNT_PERMISSION_KEYS.DAILY_ENTRY],
       role,
@@ -525,10 +528,11 @@ export function canAccessProcurementStore(user, storeKey) {
   return canUseProcurement(user) && (isProcurementDeveloper(user) || (Array.isArray(user.storeKeys) && user.storeKeys.includes(storeKey)))
 }
 
-/** 管理层 AI 助手访问判定：一期默认仅在职 developer / admin；可按配置放开给已绑定门店的 manager。 */
+/** 柚白（AI 助手）访问判定（fail-closed）：默认仅在职 developer / admin；其他角色仅当账号授权显式开启 aiAssistant === true（或按配置放开给已绑定门店的 manager）时放行。 */
 export function canUseAiAssistant(user, { allowBoundManager = false } = {}) {
   if (!user || user.status !== 'active') return false
   if (user.role === 'developer' || user.role === 'admin') return true
+  if (user.permissions?.[ACCOUNT_PERMISSION_KEYS.AI_ASSISTANT] === true) return true
   if (allowBoundManager && user.role === 'manager') {
     const hasStores = Array.isArray(user.storeKeys) && user.storeKeys.some((key) => String(key || '').trim())
     return hasStores && user.bindingComplete !== false
