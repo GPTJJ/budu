@@ -558,7 +558,7 @@ dailyEntryUpgradeRouter.get('/pos/daily-summary', wrap(async (req, res) => {
   const [orders, entries, refunds] = await Promise.all([
     prisma.order.findMany({
       where: buildRecognizedRevenueWhere({ storeId: { in: storeIds }, businessDate: { not: null } }),
-      include: { payments: true },
+      include: { payments: true, items: true },
     }),
     prisma.dailyEntry.findMany({ where: { storeKey: { in: storeIds } } }),
     prisma.refund.findMany({
@@ -586,12 +586,24 @@ dailyEntryUpgradeRouter.get('/pos/daily-summary', wrap(async (req, res) => {
       refundAmount: 0n,
       discountAmount: 0n,
       orderCount: 0,
+      itemCount: 0,
+      itemOriginalSales: 0n,
+      itemEffectiveSales: 0n,
       byChannel: { wechat: 0n, alipay: 0n, cash: 0n, other: 0n },
     }
     group.originalSales += order.subtotal
     group.effectiveSales += order.payableAmount
     group.discountAmount += order.discountAmount
     group.orderCount += 1
+    for (const item of order.items || []) {
+      const qty = Number(item.quantity) || 0
+      if (qty <= 0) continue
+      group.itemCount += qty
+      if (!item.isGift) {
+        group.itemOriginalSales += BigInt(item.unitPrice || 0n) * BigInt(qty)
+      }
+      group.itemEffectiveSales += BigInt(item.actualAmount || 0n)
+    }
     for (const pay of order.payments || []) {
       if (pay.status === 'success') {
         const channel = ['wechat', 'alipay', 'cash'].includes(pay.channel) ? pay.channel : 'other'
@@ -614,6 +626,9 @@ dailyEntryUpgradeRouter.get('/pos/daily-summary', wrap(async (req, res) => {
       refundAmount: 0n,
       discountAmount: 0n,
       orderCount: 0,
+      itemCount: 0,
+      itemOriginalSales: 0n,
+      itemEffectiveSales: 0n,
       byChannel: { wechat: 0n, alipay: 0n, cash: 0n, other: 0n },
     }
     group.refundAmount += refund.refundAmount
@@ -631,6 +646,9 @@ dailyEntryUpgradeRouter.get('/pos/daily-summary', wrap(async (req, res) => {
       originalSalesCents: toStr(group.originalSales),
       effectiveSalesCents: toStr(group.effectiveSales),
       ord: group.orderCount,
+      dish: group.itemCount,
+      dishRevCents: toStr(group.itemOriginalSales),
+      dishIncCents: toStr(group.itemEffectiveSales),
       refundCents: toStr(group.refundAmount),
       discountCents: toStr(group.discountAmount),
       avgCents: toStr(group.orderCount > 0 ? effective / BigInt(group.orderCount) : 0n),

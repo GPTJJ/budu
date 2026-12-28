@@ -50,17 +50,95 @@ test('O：作废原因必填、限长并拒绝控制字符', () => {
   assert.throws(() => normalizeOrderCancelReason('重复\n下单'), (error) => error.status === 400)
 })
 
-test('R：营收仅统计支付成功、无退款的完成订单', () => {
+function matchesRecognizedWhere(where, order) {
+  if (!where) return true
+  if (Array.isArray(where.AND)) return where.AND.every((cond) => matchesRecognizedWhere(cond, order))
+  if (Array.isArray(where.OR)) return where.OR.some((cond) => matchesRecognizedWhere(cond, order))
+  return Object.entries(where).every(([key, expected]) => {
+    const actual = order[key]
+    if (expected && typeof expected === 'object' && !Array.isArray(expected)) {
+      if ('in' in expected) return expected.in.includes(actual)
+      if ('some' in expected) return Array.isArray(actual) && actual.some((row) => matchesRecognizedWhere(expected.some, row))
+      if ('none' in expected) {
+        const list = Array.isArray(actual) ? actual : []
+        return !list.some((row) => matchesRecognizedWhere(expected.none, row))
+      }
+      if ('is' in expected) return actual != null && matchesRecognizedWhere(expected.is, actual)
+    }
+    return actual === expected
+  })
+}
+
+test('R：营收仅统计 PAYMENT 成功或 EXTERNAL+CONFIRMED 且无退款的完成订单', () => {
   const scope = { storeId: 'chaowai' }
-  assert.deepEqual(buildRecognizedRevenueWhere(scope), {
+  const where = buildRecognizedRevenueWhere(scope)
+  assert.deepEqual(where, {
     AND: [
       scope,
       { status: { in: ['paid', 'completed'] } },
       { paymentStatus: 'paid' },
-      { payments: { some: { status: 'success' } } },
+      {
+        OR: [
+          { settlementAuthority: 'PAYMENT', payments: { some: { status: 'success' } } },
+          { settlementAuthority: 'EXTERNAL', externalSettlement: { is: { status: 'CONFIRMED' } } },
+        ],
+      },
       { refunds: { none: {} } },
     ],
   })
+
+  const base = { storeId: 'chaowai', status: 'completed', paymentStatus: 'paid', refunds: [] }
+  // 1. PAYMENT 成功 → 计入
+  assert.equal(matchesRecognizedWhere(where, {
+    ...base,
+    settlementAuthority: 'PAYMENT',
+    payments: [{ status: 'success' }],
+    externalSettlement: null,
+  }), true)
+  // 2. EXTERNAL + CONFIRMED → 计入
+  assert.equal(matchesRecognizedWhere(where, {
+    ...base,
+    settlementAuthority: 'EXTERNAL',
+    payments: [],
+    externalSettlement: { status: 'CONFIRMED' },
+  }), true)
+  // 3. EXTERNAL 非 CONFIRMED → 排除
+  for (const esStatus of ['PENDING', 'FAILED', 'CANCELLED', 'REFUNDED', 'PARTIALLY_REFUNDED']) {
+    assert.equal(matchesRecognizedWhere(where, {
+      ...base,
+      settlementAuthority: 'EXTERNAL',
+      payments: [],
+      externalSettlement: { status: esStatus },
+    }), false, `EXTERNAL status=${esStatus} should be excluded`)
+  }
+  assert.equal(matchesRecognizedWhere(where, {
+    ...base,
+    settlementAuthority: 'EXTERNAL',
+    payments: [],
+    externalSettlement: null,
+  }), false)
+  // 4. 纯甜意卡全额支付（无 payments 行）→ 暂不放行
+  assert.equal(matchesRecognizedWhere(where, {
+    ...base,
+    settlementAuthority: 'PAYMENT',
+    sweetCardAmount: 1500n,
+    payableAmount: 1500n,
+    payments: [],
+    externalSettlement: null,
+  }), false)
+  // 5. 有退款订单（PAYMENT / EXTERNAL）→ 排除
+  assert.equal(matchesRecognizedWhere(where, {
+    ...base,
+    settlementAuthority: 'PAYMENT',
+    payments: [{ status: 'success' }],
+    refunds: [{ id: 'rf-1' }],
+  }), false)
+  assert.equal(matchesRecognizedWhere(where, {
+    ...base,
+    settlementAuthority: 'EXTERNAL',
+    externalSettlement: { status: 'CONFIRMED' },
+    refunds: [{ id: 'rf-2' }],
+  }), false)
 })
 
 test('Q：unresolvedWechatPayment 只命中未决微信支付，终态不命中', async () => {

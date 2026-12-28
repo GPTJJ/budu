@@ -8,6 +8,14 @@ export function posDailyMetrics(row) {
   const rev = row.originalSalesCents == null
     ? inc + dis + refund
     : centsToYuan(row.originalSalesCents)
-  return { inc, dis, rev, ord: Number(row.ord) || 0 }
+  return {
+    inc,
+    dis,
+    rev,
+    ord: Number(row.ord) || 0,
+    dish: Number(row.dish) || 0,
+    dishRev: centsToYuan(row.dishRevCents),
+    dishInc: centsToYuan(row.dishIncCents),
+  }
 }
 

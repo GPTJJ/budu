@@ -262,7 +262,7 @@ export function dailyRows(monthKey, storeKey) {
     if (!String(row.date || '').startsWith(monthKey)) continue
     if (storeKey !== 'all' && row.storeKey !== storeKey) continue
     const d = String(row.date).slice(5)
-    const { inc, dis, rev, ord } = posDailyMetrics(row)
+    const { inc, dis, rev, ord, dish, dishRev, dishInc } = posDailyMetrics(row)
     if (storeKey === 'all') {
       let cur = map.get(d)
       if (!cur) {
@@ -274,9 +274,12 @@ export function dailyRows(monthKey, storeKey) {
       cur.rev += rev
       cur.dis += dis
       cur.ord += ord
+      cur.dish += dish
+      cur.dishRev += dishRev
+      cur.dishInc += dishInc
       cur.pos = true
     } else {
-      const cur = { d, inc, rev, dis, ord, local: true, pos: true, refundCents: row.refundCents, discountCents: row.discountCents }
+      const cur = { d, inc, rev, dis, ord, dish, dishRev, dishInc, local: true, pos: true, refundCents: row.refundCents, discountCents: row.discountCents }
       for (const f of SUM_FIELDS) if (!(f in cur)) cur[f] = 0
       map.set(d, cur)
     }

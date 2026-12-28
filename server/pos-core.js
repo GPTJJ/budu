@@ -221,7 +221,9 @@ export function normalizeOrderCancelReason(value) {
 }
 
 /**
- * 营收只认“已成功收款且从未进入退款流程”的干净订单。
+ * 营收只认“已完成有效结算且从未进入退款流程”的干净订单。
+ * - PAYMENT 结算权威：须存在 status = 'success' 的 Payment 记录（暂不放行纯甜意卡全额支付无 Payment 行订单）。
+ * - EXTERNAL 结算权威：须存在 status = 'CONFIRMED' 的 ExternalSettlement 记录。
  * 待支付/失败/异常订单，以及存在任意退款记录的订单，都不能进入营收、订单数和销量。
  */
 export function buildRecognizedRevenueWhere(scope = {}) {
@@ -230,7 +232,12 @@ export function buildRecognizedRevenueWhere(scope = {}) {
       scope,
       { status: { in: ['paid', 'completed'] } },
       { paymentStatus: 'paid' },
-      { payments: { some: { status: 'success' } } },
+      {
+        OR: [
+          { settlementAuthority: 'PAYMENT', payments: { some: { status: 'success' } } },
+          { settlementAuthority: 'EXTERNAL', externalSettlement: { is: { status: 'CONFIRMED' } } },
+        ],
+      },
       { refunds: { none: {} } },
     ],
   }
