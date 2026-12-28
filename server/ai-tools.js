@@ -358,22 +358,34 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
     type: 'function',
     function: {
       name: 'get_miniprogram_overview_and_orders',
-      description: '查询小程序管理台的纯本地 PostgreSQL 只读数据与多维下钻分析：概览成交/待发货/退款、待发货订单摘要（已脱敏）、交易分析与商品榜、按日/商品/状态/退款拆解、等长上一周期环比对比（comparePrev）、发布异常项排查（includeAnomalies）。支持写入 exportDatasetId 供 generate_export_file 一键导出 Excel/PDF。返回附带 archiveLatestImportedAt 说明订单归档同步新鲜度。',
+      description: '查询小程序管理台的纯本地 PostgreSQL 只读数据与多维下钻分析：概览成交/待发货/退款、待发货订单摘要（已脱敏）、交易分析与商品榜、门店自提/快递配送（deliveryType）、订单状态（status）、自提门店（storeName）、快递承运商（carrier）筛选与分组、商品总额/运费/包邮单数/发货时长汇总、按日/商品/状态/退款/配送/门店/承运商拆解、环比对比（comparePrev）及发布异常排查（includeAnomalies）。支持写入 exportDatasetId 供 generate_export_file 一键导出 Excel/PDF。注意：archiveLatestImportedAt 表示最近一次发生订单新增或变更的写入时间（5 分钟定时同步会跳过无变化行而不刷新该字段）。',
       parameters: {
         type: 'object',
         properties: {
           section: {
             type: 'string',
             enum: ['overview', 'pending_shipments', 'analytics', 'products', 'refunds'],
-            description: '查询模块：overview（概览，默认）/ pending_shipments（待发货脱敏清单）/ analytics（交易分析与商品榜）/ products（商品上下架）/ refunds（退款汇总）。若传 startDate/endDate/groupBy/comparePrev/includeAnomalies 则自动走下钻分析模式。',
+            description: '查询模块：overview（概览，默认）/ pending_shipments（待发货脱敏清单）/ analytics（交易分析与商品榜）/ products（商品上下架）/ refunds（退款汇总）。若传 startDate/endDate/groupBy/deliveryType/status/storeName/carrier/comparePrev/includeAnomalies 则自动走下钻分析模式。',
           },
           days: { type: 'integer', minimum: 1, maximum: 90, description: '统计天数 1–90，下钻模式默认 7，analytics 兼容模式默认 30' },
           startDate: { type: 'string', description: '可选，下钻分析开始日期 YYYY-MM-DD（默认近 7 天，最长跨度 90 天）' },
           endDate: { type: 'string', description: '可选，下钻分析结束日期 YYYY-MM-DD（默认今日）' },
+          deliveryType: {
+            type: 'string',
+            enum: ['all', 'pickup', 'delivery', 'unknown'],
+            description: '可选，按配送/履约方式筛选：all（全部，默认）/ pickup（门店自提）/ delivery（快递配送）/ unknown（未标记）',
+          },
+          status: {
+            type: 'string',
+            enum: ['all', 'PENDING_PAYMENT', 'PENDING_SHIPMENT', 'PAID', 'SHIPPED', 'PENDING_REVIEW', 'COMPLETED', 'REFUNDED', 'CANCELLED'],
+            description: '可选，按订单状态筛选（默认 all）',
+          },
+          storeName: { type: 'string', description: '可选，按自提门店名关键词筛选（如 官舍 / 太古坊 / 西单 / 通盈，限 40 字）' },
+          carrier: { type: 'string', description: '可选，按快递承运商精确筛选（如 SF / JD / 美团跑腿 / 顺丰同城，限 40 字）' },
           groupBy: {
             type: 'string',
-            enum: ['summary', 'day', 'product', 'status', 'refund'],
-            description: '可选，下钻拆解维度：summary（汇总）/ day（按日趋势）/ product（商品动销 Top 20）/ status（订单状态分布）/ refund（退款状态与原因聚合）',
+            enum: ['summary', 'day', 'product', 'status', 'refund', 'delivery', 'store', 'carrier'],
+            description: '可选，下钻拆解维度：summary（汇总）/ day（按日趋势）/ product（商品动销 Top 20）/ status（订单状态分布）/ refund（退款状态与原因聚合）/ delivery（门店自提 vs 快递配送）/ store（按自提门店）/ carrier（按快递承运商）',
           },
           comparePrev: {
             type: 'boolean',
@@ -1038,6 +1050,10 @@ export function createAiToolRegistry({
         args.startDate
         || args.endDate
         || args.groupBy
+        || (args.deliveryType && args.deliveryType !== 'all')
+        || (args.status && args.status !== 'all')
+        || String(args.storeName || '').trim()
+        || String(args.carrier || '').trim()
         || args.comparePrev === true
         || args.includeAnomalies === true,
       )
@@ -1047,15 +1063,25 @@ export function createAiToolRegistry({
         const days = Number.isInteger(rawDays) ? Math.min(Math.max(rawDays, 1), 90) : 7
         const rawLimit = Number(args.limit)
         const limit = Number.isInteger(rawLimit) ? Math.min(Math.max(rawLimit, 1), 30) : 20
-        const groupBy = ['summary', 'day', 'product', 'status', 'refund'].includes(String(args.groupBy || 'summary'))
+        const groupBy = ['summary', 'day', 'product', 'status', 'refund', 'delivery', 'store', 'carrier'].includes(String(args.groupBy || 'summary'))
           ? String(args.groupBy || 'summary')
           : 'summary'
+        const deliveryType = ['all', 'pickup', 'delivery', 'unknown'].includes(String(args.deliveryType || 'all'))
+          ? String(args.deliveryType || 'all')
+          : 'all'
+        const statusFilter = String(args.status || 'all').trim() || 'all'
+        const storeNameFilter = String(args.storeName || '').trim().slice(0, 40)
+        const carrierFilter = String(args.carrier || '').trim().slice(0, 40)
 
         const data = await buildOnlineCatalogDrilldown(user, {
           startDate: String(args.startDate || '').trim(),
           endDate: String(args.endDate || '').trim(),
           days,
           groupBy,
+          deliveryType,
+          status: statusFilter,
+          storeName: storeNameFilter,
+          carrier: carrierFilter,
           comparePrev: args.comparePrev === true,
           includeAnomalies: args.includeAnomalies === true,
           limit,
@@ -1075,27 +1101,46 @@ export function createAiToolRegistry({
           ...(suffix ? { unit: suffix } : {}),
         } : null
 
+        const formatDeliveryRows = (list) => (Array.isArray(list) ? list : []).map((d) => ({
+          deliveryType: d.deliveryType,
+          deliveryLabel: d.deliveryLabel,
+          orders: d.orders ?? 0,
+          paidOrders: d.paidOrders ?? 0,
+          paidYuan: centsToYuanText(d.paidCents),
+          refundedOrders: d.refundedOrders ?? 0,
+          refundYuan: centsToYuanText(d.refundCents),
+        }))
+
         const out = {
           ok: true,
           mode: 'drilldown',
           groupBy: data.groupBy,
+          deliveryType: data.deliveryType || deliveryType,
+          filters: data.filters || { deliveryType, status: statusFilter },
           range: data.range,
           unit: '元（yuan）',
           privacyNotice,
           archiveLatestImportedAt: data.archiveLatestImportedAt || null,
           truncated: Boolean(data.truncated),
-          freshnessNote: '小程序订单来自本地只读归档镜像，如需秒级最新微信订单请先在管理台同步',
+          freshnessNote: '小程序订单来自本地只读归档镜像（每 5 分钟定时同步，无变化行不刷新 importedAt，故 archiveLatestImportedAt 表示最近一次订单新增/变更写入时间）',
           totals: {
             orders: data.totals?.orders ?? 0,
             paidOrders: data.totals?.paidOrders ?? 0,
             cancelled: data.totals?.cancelled ?? 0,
+            goodsYuan: centsToYuanText(data.totals?.goodsCents),
+            shippingYuan: centsToYuanText(data.totals?.shippingCents),
+            totalYuan: centsToYuanText(data.totals?.totalCents),
             grossYuan: centsToYuanText(data.totals?.grossCents),
             paidYuan: centsToYuanText(data.totals?.paidCents),
             refundYuan: centsToYuanText(data.totals?.refundCents),
             refundedOrders: data.totals?.refundedOrders ?? 0,
             refundRatePct: data.totals?.refundRate != null ? `${data.totals.refundRate}%` : null,
             avgOrderYuan: centsToYuanText(data.totals?.avgOrderCents),
+            freeShippingOrders: data.totals?.freeShippingOrders ?? 0,
+            paidShippingOrders: data.totals?.paidShippingOrders ?? 0,
           },
+          fulfillmentSummary: data.fulfillmentSummary || null,
+          deliverySummary: formatDeliveryRows(data.deliverySummary),
         }
 
         if (data.previousRange && data.comparison) {
@@ -1135,6 +1180,7 @@ export function createAiToolRegistry({
         if (Array.isArray(data.topProducts)) {
           out.topProducts = data.topProducts.map((p) => ({
             name: p.name,
+            ...(p.spec ? { spec: p.spec } : {}),
             quantity: p.quantity,
             orders: p.orders,
             amountYuan: centsToYuanText(p.amountCents),
@@ -1161,6 +1207,52 @@ export function createAiToolRegistry({
               name: '订单状态分布',
               columns: ['状态', '订单数', '实收净额(元)', '退款金额(元)'],
               rows: out.statusBreakdown.map((s) => [s.statusLabel, s.orders, s.paidYuan, s.refundYuan]),
+            })
+          }
+        }
+
+        if (Array.isArray(data.deliveryBreakdown)) {
+          out.deliveryBreakdown = formatDeliveryRows(data.deliveryBreakdown)
+          if (out.deliveryBreakdown.length > 0) {
+            sheets.push({
+              name: '配送方式分布',
+              columns: ['配送方式', '订单数', '已付款单数', '实收净额(元)', '退款单数', '退款金额(元)'],
+              rows: out.deliveryBreakdown.map((d) => [d.deliveryLabel, d.orders, d.paidOrders, d.paidYuan, d.refundedOrders, d.refundYuan]),
+            })
+          }
+        }
+
+        if (Array.isArray(data.storeBreakdown)) {
+          out.storeBreakdown = data.storeBreakdown.map((s) => ({
+            storeName: s.storeName,
+            orders: s.orders ?? 0,
+            paidOrders: s.paidOrders ?? 0,
+            paidYuan: centsToYuanText(s.paidCents),
+            refundedOrders: s.refundedOrders ?? 0,
+            refundYuan: centsToYuanText(s.refundCents),
+          }))
+          if (out.storeBreakdown.length > 0) {
+            sheets.push({
+              name: '自提门店分布',
+              columns: ['门店', '订单数', '已付款单数', '实收净额(元)', '退款单数', '退款金额(元)'],
+              rows: out.storeBreakdown.map((s) => [s.storeName, s.orders, s.paidOrders, s.paidYuan, s.refundedOrders, s.refundYuan]),
+            })
+          }
+        }
+
+        if (Array.isArray(data.carrierBreakdown)) {
+          out.carrierBreakdown = data.carrierBreakdown.map((c) => ({
+            carrier: c.carrier,
+            orders: c.orders ?? 0,
+            paidOrders: c.paidOrders ?? 0,
+            paidYuan: centsToYuanText(c.paidCents),
+            shippedOrders: c.shippedOrders ?? 0,
+          }))
+          if (out.carrierBreakdown.length > 0) {
+            sheets.push({
+              name: '承运商分布',
+              columns: ['承运商', '订单数', '已付款单数', '实收净额(元)', '已发货单数'],
+              rows: out.carrierBreakdown.map((c) => [c.carrier, c.orders, c.paidOrders, c.paidYuan, c.shippedOrders]),
             })
           }
         }

@@ -1205,11 +1205,29 @@ function calcDelta(current, previous) {
   return { current: cur, previous: prev, diff: abs, diffPct: pct }
 }
 
+const ARCHIVE_DELIVERY_LABEL = {
+  pickup: '门店自提',
+  delivery: '快递配送',
+  unknown: '未标记',
+}
+
+function normalizeDeliveryType(value) {
+  const v = String(value || '').trim().toLowerCase()
+  if (v === 'pickup') return 'pickup'
+  if (v === 'delivery') return 'delivery'
+  return 'unknown'
+}
+
+const DELIVERY_SORT_ORDER = { pickup: 0, delivery: 1, unknown: 2 }
+
 function aggregateArchivePeriod(archiveRows = []) {
   const byDay = new Map()
   const byProduct = new Map()
   const byStatus = new Map()
   const byRefundStatus = new Map()
+  const byDelivery = new Map()
+  const byStore = new Map()
+  const byCarrier = new Map()
 
   let orders = 0
   let paidOrders = 0
@@ -1217,7 +1235,16 @@ function aggregateArchivePeriod(archiveRows = []) {
   let refundedOrders = 0
   let grossCents = 0
   let paidCents = 0
+  let goodsCents = 0
+  let shippingCents = 0
+  let totalCents = 0
   let refundCents = 0
+  let freeShippingOrders = 0
+  let paidShippingOrders = 0
+  let shippedOrders = 0
+  let receivedOrders = 0
+  let shipDurationMsSum = 0
+  let shipDurationCount = 0
 
   for (const row of archiveRows) {
     orders += 1
@@ -1228,6 +1255,59 @@ function aggregateArchivePeriod(archiveRows = []) {
     }
     const stBucket = byStatus.get(status)
     stBucket.orders += 1
+
+    const dType = normalizeDeliveryType(row.deliveryType)
+    if (!byDelivery.has(dType)) {
+      byDelivery.set(dType, {
+        deliveryType: dType,
+        deliveryLabel: ARCHIVE_DELIVERY_LABEL[dType] || '未标记',
+        orders: 0,
+        paidOrders: 0,
+        paidCents: 0,
+        refundedOrders: 0,
+        refundCents: 0,
+      })
+    }
+    const dBucket = byDelivery.get(dType)
+    dBucket.orders += 1
+
+    const storeLabel = String(row.storeName || '').trim() || '未指定门店'
+    if (!byStore.has(storeLabel)) {
+      byStore.set(storeLabel, { storeName: storeLabel, orders: 0, paidOrders: 0, paidCents: 0, refundedOrders: 0, refundCents: 0 })
+    }
+    const storeBucket = byStore.get(storeLabel)
+    storeBucket.orders += 1
+
+    const carrierLabel = String(row.carrier || '').trim() || '未填写承运商'
+    if (!byCarrier.has(carrierLabel)) {
+      byCarrier.set(carrierLabel, { carrier: carrierLabel, orders: 0, paidOrders: 0, paidCents: 0, shippedOrders: 0 })
+    }
+    const carrierBucket = byCarrier.get(carrierLabel)
+    carrierBucket.orders += 1
+
+    goodsCents += Number(row.goodsCents || 0)
+    const rowShipping = Number(row.shippingCents || 0)
+    shippingCents += rowShipping
+    totalCents += Number(row.totalCents || 0)
+    if (dType === 'delivery') {
+      if (rowShipping > 0) paidShippingOrders += 1
+      else freeShippingOrders += 1
+    } else if (rowShipping > 0) {
+      paidShippingOrders += 1
+    }
+
+    if (row.shippedAt) {
+      shippedOrders += 1
+      carrierBucket.shippedOrders += 1
+      if (row.paidAt) {
+        const diffMs = new Date(row.shippedAt).getTime() - new Date(row.paidAt).getTime()
+        if (Number.isFinite(diffMs) && diffMs >= 0) {
+          shipDurationMsSum += diffMs
+          shipDurationCount += 1
+        }
+      }
+    }
+    if (row.receivedAt) receivedOrders += 1
 
     const day = shanghaiDayKey(row.createdAt)
     if (!byDay.has(day)) {
@@ -1246,6 +1326,8 @@ function aggregateArchivePeriod(archiveRows = []) {
     if (isRefunded) {
       refundedOrders += 1
       dayBucket.refundedOrders += 1
+      dBucket.refundedOrders += 1
+      storeBucket.refundedOrders += 1
       if (!byRefundStatus.has(status)) {
         byRefundStatus.set(status, { status, statusLabel, orders: 0, refundCents: 0 })
       }
@@ -1256,11 +1338,16 @@ function aggregateArchivePeriod(archiveRows = []) {
     refundCents += rowRefund
     dayBucket.refundCents += rowRefund
     stBucket.refundCents += rowRefund
+    dBucket.refundCents += rowRefund
+    storeBucket.refundCents += rowRefund
 
     const isPaid = Boolean(row.paidAt) || (status !== 'PENDING_PAYMENT' && status !== 'CANCELLED' && Number(row.paidCents || 0) > 0)
     if (isPaid) {
       paidOrders += 1
       dayBucket.paidOrders += 1
+      dBucket.paidOrders += 1
+      storeBucket.paidOrders += 1
+      carrierBucket.paidOrders += 1
       const amount = Number(row.paidCents || 0)
       const net = Math.max(0, amount - (status === 'REFUNDED' && rowRefund === 0 ? amount : rowRefund))
       grossCents += amount
@@ -1268,13 +1355,17 @@ function aggregateArchivePeriod(archiveRows = []) {
       dayBucket.grossCents += amount
       dayBucket.paidCents += net
       stBucket.paidCents += net
+      dBucket.paidCents += net
+      storeBucket.paidCents += net
+      carrierBucket.paidCents += net
 
       const items = Array.isArray(row.items) ? row.items : []
       for (const item of items) {
         const key = String(item?.productId || item?.productName || item?.name || 'unknown')
         const name = String(item?.productName || item?.name || key)
+        const spec = String(item?.spec || '').trim()
         if (!byProduct.has(key)) {
-          byProduct.set(key, { id: key, name, quantity: 0, orders: 0, amountCents: 0 })
+          byProduct.set(key, { id: key, name, spec, quantity: 0, orders: 0, amountCents: 0 })
         }
         const p = byProduct.get(key)
         p.quantity += Number(item?.qty ?? item?.quantity ?? 0) || 0
@@ -1286,13 +1377,38 @@ function aggregateArchivePeriod(archiveRows = []) {
 
   const refundRate = paidOrders ? Math.round((refundedOrders / paidOrders) * 1000) / 10 : 0
   const avgOrderCents = paidOrders ? Math.round(grossCents / paidOrders) : 0
+  const avgShipHours = shipDurationCount > 0 ? Math.round((shipDurationMsSum / shipDurationCount / 3600000) * 10) / 10 : null
 
   return {
-    totals: { orders, paidOrders, cancelled, grossCents, paidCents, refundCents, refundedOrders, refundRate, avgOrderCents },
+    totals: {
+      orders,
+      paidOrders,
+      cancelled,
+      goodsCents,
+      shippingCents,
+      totalCents,
+      grossCents,
+      paidCents,
+      refundCents,
+      refundedOrders,
+      refundRate,
+      avgOrderCents,
+      freeShippingOrders,
+      paidShippingOrders,
+    },
+    fulfillmentSummary: {
+      shippedOrders,
+      receivedOrders,
+      cancelledOrders: cancelled,
+      avgShipHours,
+    },
     byDay,
     byProduct,
     byStatus,
     byRefundStatus,
+    byDelivery,
+    byStore,
+    byCarrier,
   }
 }
 
@@ -1305,13 +1421,22 @@ export async function buildOnlineCatalogDrilldown(user, {
   endDate = '',
   days = 7,
   groupBy = 'summary',
+  deliveryType = 'all',
+  status = 'all',
+  storeName = '',
+  carrier = '',
   comparePrev = false,
   includeAnomalies = false,
   limit = 20,
 } = {}, db = prisma) {
   requireConsole(user, 'data')
 
-  const validGroup = ['summary', 'day', 'product', 'status', 'refund'].includes(groupBy) ? groupBy : 'summary'
+  const validGroup = ['summary', 'day', 'product', 'status', 'refund', 'delivery', 'store', 'carrier'].includes(groupBy) ? groupBy : 'summary'
+  const validDelivery = ['all', 'pickup', 'delivery', 'unknown'].includes(deliveryType) ? deliveryType : 'all'
+  const rawStatus = String(status || 'all').trim()
+  const validStatus = rawStatus === 'all' || Object.prototype.hasOwnProperty.call(ARCHIVE_STATE_LABEL, rawStatus) ? rawStatus : 'all'
+  const storeFilter = String(storeName || '').trim().slice(0, 40)
+  const carrierFilter = String(carrier || '').trim().slice(0, 40)
   const safeLimit = integer(limit, '条数上限', { min: 1, max: 30, fallback: 20 })
   const todayStr = shanghaiTodayDateStr()
 
@@ -1335,16 +1460,44 @@ export async function buildOnlineCatalogDrilldown(user, {
   const archiveSelect = {
     createdAt: true,
     status: true,
+    deliveryType: true,
+    storeName: true,
+    carrier: true,
+    goodsCents: true,
+    shippingCents: true,
+    totalCents: true,
     paidAt: true,
     paidCents: true,
     refundCents: true,
+    shippedAt: true,
+    receivedAt: true,
+    cancelledAt: true,
     items: true,
     importedAt: true,
   }
 
+  const buildArchiveWhere = (gte, lte) => {
+    const where = { createdAt: { gte, lte } }
+    if (validDelivery === 'pickup' || validDelivery === 'delivery') {
+      where.deliveryType = validDelivery
+    } else if (validDelivery === 'unknown') {
+      where.deliveryType = { notIn: ['pickup', 'delivery'] }
+    }
+    if (validStatus !== 'all') {
+      where.status = validStatus
+    }
+    if (storeFilter) {
+      where.storeName = { contains: storeFilter }
+    }
+    if (carrierFilter) {
+      where.carrier = { equals: carrierFilter }
+    }
+    return where
+  }
+
   const queries = [
     db.onlineOrderArchive.findMany({
-      where: { createdAt: { gte: rangeStart, lte: rangeEnd } },
+      where: buildArchiveWhere(rangeStart, rangeEnd),
       select: archiveSelect,
       take: 3000,
     }),
@@ -1363,7 +1516,7 @@ export async function buildOnlineCatalogDrilldown(user, {
     }
     queries.push(
       db.onlineOrderArchive.findMany({
-        where: { createdAt: { gte: prevRange.gte, lte: prevRange.lte } },
+        where: buildArchiveWhere(prevRange.gte, prevRange.lte),
         select: archiveSelect,
         take: 3000,
       }),
@@ -1407,13 +1560,25 @@ export async function buildOnlineCatalogDrilldown(user, {
   const latestImported = archiveMeta?._max?.importedAt || null
 
   const current = aggregateArchivePeriod(archiveRows)
+  const deliverySummary = [...current.byDelivery.values()].sort(
+    (a, b) => (DELIVERY_SORT_ORDER[a.deliveryType] ?? 9) - (DELIVERY_SORT_ORDER[b.deliveryType] ?? 9),
+  )
   const result = {
     ok: true,
     groupBy: validGroup,
+    deliveryType: validDelivery,
+    filters: {
+      deliveryType: validDelivery,
+      status: validStatus,
+      ...(storeFilter ? { storeName: storeFilter } : {}),
+      ...(carrierFilter ? { carrier: carrierFilter } : {}),
+    },
     range: { startDate: startStr, endDate: endStr, days: spanDays },
     archiveLatestImportedAt: latestImported ? new Date(latestImported).toISOString() : null,
     truncated: archiveRows.length >= 3000,
     totals: current.totals,
+    fulfillmentSummary: current.fulfillmentSummary,
+    deliverySummary,
   }
 
   if (comparePrev && prevRange) {
@@ -1438,6 +1603,12 @@ export async function buildOnlineCatalogDrilldown(user, {
       .slice(0, safeLimit)
   } else if (validGroup === 'status') {
     result.statusBreakdown = [...current.byStatus.values()].sort((a, b) => b.orders - a.orders)
+  } else if (validGroup === 'delivery') {
+    result.deliveryBreakdown = deliverySummary
+  } else if (validGroup === 'store') {
+    result.storeBreakdown = [...current.byStore.values()].sort((a, b) => b.orders - a.orders || b.paidCents - a.paidCents)
+  } else if (validGroup === 'carrier') {
+    result.carrierBreakdown = [...current.byCarrier.values()].sort((a, b) => b.orders - a.orders || b.paidCents - a.paidCents)
   } else if (validGroup === 'refund') {
     const reasonMap = new Map()
     const settleStatusMap = new Map()

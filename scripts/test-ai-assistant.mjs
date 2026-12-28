@@ -2683,3 +2683,302 @@ test('get_mp_coupons includeReport=true：复用优惠券报表、fail-closed 40
   assert.equal(fbRes.report, null)
   assert.match(fbRes.reportError, /尚未完成配置/)
 })
+
+test('小程序订单下钻配送方式：pickup / delivery / unknown 分组、筛选、空区间与零 PII', async () => {
+  const devUser = { id: 'dev-1', role: 'developer', status: 'active' }
+  const nowImported = new Date('2026-12-28T01:00:00.000Z')
+  const capturedCalls = []
+  const allRows = [
+    {
+      createdAt: new Date('2026-12-27T04:00:00.000Z'),
+      status: 'COMPLETED',
+      deliveryType: 'pickup',
+      paidAt: new Date('2026-12-27T04:01:00.000Z'),
+      paidCents: 6000,
+      refundCents: 0,
+      items: [],
+      importedAt: nowImported,
+      recipientName: 'SECRET_NAME',
+      recipientPhone: '13900001111',
+      recipientAddress: 'SECRET_ADDR',
+    },
+    {
+      createdAt: new Date('2026-12-26T04:00:00.000Z'),
+      status: 'SHIPPED',
+      deliveryType: 'pickup',
+      paidAt: new Date('2026-12-26T04:01:00.000Z'),
+      paidCents: 4000,
+      refundCents: 0,
+      items: [],
+      importedAt: nowImported,
+    },
+    {
+      createdAt: new Date('2026-12-25T04:00:00.000Z'),
+      status: 'COMPLETED',
+      deliveryType: 'delivery',
+      paidAt: new Date('2026-12-25T04:01:00.000Z'),
+      paidCents: 9000,
+      refundCents: 0,
+      items: [],
+      importedAt: nowImported,
+    },
+    {
+      createdAt: new Date('2026-12-24T04:00:00.000Z'),
+      status: 'REFUNDED',
+      deliveryType: '',
+      paidAt: new Date('2026-12-24T04:01:00.000Z'),
+      paidCents: 3000,
+      refundCents: 3000,
+      items: [],
+      importedAt: nowImported,
+    },
+  ]
+
+  const mockDb = {
+    onlineOrderArchive: {
+      findMany: async (args) => {
+        capturedCalls.push(args)
+        const dtFilter = args.where?.deliveryType
+        const gte = args.where?.createdAt?.gte
+        const lte = args.where?.createdAt?.lte
+        let rows = allRows
+        if (gte) rows = rows.filter((r) => r.createdAt >= gte)
+        if (lte) rows = rows.filter((r) => r.createdAt <= lte)
+        if (dtFilter === 'pickup' || dtFilter === 'delivery') {
+          return rows.filter((r) => r.deliveryType === dtFilter)
+        }
+        if (dtFilter && Array.isArray(dtFilter.notIn)) {
+          return rows.filter((r) => !dtFilter.notIn.includes(r.deliveryType))
+        }
+        return rows
+      },
+      aggregate: async () => ({ _max: { importedAt: nowImported } }),
+    },
+  }
+
+  // 1. groupBy='delivery' 全量分组
+  const allRes = await buildOnlineCatalogDrilldown(devUser, {
+    startDate: '2026-12-19',
+    endDate: '2026-12-28',
+    groupBy: 'delivery',
+  }, mockDb)
+  assert.equal(allRes.ok, true)
+  assert.equal(allRes.deliveryType, 'all')
+  assert.equal(allRes.deliveryBreakdown.length, 3)
+  assert.equal(allRes.deliveryBreakdown[0].deliveryType, 'pickup')
+  assert.equal(allRes.deliveryBreakdown[0].deliveryLabel, '门店自提')
+  assert.equal(allRes.deliveryBreakdown[0].orders, 2)
+  assert.equal(allRes.deliveryBreakdown[0].paidCents, 10000)
+  assert.equal(allRes.deliveryBreakdown[1].deliveryType, 'delivery')
+  assert.equal(allRes.deliveryBreakdown[1].deliveryLabel, '快递配送')
+  assert.equal(allRes.deliveryBreakdown[1].orders, 1)
+  assert.equal(allRes.deliveryBreakdown[2].deliveryType, 'unknown')
+  assert.equal(allRes.deliveryBreakdown[2].deliveryLabel, '未标记')
+  assert.equal(allRes.deliveryBreakdown[2].orders, 1)
+  assert.equal(allRes.deliveryBreakdown[2].refundedOrders, 1)
+  assert.equal(capturedCalls[0].select.deliveryType, true)
+  assert.equal(Boolean(capturedCalls[0].select.recipientName), false)
+  assert.equal(Boolean(capturedCalls[0].select.recipientPhone), false)
+  assert.equal(Boolean(capturedCalls[0].select.recipientAddress), false)
+
+  // 2. deliveryType='pickup' 筛选
+  const pickupRes = await buildOnlineCatalogDrilldown(devUser, {
+    startDate: '2026-12-19',
+    endDate: '2026-12-28',
+    deliveryType: 'pickup',
+  }, mockDb)
+  assert.equal(pickupRes.totals.orders, 2)
+  assert.equal(pickupRes.deliverySummary.length, 1)
+  assert.equal(pickupRes.deliverySummary[0].deliveryLabel, '门店自提')
+
+  // 3. deliveryType='unknown' 筛选
+  const unknownRes = await buildOnlineCatalogDrilldown(devUser, {
+    startDate: '2026-12-19',
+    endDate: '2026-12-28',
+    deliveryType: 'unknown',
+  }, mockDb)
+  assert.equal(unknownRes.totals.orders, 1)
+  assert.equal(unknownRes.deliverySummary[0].deliveryLabel, '未标记')
+
+  // 4. 空区间
+  const emptyRes = await buildOnlineCatalogDrilldown(devUser, {
+    startDate: '2026-01-01',
+    endDate: '2026-01-10',
+    groupBy: 'delivery',
+  }, mockDb)
+  assert.equal(emptyRes.totals.orders, 0)
+  assert.deepEqual(emptyRes.deliveryBreakdown, [])
+
+  // 5. 通过 createAiToolRegistry 验证工具自动进入 drilldown、写导出 sheet 且零 PII
+  const registry = createAiToolRegistry({
+    buildOnlineCatalogDrilldown: (u, opts) => buildOnlineCatalogDrilldown(u, opts, mockDb),
+  })
+  const context = { exportDatasets: new Map(), generatedFiles: [] }
+  const toolRes = JSON.parse(await registry.execute('get_miniprogram_overview_and_orders', {
+    days: 10,
+    deliveryType: 'pickup',
+    groupBy: 'delivery',
+  }, devUser, context))
+  assert.equal(toolRes.ok, true)
+  assert.equal(toolRes.mode, 'drilldown')
+  assert.equal(toolRes.deliveryType, 'pickup')
+  assert.equal(toolRes.totals.orders, 2)
+  assert.equal(toolRes.deliveryBreakdown[0].paidYuan, '100.00')
+  assert.equal(context.exportDatasets.has('mp_drilldown_1'), true)
+  assert.equal(context.exportDatasets.get('mp_drilldown_1').sheets[0].name, '配送方式分布')
+  const toolJson = JSON.stringify(toolRes)
+  for (const forbidden of ['SECRET_NAME', '13900001111', 'SECRET_ADDR']) {
+    assert.equal(toolJson.includes(forbidden), false, `delivery drilldown must not contain ${forbidden}`)
+  }
+})
+
+test('小程序订单下钻全量 B 类独立列：storeName/carrier/status/运费包邮/发货时效/商品spec 与零 raw PII', async () => {
+  const devUser = { id: 'dev-1', role: 'developer', status: 'active' }
+  const nowImported = new Date('2026-12-27T13:45:02.318Z')
+  const capturedSelects = []
+  const allRows = [
+    {
+      createdAt: new Date('2026-12-27T04:00:00.000Z'),
+      status: 'COMPLETED',
+      deliveryType: 'pickup',
+      storeName: '北京官舍店',
+      carrier: '',
+      goodsCents: 6000,
+      shippingCents: 0,
+      totalCents: 6000,
+      paidAt: new Date('2026-12-27T04:00:00.000Z'),
+      paidCents: 6000,
+      refundCents: 0,
+      shippedAt: null,
+      receivedAt: new Date('2026-12-27T06:00:00.000Z'),
+      cancelledAt: null,
+      items: [{ productId: 'p1', productName: '太妃糖12颗礼盒', spec: '经典装', qty: 1, lineAmountCent: 6000 }],
+      importedAt: nowImported,
+    },
+    {
+      createdAt: new Date('2026-12-26T04:00:00.000Z'),
+      status: 'SHIPPED',
+      deliveryType: 'delivery',
+      storeName: '',
+      carrier: 'SF',
+      goodsCents: 12000,
+      shippingCents: 1200,
+      totalCents: 13200,
+      paidAt: new Date('2026-12-26T04:00:00.000Z'),
+      paidCents: 13200,
+      refundCents: 0,
+      shippedAt: new Date('2026-12-26T06:00:00.000Z'),
+      receivedAt: null,
+      cancelledAt: null,
+      items: [{ productId: 'p1', productName: '太妃糖12颗礼盒', spec: '经典装', qty: 2, lineAmountCent: 12000 }],
+      importedAt: nowImported,
+    },
+    {
+      createdAt: new Date('2026-12-25T04:00:00.000Z'),
+      status: 'COMPLETED',
+      deliveryType: 'delivery',
+      storeName: '',
+      carrier: '美团跑腿',
+      goodsCents: 8000,
+      shippingCents: 0,
+      totalCents: 8000,
+      paidAt: new Date('2026-12-25T04:00:00.000Z'),
+      paidCents: 8000,
+      refundCents: 0,
+      shippedAt: new Date('2026-12-25T05:00:00.000Z'),
+      receivedAt: new Date('2026-12-25T05:30:00.000Z'),
+      cancelledAt: null,
+      items: [],
+      importedAt: nowImported,
+    },
+  ]
+
+  const mockDb = {
+    onlineOrderArchive: {
+      findMany: async (args) => {
+        capturedSelects.push(args.select)
+        let rows = allRows
+        const where = args.where || {}
+        if (where.deliveryType === 'pickup' || where.deliveryType === 'delivery') {
+          rows = rows.filter((r) => r.deliveryType === where.deliveryType)
+        }
+        if (where.status) {
+          rows = rows.filter((r) => r.status === where.status)
+        }
+        if (where.storeName?.contains) {
+          rows = rows.filter((r) => String(r.storeName || '').includes(where.storeName.contains))
+        }
+        if (where.carrier?.equals) {
+          rows = rows.filter((r) => r.carrier === where.carrier.equals)
+        }
+        return rows
+      },
+      aggregate: async () => ({ _max: { importedAt: nowImported } }),
+    },
+  }
+
+  // 1. groupBy='store'
+  const storeRes = await buildOnlineCatalogDrilldown(devUser, {
+    startDate: '2026-12-20',
+    endDate: '2026-12-28',
+    groupBy: 'store',
+  }, mockDb)
+  assert.equal(storeRes.totals.goodsCents, 26000)
+  assert.equal(storeRes.totals.shippingCents, 1200)
+  assert.equal(storeRes.totals.totalCents, 27200)
+  assert.equal(storeRes.totals.freeShippingOrders, 1)
+  assert.equal(storeRes.totals.paidShippingOrders, 1)
+  assert.equal(storeRes.fulfillmentSummary.shippedOrders, 2)
+  assert.equal(storeRes.fulfillmentSummary.receivedOrders, 2)
+  assert.equal(storeRes.fulfillmentSummary.avgShipHours, 1.5)
+  assert.equal(storeRes.storeBreakdown.some((s) => s.storeName === '北京官舍店' && s.orders === 1), true)
+  assert.equal(storeRes.storeBreakdown.some((s) => s.storeName === '未指定门店' && s.orders === 2), true)
+
+  // 2. groupBy='carrier' + carrier filter
+  const carrierRes = await buildOnlineCatalogDrilldown(devUser, {
+    startDate: '2026-12-20',
+    endDate: '2026-12-28',
+    groupBy: 'carrier',
+    carrier: 'SF',
+  }, mockDb)
+  assert.equal(carrierRes.totals.orders, 1)
+  assert.equal(carrierRes.carrierBreakdown[0].carrier, 'SF')
+  assert.equal(carrierRes.carrierBreakdown[0].shippedOrders, 1)
+
+  // 3. storeName + status filter
+  const filteredRes = await buildOnlineCatalogDrilldown(devUser, {
+    startDate: '2026-12-20',
+    endDate: '2026-12-28',
+    storeName: '官舍',
+    status: 'COMPLETED',
+    groupBy: 'product',
+  }, mockDb)
+  assert.equal(filteredRes.totals.orders, 1)
+  assert.equal(filteredRes.topProducts[0].spec, '经典装')
+
+  // 4. 严格校验 select 不拉取 raw 或任何 PII
+  for (const sel of capturedSelects) {
+    assert.equal(Boolean(sel.raw), false)
+    assert.equal(Boolean(sel.recipientName), false)
+    assert.equal(Boolean(sel.recipientPhone), false)
+    assert.equal(Boolean(sel.recipientAddress), false)
+    assert.equal(Boolean(sel.trackingNo), false)
+    assert.equal(Boolean(sel.transactionId), false)
+  }
+
+  // 5. 工具层导出表生成 + 新鲜度口径说明
+  const registry = createAiToolRegistry({
+    buildOnlineCatalogDrilldown: (u, opts) => buildOnlineCatalogDrilldown(u, opts, mockDb),
+  })
+  const context = { exportDatasets: new Map(), generatedFiles: [] }
+  const toolRes = JSON.parse(await registry.execute('get_miniprogram_overview_and_orders', {
+    days: 10,
+    groupBy: 'store',
+  }, devUser, context))
+  assert.equal(toolRes.ok, true)
+  assert.equal(toolRes.totals.shippingYuan, '12.00')
+  assert.equal(toolRes.totals.freeShippingOrders, 1)
+  assert.equal(toolRes.fulfillmentSummary.avgShipHours, 1.5)
+  assert.match(toolRes.freshnessNote, /无变化行不刷新 importedAt/)
+  assert.equal(context.exportDatasets.get('mp_drilldown_1').sheets[0].name, '自提门店分布')
+})
