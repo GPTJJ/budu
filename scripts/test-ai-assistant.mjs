@@ -20,6 +20,12 @@ import {
 } from '../server/online-catalog.js'
 import { summarizePendingStoreServices } from '../server/v2.js'
 import { buildAssetCenterSummarySafe, canUseAiAssetCenterTool, loadArchiveCardsByIds } from '../server/asset-center.js'
+import {
+  queryPosOrdersDrilldown,
+  queryInventoryAndCatalogHealth,
+  querySweetCardDetailsSafe,
+  queryActualAttendanceAggregate,
+} from '../server/ai-drilldown-queries.js'
 
 const FAKE_KEY = 'sk-test-placeholder-never-log-me-9999'
 
@@ -2282,7 +2288,7 @@ test('v1.6.1 引用式导出 exportDatasetId + format both、max_tokens>=4096 �
 
     const xlsxRes = await fetch(`${baseUrl}${xlsxMeta.downloadPath}`)
     const wb = XLSX.read(Buffer.from(await xlsxRes.arrayBuffer()), { type: 'buffer' })
-    assert.deepEqual(wb.SheetNames, ['调拨汇总', '货品明细', '汇总'])
+    assert.deepEqual(wb.SheetNames, ['调拨汇总', '货品明细', '货品与流向汇总', '汇总'])
     const sumSheetRows = XLSX.utils.sheet_to_json(wb.Sheets['调拨汇总'], { header: 1 })
     assert.equal(sumSheetRows[1][1], '通盈')
     assert.equal(sumSheetRows[1][2], '太古坊')
@@ -2981,4 +2987,275 @@ test('小程序订单下钻全量 B 类独立列：storeName/carrier/status/运�
   assert.equal(toolRes.fulfillmentSummary.avgShipHours, 1.5)
   assert.match(toolRes.freshnessNote, /无变化行不刷新 importedAt/)
   assert.equal(context.exportDatasets.get('mp_drilldown_1').sheets[0].name, '自提门店分布')
+})
+
+test('Pro Max POS 下钻：定额减免（满100减6+折扣+赠品守恒）、时段、退款原因、大单奖零姓名与同比环比/利润门控', async () => {
+  const devUser = { id: 'dev-1', role: 'developer', status: 'active' }
+  const noCostAdmin = {
+    id: 'adm-nocost',
+    role: 'admin',
+    status: 'active',
+    storeKeys: ['tongying'],
+    permissions: { reportSalesView: true, reportAllStores: true, reportCostView: false, reportLaborView: false },
+  }
+  const capturedSelects = []
+  const mockDb = {
+    order: {
+      findMany: async (args) => {
+        capturedSelects.push(args.select)
+        return [
+          {
+            id: 'o1',
+            storeId: 'tongying',
+            businessDate: new Date('2026-12-27T00:00:00.000Z'),
+            // 原价 120(非赠 100 + 赠 20) -> 9 折 90 -> 满减 6 -> 实付 84
+            subtotal: 12000n,
+            discountAmount: 3600n,
+            payableAmount: 8400n,
+            sweetCardAmount: 2000n,
+            discountPercent: 90,
+            status: 'completed',
+            paymentStatus: 'paid',
+            orderSource: 'STORE_POS',
+            settlementAuthority: 'PAYMENT',
+            createdAt: new Date('2026-12-27T06:00:00.000Z'),
+            completedAt: new Date('2026-12-27T06:05:00.000Z'), // 北京时间 14:05
+            items: [
+              { unitPrice: 10000n, quantity: 1, isGift: false, discountAmount: 1600n, actualAmount: 8400n, sweetCardRedeemedAmount: 2000n },
+              { unitPrice: 2000n, quantity: 1, isGift: true, discountAmount: 2000n, actualAmount: 0n, sweetCardRedeemedAmount: 0n },
+            ],
+            payments: [{ channel: 'wechat', amount: 6400n }],
+            externalSettlement: null,
+            refunds: [],
+          },
+          {
+            id: 'o2',
+            storeId: 'tongying',
+            businessDate: new Date('2026-12-27T00:00:00.000Z'),
+            subtotal: 5000n,
+            discountAmount: 0n,
+            payableAmount: 5000n,
+            sweetCardAmount: 0n,
+            discountPercent: 100,
+            status: 'partially_refunded',
+            paymentStatus: 'partially_refunded',
+            orderSource: 'MEITUAN',
+            settlementAuthority: 'EXTERNAL',
+            createdAt: new Date('2026-12-27T07:00:00.000Z'),
+            completedAt: new Date('2026-12-27T07:05:00.000Z'), // 北京时间 15:05
+            items: [
+              { unitPrice: 5000n, quantity: 1, isGift: false, discountAmount: 0n, actualAmount: 5000n, sweetCardRedeemedAmount: 0n },
+            ],
+            payments: [],
+            externalSettlement: { settlementType: 'PLATFORM', amountCents: 5000n, status: 'PARTIALLY_REFUNDED' },
+            refunds: [{ refundAmount: 1000n, providerRefundAmount: 1000n, sweetCardRefundAmount: 0n, reason: '少发退款' }],
+          },
+        ]
+      },
+    },
+    bigOrderBonus: {
+      findMany: async (args) => {
+        assert.equal(Boolean(args.select.staffName), false)
+        assert.equal(Boolean(args.select.employeeId), false)
+        return [{ storeKey: 'tongying', amountCents: 50000n, bonusCents: 1500n }]
+      },
+    },
+  }
+
+  const pd = await queryPosOrdersDrilldown(devUser, { from: '2026-12-27', to: '2026-12-27' }, mockDb)
+  assert.equal(pd.settledOrderCount, 2)
+  assert.equal(pd.giftOrderCount, 1)
+  assert.equal(pd.giftDiscountCents, '2000')
+  assert.equal(pd.percentDiscountCents, '1000')
+  assert.equal(pd.reductionOrderCount, 1)
+  assert.equal(pd.reductionCents, '600')
+  assert.equal(pd.totalDiscountCents, '3600')
+  assert.equal(pd.sweetCardCents, '2000')
+  assert.equal(pd.platformOrderCount, 1)
+  assert.equal(pd.platformRevenueCents, '4000')
+  assert.deepEqual(pd.hourlySeries.map((h) => h.hour), ['14:00', '15:00'])
+  assert.equal(pd.refundSummary.byReason[0].reason, '少发退款')
+  assert.equal(pd.bigOrderBonusSummary.totalBonusCents, '1500')
+  assert.equal(pd.bigOrderBonusSummary.byStore[0].storeName, '北京通盈中心店')
+  assert.equal(Boolean(capturedSelects[0].cashierNameSnapshot), false)
+
+  // 通过 registry 验证 compare + includeProfit 门控 + exportDatasetId
+  const registry = createAiToolRegistry({
+    db: mockDb,
+    reportQueryService: {
+      summary: async () => ({
+        range: { from: '2026-12-27', to: '2026-12-27' },
+        businessDate: '2026-12-27',
+        stores: [{ storeKey: 'tongying', storeName: '通盈' }],
+        metrics: { revenue: { valueCents: '12400' }, orderCount: { value: '2' }, aov: { valueCents: '6200' }, grossSales: { valueCents: '17000' }, discount: { valueCents: '3600' }, refund: { valueCents: '1000' } },
+        storeComparison: [{ storeKey: 'tongying', storeName: '通盈', revenueCents: '12400', orderCount: 2, aovCents: '6200', coverageState: 'COMPLETE', coveredDays: 1, uncoveredDays: 0 }],
+        channelComposition: { rows: [] },
+        settlementComposition: { rows: [] },
+        coverage: {},
+      }),
+      dashboard: async () => ({
+        comparison: { mode: 'previous', range: { from: '2026-12-26', to: '2026-12-26' } },
+        comparisons: {
+          revenue: { currentValue: '12400', comparisonValue: '0', changeBps: null, coverage: { state: 'COMPLETE' } },
+          orderCount: { currentValue: '2', comparisonValue: '1', changeBps: '10000', coverage: { state: 'COMPLETE' } },
+        },
+        trend: { granularity: 'DAY', points: [{ key: '2026-12-27', from: '2026-12-27', to: '2026-12-27', revenueCents: '12400', orderCount: '2', aovCents: '6200', coverage: { state: 'COMPLETE' } }] },
+      }),
+    },
+    operatingCostAuthority: {
+      report: async () => ({ state: 'EXACT', totals: { revenueCents: '12400', cogsCents: '4000', laborCents: '2000', rentCents: '1000', utilityCents: '200', otherCents: '100' }, exactOperatingProfitCents: '5100', profitMarginBps: '4112', stores: [] }),
+    },
+  })
+  assert.equal(registry.definitions.length, 12)
+  const ctx = { exportDatasets: new Map(), generatedFiles: [] }
+  const deniedProfit = JSON.parse(await registry.execute('get_sales_summary', {
+    from: '2026-12-27',
+    to: '2026-12-27',
+    compare: 'previous',
+    includeTrend: true,
+    includeProfit: true,
+    includePosDrilldown: true,
+  }, noCostAdmin, ctx))
+  assert.equal(deniedProfit.ok, true)
+  assert.equal(deniedProfit.profit.available, false)
+  assert.equal(deniedProfit.profit.status, 403)
+  assert.equal(deniedProfit.comparisons.revenue.changePct, null)
+  assert.equal(deniedProfit.comparisons.orderCount.changePct, '100.00%')
+  assert.equal(deniedProfit.posDrilldown.reductionYuan, '6.00')
+  assert.equal(deniedProfit.exportDatasetId, 'sales_1')
+  assert.equal(ctx.exportDatasets.has('sales_1'), true)
+})
+
+test('Pro Max 库存/SKU健康、调拨时效异常、甜意卡批次策略、出勤汇总与全版块导出', async () => {
+  const devUser = { id: 'dev-1', role: 'developer', status: 'active' }
+  const noCostAdmin = {
+    id: 'adm-nocost',
+    role: 'admin',
+    status: 'active',
+    storeKeys: ['tongying'],
+    permissions: { modules: { 'product-center': true }, reportCostView: false },
+  }
+  const now = Date.now()
+  const mockDb = {
+    stockBalance: {
+      findMany: async () => [
+        { storeKey: 'tongying', quantity: 0, minQty: 5, item: { name: '礼盒A', unit: '个', category: 'product' } },
+        { storeKey: 'tongying', quantity: 3, minQty: 5, item: { name: '耗材B', unit: '个', category: 'consumable' } },
+      ],
+    },
+    wasteRecord: {
+      findMany: async (args) => {
+        assert.equal(Boolean(args.select.operator), false)
+        return [{ storeKey: 'tongying', quantity: 2, reason: '破损', createdAt: new Date(now - 3600000), item: { name: '礼盒A', unit: '个' } }]
+      },
+    },
+    inventoryItem: {
+      findMany: async (args) => {
+        assert.equal(Boolean(args.select.sku), false)
+        assert.equal(Boolean(args.select.barcode), false)
+        return [
+          { id: 'i1', name: '缺成本商品', category: 'product', posCategory: '礼盒', productCategoryId: 'c1', isActive: true, salePriceCents: 5000n, costPriceCents: null },
+          { id: 'i2', name: '无分类缺价商品', category: 'product', posCategory: '', productCategoryId: null, isActive: true, salePriceCents: null, costPriceCents: 1000n },
+        ]
+      },
+    },
+    orderItem: {
+      groupBy: async () => [{ productId: 'i1' }],
+    },
+    sweetCardBatch: {
+      findMany: async (args) => {
+        assert.equal(Boolean(args.select.createdByName), false)
+        return [{ name: '圣诞商务批次', purpose: '送礼', faceValueCents: 50000n, cardCount: 10, totalInitialAmountCents: 500000n, validityType: 'FIXED', carrierType: 'PHYSICAL', bindingMode: 'OPTIONAL', createdAt: new Date(now) }]
+      },
+    },
+    sweetCardCategoryPolicy: { findMany: async () => [{ category: { name: '酒水' } }] },
+    sweetCardStorePolicy: { findMany: async () => [{ storeId: 'tongying' }] },
+    sweetCardAccount: { aggregate: async () => ({ _count: { _all: 3 }, _sum: { balanceCents: 15000n } }) },
+    sweetCardLedger: { groupBy: async () => [{ type: 'REDEEM', _count: { _all: 5 }, _sum: { amountCents: -10000n } }] },
+    dailyStoreStaff: {
+      findMany: async (args) => {
+        assert.equal(Boolean(args.select.staffNameSnapshot), false)
+        assert.equal(Boolean(args.select.employeeId), false)
+        return [
+          { storeId: 'tongying', date: new Date('2026-12-27T00:00:00.000Z'), scheduledHours: 8, actualHours: 7.5, attendanceStatus: 'normal' },
+        ]
+      },
+    },
+    transferRequest: {
+      findMany: async () => [
+        {
+          id: 'tr-1',
+          fromStoreKey: 'tongying',
+          toStoreKey: 'taikoo',
+          status: 'shipped',
+          createdAt: new Date(now - 6 * 3600000),
+          shippedAt: new Date(now - 4 * 3600000),
+          items: [{ itemNameSnapshot: '太妃糖12颗', quantity: 10, shippedQuantity: 8, quantityUnit: '盒' }],
+          note: '',
+        },
+        {
+          id: 'tr-2',
+          fromStoreKey: 'tongying',
+          toStoreKey: 'taikoo',
+          status: 'pending',
+          createdAt: new Date(now - 60 * 3600000),
+          shippedAt: null,
+          items: [{ itemNameSnapshot: '太妃糖12颗', quantity: 5, shippedQuantity: null, quantityUnit: '盒' }],
+          note: '',
+        },
+      ],
+    },
+  }
+
+  // 1. 库存台账与 SKU 健康（costPriceCents 缺口按权限隔离）
+  const invDev = await queryInventoryAndCatalogHealth(devUser, { includeStockLedger: true, includeCatalogHealth: true }, mockDb)
+  assert.equal(invDev.stockLedgerSummary.zeroStockCount, 1)
+  assert.equal(invDev.stockLedgerSummary.lowStockCount, 2)
+  assert.equal(invDev.stockLedgerSummary.waste30d.totalWasteQty, 2)
+  assert.equal(invDev.catalogHealth.missingCostRestricted, false)
+  assert.equal(invDev.catalogHealth.missingCostPriceCount, 1)
+  assert.equal(invDev.catalogHealth.uncategorizedCount, 1)
+  assert.equal(invDev.catalogHealth.zeroSales30dCount, 1)
+  const invNoCost = await queryInventoryAndCatalogHealth(noCostAdmin, { includeCatalogHealth: true }, mockDb)
+  assert.equal(invNoCost.catalogHealth.missingCostRestricted, true)
+  assert.equal(invNoCost.catalogHealth.missingCostPriceCount, null)
+
+  // 2. 甜意卡批次/排除品类/临期（权限 fail-closed）
+  const scDev = await querySweetCardDetailsSafe(devUser, { includeBatches: true, includePolicies: true }, mockDb)
+  assert.equal(scDev.ok, true)
+  assert.equal(scDev.batches[0].name, '圣诞商务批次')
+  assert.deepEqual(scDev.blockedCategories, ['酒水'])
+  assert.equal(scDev.eligibleStores[0], '北京通盈中心店')
+  assert.equal(scDev.expiring30d.count, 3)
+  const scDeny = await querySweetCardDetailsSafe({ id: 's1', role: 'staff', status: 'active', permissions: { aiAssistant: true } }, { includeBatches: true }, mockDb)
+  assert.equal(scDeny.ok, false)
+  assert.equal(scDeny.status, 403)
+
+  // 3. 实际出勤聚合
+  const att = await queryActualAttendanceAggregate(devUser, { from: '2026-12-27', to: '2026-12-27' }, mockDb)
+  assert.equal(att.totalRecords, 1)
+  assert.equal(att.totalActualHours, 7.5)
+  assert.equal(att.byAttendanceStatus.normal, 1)
+
+  // 4. 调拨耗时/超时/少发异常 + 3 Sheet 导出 + 档案馆导出零 licenseNo
+  const registry = createAiToolRegistry({
+    db: mockDb,
+    buildAssetCenterSummarySafe: async () => ({
+      matchedFileIds: ['f1'],
+      items: [{ name: '通盈营业执照', categoryLabel: '企业证照', storeKey: 'tongying', status: 'normal', expiryDate: '2030-01-01', licenseNo: 'SECRET_TAX_999' }],
+      reminders: [],
+    }),
+    loadArchiveCardsByIds: async () => [{ id: 'f1', fileKind: 'pdf', hasFile: true, licenseNo: 'SECRET_TAX_999' }],
+  })
+  const ctx = { exportDatasets: new Map(), generatedFiles: [], archiveCards: [] }
+  const trRes = JSON.parse(await registry.execute('get_store_transfers', { from: '2026-12-01', to: '2026-12-28' }, devUser, ctx))
+  assert.equal(trRes.summary.avgShipHours, 2)
+  assert.equal(trRes.summary.overduePendingCount, 1)
+  assert.equal(trRes.summary.inTransitCount, 1)
+  assert.equal(trRes.summary.shortShippedCount, 1)
+  assert.equal(ctx.exportDatasets.get(trRes.exportDatasetId).sheets.length, 3)
+
+  const archRes = JSON.parse(await registry.execute('get_archive_assets_summary', {}, devUser, ctx))
+  assert.equal(archRes.exportDatasetId, 'archive_1')
+  assert.equal(JSON.stringify(ctx.exportDatasets.get('archive_1')).includes('SECRET_TAX_999'), false)
 })

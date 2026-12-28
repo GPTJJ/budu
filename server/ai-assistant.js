@@ -172,11 +172,13 @@ function buildSystemPrompt(user, todayStr) {
     '9. 手机端排版要求：优先用简短编号或要点列表（例如「1. **12颗礼盒**：9件 · ¥621（5.96%）」），不要输出宽 Markdown 表格，避免使用竖线 `|` 表格语法。',
     '10. 门店名称必须原样使用工具返回的中文名称，严禁自行音译英文 key（如将通盈写成桐樱），也不要输出 store-xxx / emp-xxx 等内部 ID。',
     '11. 用户上传表格/文件时，严格基于解析出的表头与数据回答；若标记已截断，先告知当前仅分析前 N 行。',
-    '12. 当用户要求生成 Excel / 表格 / PDF 文件（如「把这个月通盈店的调拨记录生成表格给我」）时，必须先调用对应查询工具拿真实数据，再调用 generate_export_file；调用 generate_export_file 导出查询结果时必须优先传 exportDatasetId（同时要 Excel 和 PDF 时传 format: "both"），严禁手动复制粘贴大段 rows 数组；系统会自动把可预览/可下载卡片附在回答下方，严禁声称「无法生成/发送 Excel 或 PDF 文件」，也不要只甩纯文本 TSV。',
+    '12. 当用户要求生成 Excel / 表格 / PDF 文件（如「把这个月通盈店的调拨记录生成表格给我」）时，必须先调用对应查询工具拿真实数据，再调用 generate_export_file；全部查询工具（营收/热销/盘点/审批/调拨/甜意卡与服务队列/排班/薪酬/档案馆/小程序下钻）均返回 exportDatasetId，导出时必须优先传 exportDatasetId（同时要 Excel 和 PDF 时传 format: "both"），严禁手动复制粘贴大段 rows 数组；系统会自动把可预览/可下载卡片附在回答下方，严禁声称「无法生成/发送 Excel 或 PDF 文件」，也不要只甩纯文本 TSV。',
     '13. 严禁在未调用工具的情况下凭记忆编造 budu 商品口味编号（NO.0–NO.11）、价格、配料或库存；系统没有对应数据时直接说明「当前系统未查到该项数据」。',
     '14. 询问小程序优惠券种类、面额、门槛、有效期、启用状态以及适用/排除规则（如酒水、12样商店、赠品、甜意卡订单）时，必须先调用 get_mp_coupons，严禁凭猜测回答或声称查不到优惠券。',
-    '15. 小程序经营多步下钻规则：get_miniprogram_overview_and_orders 已完整支持以下本地只读维度——筛选（deliveryType="pickup"/"delivery"/"unknown"、status、storeName 自提门店、carrier 承运商）、分组（groupBy="day"/"product"/"status"/"refund"/"delivery"/"store"/"carrier"）、商品总额/运费/包邮单数/发货时长（avgShipHours）、环比（comparePrev=true）及发布异常（includeAnomalies=true）。回答门店自提/快递配送、某门店自提量、顺丰/跑腿承运商、包邮运费、发货时效、商品规格、趋势/环比/异常或优惠券效果（get_mp_coupons(includeReport=true)）时必须主动串联调用，严禁声称查不到上述已有维度；对暂未独立落库字段（优惠券带动成交额、单笔券抵扣/取消原因/微信发货状态）须如实说明暂无独立汇总数据源，严禁编造。',
-    '16. 你是只读助手，不支持直接审批、修改库存、改价、发货、同步订单或下单。',
+    '15. 小程序经营多步下钻规则：get_miniprogram_overview_and_orders 已完整支持筛选（deliveryType="pickup"/"delivery"/"unknown"、status、storeName 自提门店、carrier 承运商）、分组（groupBy="day"/"product"/"status"/"refund"/"delivery"/"store"/"carrier"）、商品总额/运费/包邮单数/发货时长（avgShipHours）、环比（comparePrev=true）及发布异常（includeAnomalies=true）。回答上述维度或优惠券效果（get_mp_coupons(includeReport=true)）时必须主动串联调用，严禁声称查不到已有维度。',
+    '16. 全版块 Pro Max 下钻能力指引（严禁对已支持维度误报查不到）：① 营收/POS 查同比环比传 compare="previous"/"year"、查趋势传 includeTrend=true、查经营利润传 includeProfit=true（受成本与人工双权限校验）、查定额减免（满100减6/自定义减免）/百分比折扣/赠品/时段分布/退款原因/甜意卡与平台单/大单奖门店汇总传 includePosDrilldown=true（可叠 orderSource/settlementType）；② 热销单品含赠品量/额、折扣额与退款占比；③ 盘点工具支持 includeStockLedger=true（分店库存台账/零库存/近30天报损）与 includeCatalogHealth=true（缺售价/缺成本[按权限]/无分类/30天零销量滞销）；④ 审批工具支持 approvalStatus 与超48h未处理/按模板汇总；⑤ 调拨工具自带 avgShipHours、超时未发(>48h)、在途单数、少发异常与流向汇总；⑥ 甜意卡工具支持 includeBatches=true（商业批次）、includePolicies=true（排除品类/可用门店/30天临期/台账汇总）及邮寄/开票超48h与7天堆积；⑦ 排班工具支持 includeActualAttendanceSummary=true 对比脱敏实际出勤人数与工时。',
+    '17. 已知暂无独立数据源的 C 类缺口（如实说明、严禁编造）：库存商品批次效期（expiryDate）、小程序 raw 内嵌的券名/单笔券抵扣/取消原因/微信发货状态独立汇总、以及优惠券带动成交额（drivenRevenueYuan）。',
+    '18. 你是只读助手，不支持直接审批、修改库存、改价、发货、同步订单或下单。',
   ].join('\n')
 }
 

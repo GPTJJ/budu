@@ -1,7 +1,10 @@
 // 管理层 AI 助手只读 Function Calling 工具层
 // 严格 fail-closed：原样透传 req.user 给现有权威只读服务，不重复写 SQL、不借 AI 提权。
 import { prisma } from './pg.js'
-import { reportQueryService as defaultReportQueryService } from './report-center.js'
+import {
+  reportQueryService as defaultReportQueryService,
+  operatingCostAuthority as defaultOperatingCostAuthority,
+} from './report-center.js'
 import {
   buildDailyInventoryOverview as defaultBuildDailyInventoryOverview,
   getShanghaiNow as defaultGetShanghaiNow,
@@ -32,8 +35,18 @@ import {
   hasModuleAccess,
   hasMpConsoleAccess,
   hasReportAllStores,
+  hasReportCostView,
+  hasReportLaborView,
   isSuperUser,
 } from '../shared/accountPermissions.js'
+import {
+  queryPosOrdersDrilldown as defaultQueryPosOrdersDrilldown,
+  queryInventoryAndCatalogHealth as defaultQueryInventoryAndCatalogHealth,
+  querySweetCardDetailsSafe as defaultQuerySweetCardDetailsSafe,
+  queryActualAttendanceAggregate as defaultQueryActualAttendanceAggregate,
+  round1,
+  round2 as round2Helper,
+} from './ai-drilldown-queries.js'
 import { getOnlineCatalogPublisher as defaultGetOnlineCatalogPublisher } from './online-catalog-publisher.js'
 import { serializeCouponTemplate } from './mini-program-coupons.js'
 import { createAiExportStore } from './ai-export.js'
@@ -242,13 +255,31 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
     type: 'function',
     function: {
       name: 'get_sales_summary',
-      description: '查询指定日期区间与门店的营业收入、订单量、客单价、退款/折扣及渠道与结算构成（单位：元）。自带 POS/手工日录权威与完整性标记。',
+      description: '查询指定日期区间与门店的营业收入、订单量、客单价、退款/折扣及渠道与结算构成（单位：元）。支持同比/环比对比（compare）、趋势曲线（includeTrend）、经营利润/成本拆解（includeProfit，需成本与人工双权限）、以及 POS 深度下钻（includePosDrilldown：定额减免如满100减6/自定义减免、百分比折扣、赠品减免、北京时间时段分布、退款原因、甜意卡与平台单、大单奖门店汇总）。',
       parameters: {
         type: 'object',
         properties: {
           from: { type: 'string', description: '开始日期 YYYY-MM-DD，默认北京时间今日' },
           to: { type: 'string', description: '结束日期 YYYY-MM-DD，默认等于 from，最长 92 天' },
           store: { type: 'string', description: '可选，门店 key 或逗号分隔多个门店 key，留空查权限内全部门店' },
+          compare: {
+            type: 'string',
+            enum: ['none', 'previous', 'year'],
+            description: '可选，对比模式：none（默认不对比）/ previous（环比上一等长周期）/ year（同比去年同期）',
+          },
+          includeTrend: { type: 'boolean', description: '可选，是否返回按日/周/月营收趋势点，默认 false' },
+          includeProfit: { type: 'boolean', description: '可选，是否返回经营利润与成本拆解（权限由服务端实时校验，请直接调用），默认 false' },
+          includePosDrilldown: { type: 'boolean', description: '可选，是否返回 POS 深度下钻（定额减免、百分比折扣、赠品、时段分布、退款原因、甜意卡与平台单、大单奖门店汇总），默认 false' },
+          orderSource: {
+            type: 'string',
+            enum: ['STORE_POS', 'MEITUAN', 'TAOBAO_FLASH', 'JD_INSTANT', 'OTHER'],
+            description: '可选，POS 深度下钻按订单来源筛选（传入自动开启 includePosDrilldown）',
+          },
+          settlementType: {
+            type: 'string',
+            enum: ['WECHAT', 'ALIPAY', 'CASH', 'SWEET_CARD', 'MIXED', 'PLATFORM', 'CUSTOM'],
+            description: '可选，POS 深度下钻按结算方式筛选（传入自动开启 includePosDrilldown）',
+          },
         },
         additionalProperties: false,
       },
@@ -258,13 +289,15 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
     type: 'function',
     function: {
       name: 'get_daily_inventory_status',
-      description: '查询每日盘点进度、缺货/偏低明细及太妃糖工厂采购在途箱数（糖果口径：2500g = 1 箱）。',
+      description: '查询每日盘点进度、缺货/偏低明细及太妃糖工厂采购在途箱数（糖果口径：2500g = 1 箱）。支持附加分店库存台账/零库存/近30天报损（includeStockLedger）与 SKU 健康检查（includeCatalogHealth：缺售价、缺成本[按权限]、无分类、30天零销量滞销商品）。',
       parameters: {
         type: 'object',
         properties: {
           date: { type: 'string', description: '盘点日期 YYYY-MM-DD，默认北京时间今日' },
           storeKey: { type: 'string', description: '可选，单个门店 key，留空查权限内全部门店' },
           candyOnly: { type: 'boolean', description: '是否仅返回太妃糖（candy_box）相关缺货/偏低项，默认 false' },
+          includeStockLedger: { type: 'boolean', description: '可选，是否返回分店库存台账汇总、零库存样本与近 30 天报损统计，默认 false' },
+          includeCatalogHealth: { type: 'boolean', description: '可选，是否返回 SKU 主数据健康巡检（缺售价/缺成本/无分类/30天零销量，权限由服务端实时校验），默认 false' },
         },
         additionalProperties: false,
       },
@@ -274,7 +307,7 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
     type: 'function',
     function: {
       name: 'get_pending_approvals_and_alerts',
-      description: '汇总当前待审批单据、待核准采购收货单、库存台账低库存预警以及今日盘点缺货/偏低摘要。',
+      description: '汇总审批单据（含总金额、超 48 小时未处理计数、最久等待小时数、按模板汇总）、待核准采购收货单、库存台账低库存预警以及今日盘点缺货/偏低摘要。',
       parameters: {
         type: 'object',
         properties: {
@@ -283,6 +316,11 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
             type: 'string',
             enum: ['todo', 'all'],
             description: '待审批查询范围：todo 为待本人审批（默认），all 为全部待审（仅超管有效）',
+          },
+          approvalStatus: {
+            type: 'string',
+            enum: ['pending', 'approved', 'rejected', 'all'],
+            description: '可选，审批单状态筛选：pending（默认）/ approved / rejected / all',
           },
         },
         additionalProperties: false,
@@ -293,7 +331,7 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
     type: 'function',
     function: {
       name: 'get_top_selling_products',
-      description: '查询指定日期区间与门店的热销单品排行（基于 POS 权威门店日），支持按净销售额、销量或原价销售额排序。',
+      description: '查询指定日期区间与门店的热销单品排行（基于 POS 权威门店日），含净销售额、销量、赠品数量/金额、折扣金额、退款占比与点单率。',
       parameters: {
         type: 'object',
         properties: {
@@ -316,7 +354,7 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
     type: 'function',
     function: {
       name: 'get_schedule_shifts',
-      description: '查询门店排班计划表（含值班员工姓名、计划班次时间与备注）。支持单周 weekStart 或跨周 from/to 区间（上限 31 天），以及按门店/员工筛选。注意：此数据源为排班计划表，区别于日录实际出勤考勤。',
+      description: '查询门店排班计划表（含值班员工姓名、计划班次时间、门店/按日排班汇总）。支持单周 weekStart 或跨周 from/to 区间（上限 31 天），以及按门店/员工筛选；传 includeActualAttendanceSummary=true 可同时查看脱敏的实际出勤人数与工时汇总（不含个人出勤明细或薪资）。',
       parameters: {
         type: 'object',
         properties: {
@@ -325,6 +363,7 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
           weekStart: { type: 'string', description: '可选，周一日期 YYYY-MM-DD（传入时按该整周查询）' },
           store: { type: 'string', description: '可选，门店 key，留空查权限内全部门店' },
           staffName: { type: 'string', description: '可选，员工姓名关键词模糊筛选' },
+          includeActualAttendanceSummary: { type: 'boolean', description: '可选，是否返回脱敏的实际出勤人数与工时汇总（对比计划排班），默认 false' },
         },
         additionalProperties: false,
       },
@@ -411,12 +450,14 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
     type: 'function',
     function: {
       name: 'get_sweet_card_and_service_queue',
-      description: '查询甜意卡（商业批次）经营概况以及门店待处理邮寄/待开票队列汇总（已剔除收件人姓名、手机号、地址、抬头与税号等个人/隐私信息）。',
+      description: '查询甜意卡（商业批次）经营概况、批次清单（includeBatches）、排除品类/可用门店/30天临期与台账汇总（includePolicies），以及门店待处理邮寄/待开票队列汇总（含超 48h/7天未处理与最久等待小时数；已剔除卡号、收件人姓名、手机号、地址、抬头与税号等个人/隐私信息）。',
       parameters: {
         type: 'object',
         properties: {
           store: { type: 'string', description: '可选，门店 key，用于过滤待处理邮寄与开票' },
           includeSweetCard: { type: 'boolean', description: '是否查询甜意卡概况，默认 true' },
+          includeBatches: { type: 'boolean', description: '可选，是否返回商业批次清单（面值、张数、总面值、有效期/载体类型），默认 false' },
+          includePolicies: { type: 'boolean', description: '可选，是否返回排除品类、可用门店、30天内临期卡数/余额与台账核销/退款汇总，默认 false' },
           includeServices: { type: 'boolean', description: '是否查询待处理邮寄与开票队列，默认 true' },
         },
         additionalProperties: false,
@@ -472,7 +513,7 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
     type: 'function',
     function: {
       name: 'generate_export_file',
-      description: '将已查到的真实数据生成可预览、可下载的 Excel（.xlsx）或中文 PDF（.pdf）文件卡片。导出查询工具（如 get_store_transfers）返回的数据时必须优先传 exportDatasetId（无需手抄 rows 数组！）；同时要 Excel 和 PDF 时传 format: "both" 一次生成两张卡片。',
+      description: '将已查到的真实数据生成可预览、可下载的 Excel（.xlsx）或中文 PDF（.pdf）文件卡片。导出全部 9 个支持 exportDatasetId 的查询工具（get_sales_summary / get_top_selling_products / get_daily_inventory_status / get_pending_approvals_and_alerts / get_store_transfers / get_sweet_card_and_service_queue / get_schedule_shifts / get_staff_payroll_and_roi / get_archive_assets_summary / get_miniprogram_overview_and_orders）返回的数据时必须优先传 exportDatasetId（无需手抄 rows 数组！）；同时要 Excel 和 PDF 时传 format: "both" 一次生成两张卡片。',
       parameters: {
         type: 'object',
         properties: {
@@ -551,6 +592,7 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
 
 export function createAiToolRegistry({
   reportQueryService = defaultReportQueryService,
+  operatingCostAuthority = defaultOperatingCostAuthority,
   buildDailyInventoryOverview = defaultBuildDailyInventoryOverview,
   listApprovalRequests = defaultListApprovalRequests,
   listStockAlerts = defaultListStockAlerts,
@@ -568,22 +610,254 @@ export function createAiToolRegistry({
   buildAssetCenterSummarySafe = defaultBuildAssetCenterSummarySafe,
   loadArchiveCardsByIds = defaultLoadArchiveCardsByIds,
   getOnlineCatalogPublisher = defaultGetOnlineCatalogPublisher,
+  queryPosOrdersDrilldown = defaultQueryPosOrdersDrilldown,
+  queryInventoryAndCatalogHealth = defaultQueryInventoryAndCatalogHealth,
+  querySweetCardDetailsSafe = defaultQuerySweetCardDetailsSafe,
+  queryActualAttendanceAggregate = defaultQueryActualAttendanceAggregate,
   exportStore = null,
   getShanghaiNow = defaultGetShanghaiNow,
   db = prisma,
 } = {}) {
   const activeExportStore = exportStore || createAiExportStore()
+  const registerExportDataset = (context, prefix, spec) => {
+    if (!(context?.exportDatasets instanceof Map)) return ''
+    if (!spec || !Array.isArray(spec.sheets) || spec.sheets.length === 0) return ''
+    let seq = 1
+    while (context.exportDatasets.has(`${prefix}_${seq}`)) seq += 1
+    const id = `${prefix}_${seq}`
+    context.exportDatasets.set(id, spec)
+    return id
+  }
   const handlers = {
-    async get_sales_summary(user, args = {}) {
+    async get_sales_summary(user, args = {}, context = null) {
       const today = getShanghaiNow().dateStr
       const from = cleanOptionalDate(args.from, today)
       const to = cleanOptionalDate(args.to, from || today)
       if (!from || !to) return { ok: false, status: 400, error: '日期格式应为 YYYY-MM-DD' }
       const storeNameMap = await loadStoreDisplayNameMap(db)
       const store = resolveStoreFilterParam(args.store, storeNameMap)
+      const compare = ['none', 'previous', 'year'].includes(args.compare) ? args.compare : 'none'
+      const includeTrend = args.includeTrend === true
+      const includeProfit = args.includeProfit === true
+      const orderSource = String(args.orderSource || '').trim().toUpperCase()
+      const settlementType = String(args.settlementType || '').trim().toUpperCase()
+      const includePosDrilldown = args.includePosDrilldown === true || Boolean(orderSource || settlementType)
+
+      const useDashboard = (compare !== 'none' || includeTrend) && typeof reportQueryService.dashboard === 'function'
       const summary = await reportQueryService.summary(user, { from, to, ...(store ? { store } : {}) })
+      let comparisons = null
+      let trend = null
+      if (useDashboard) {
+        try {
+          const dash = await reportQueryService.dashboard(user, {
+            from,
+            to,
+            ...(store ? { store } : {}),
+            compare: compare === 'none' ? 'previous' : compare,
+          })
+          if (dash?.comparisons) {
+            const fmtCmp = (m, isCents) => {
+              if (!m) return null
+              const pct = m.changeBps != null ? `${(Number(m.changeBps) / 100).toFixed(2)}%` : null
+              return {
+                ...(isCents
+                  ? { currentYuan: centsToYuanText(m.currentValue), previousYuan: centsToYuanText(m.comparisonValue) }
+                  : { current: m.currentValue ?? null, previous: m.comparisonValue ?? null }),
+                changePct: pct,
+                coverageState: m.coverage?.state || '',
+              }
+            }
+            comparisons = {
+              mode: dash.comparison?.mode || compare,
+              range: dash.comparison?.range || null,
+              revenue: fmtCmp(dash.comparisons.revenue, true),
+              orderCount: fmtCmp(dash.comparisons.orderCount, false),
+              aov: fmtCmp(dash.comparisons.aov, true),
+              grossSales: fmtCmp(dash.comparisons.grossSales, true),
+              refund: fmtCmp(dash.comparisons.refund, true),
+            }
+          }
+          if (includeTrend && dash?.trend) {
+            trend = {
+              granularity: dash.trend.granularity,
+              points: (dash.trend.points || []).map((pt) => ({
+                key: pt.key,
+                from: pt.from,
+                to: pt.to,
+                revenueYuan: centsToYuanText(pt.revenueCents),
+                orderCount: pt.orderCount != null ? Number(pt.orderCount) : null,
+                aovYuan: centsToYuanText(pt.aovCents),
+                coverageState: pt.coverage?.state || '',
+              })),
+            }
+          }
+        } catch {
+          comparisons = null
+          trend = null
+        }
+      }
+
+      let profit = null
+      if (includeProfit) {
+        if (!hasReportCostView(user) || !hasReportLaborView(user)) {
+          profit = { available: false, status: 403, reasonCode: 'PROFIT_PERMISSION_REQUIRED', error: '需要同时具备经营成本与人工成本查看权限' }
+        } else if (operatingCostAuthority?.report) {
+          try {
+            const p = await operatingCostAuthority.report(user, { from, to, ...(store ? { store } : {}) })
+            profit = {
+              available: true,
+              state: p.state,
+              completenessCodes: p.completenessCodes || [],
+              estimateCodes: p.estimateCodes || [],
+              warningCodes: p.warningCodes || [],
+              revenueYuan: centsToYuanText(p.totals?.revenueCents),
+              cogsYuan: centsToYuanText(p.totals?.cogsCents),
+              laborYuan: centsToYuanText(p.totals?.laborCents),
+              rentYuan: centsToYuanText(p.totals?.rentCents),
+              utilityYuan: centsToYuanText(p.totals?.utilityCents),
+              otherYuan: centsToYuanText(p.totals?.otherCents),
+              operatingProfitYuan: centsToYuanText(p.exactOperatingProfitCents ?? p.estimatedOperatingProfitCents),
+              profitMarginPct: bpsToPctText(p.profitMarginBps ?? p.estimatedProfitMarginBps),
+              stores: (p.stores || []).map((st) => ({
+                storeName: resolveStoreDisplayName(st.storeKey, storeNameMap, st.storeName),
+                state: st.state,
+                revenueYuan: centsToYuanText(st.revenueCents),
+                cogsYuan: centsToYuanText(st.cogsCents),
+                laborYuan: centsToYuanText(st.laborCents),
+                rentYuan: centsToYuanText(st.rentCents),
+                utilityYuan: centsToYuanText(st.utilityCents),
+                otherYuan: centsToYuanText(st.otherCents),
+                operatingProfitYuan: centsToYuanText(st.exactOperatingProfitCents ?? st.estimatedOperatingProfitCents),
+                profitMarginPct: bpsToPctText(st.profitMarginBps ?? st.estimatedProfitMarginBps),
+              })),
+            }
+          } catch (err) {
+            profit = { available: false, ...formatSafeToolError(err) }
+          }
+        }
+      }
+
+      let posDrilldown = null
+      if (includePosDrilldown) {
+        try {
+          const pd = await queryPosOrdersDrilldown(user, {
+            from,
+            to,
+            store,
+            orderSource,
+            settlementType,
+            storeNameMap,
+          }, db)
+          posDrilldown = {
+            ok: true,
+            truncated: Boolean(pd.truncated),
+            filters: pd.filters,
+            settledOrderCount: pd.settledOrderCount,
+            giftOrderCount: pd.giftOrderCount,
+            giftDiscountYuan: centsToYuanText(pd.giftDiscountCents),
+            percentDiscountOrderCount: pd.percentDiscountOrderCount,
+            percentDiscountYuan: centsToYuanText(pd.percentDiscountCents),
+            reductionOrderCount: pd.reductionOrderCount,
+            reductionYuan: centsToYuanText(pd.reductionCents),
+            totalDiscountYuan: centsToYuanText(pd.totalDiscountCents),
+            sweetCardOrderCount: pd.sweetCardOrderCount,
+            sweetCardYuan: centsToYuanText(pd.sweetCardCents),
+            platformOrderCount: pd.platformOrderCount,
+            platformRevenueYuan: centsToYuanText(pd.platformRevenueCents),
+            hourlySeries: (pd.hourlySeries || []).map((h) => ({
+              hour: h.hour,
+              orders: h.orders,
+              revenueYuan: centsToYuanText(h.revenueCents),
+            })),
+            refundSummary: {
+              refundedOrderCount: pd.refundSummary?.refundedOrderCount ?? 0,
+              refundCount: pd.refundSummary?.refundCount ?? 0,
+              refundYuan: centsToYuanText(pd.refundSummary?.refundCents),
+              providerRefundYuan: centsToYuanText(pd.refundSummary?.providerRefundCents),
+              sweetCardRefundYuan: centsToYuanText(pd.refundSummary?.sweetCardRefundCents),
+              byReason: (pd.refundSummary?.byReason || []).map((r) => ({
+                reason: r.reason,
+                count: r.count,
+                amountYuan: centsToYuanText(r.amountCents),
+              })),
+            },
+            bigOrderBonusSummary: pd.bigOrderBonusSummary
+              ? {
+                  count: pd.bigOrderBonusSummary.count,
+                  totalOrderAmountYuan: centsToYuanText(pd.bigOrderBonusSummary.totalOrderAmountCents),
+                  totalBonusYuan: centsToYuanText(pd.bigOrderBonusSummary.totalBonusCents),
+                  byStore: (pd.bigOrderBonusSummary.byStore || []).map((s) => ({
+                    storeName: s.storeName,
+                    count: s.count,
+                    totalOrderAmountYuan: centsToYuanText(s.totalOrderAmountCents),
+                    totalBonusYuan: centsToYuanText(s.totalBonusCents),
+                  })),
+                }
+              : null,
+          }
+        } catch (err) {
+          posDrilldown = formatSafeToolError(err)
+        }
+      }
+
+      const storeComparisonOut = (summary.storeComparison || []).map((row) => ({
+        storeName: resolveStoreDisplayName(row.storeKey || row.storeId, storeNameMap, row.storeName),
+        revenueYuan: centsToYuanText(row.revenueCents),
+        orderCount: row.orderCount,
+        aovYuan: centsToYuanText(row.aovCents),
+        coverageState: row.coverageState,
+        coveredDays: row.coveredDays,
+        uncoveredDays: row.uncoveredDays,
+      }))
+
+      const sheets = []
+      if (storeComparisonOut.length > 0) {
+        sheets.push({
+          name: '门店营收对比',
+          columns: ['门店', '营收(元)', '订单数', '客单价(元)', '覆盖状态', '已覆盖天数', '未覆盖天数'],
+          rows: storeComparisonOut.map((r) => [r.storeName, r.revenueYuan, r.orderCount, r.aovYuan, r.coverageState, r.coveredDays, r.uncoveredDays]),
+        })
+      }
+      if (trend?.points?.length > 0) {
+        sheets.push({
+          name: '营收趋势',
+          columns: ['周期', '开始日期', '结束日期', '营收(元)', '订单数', '客单价(元)', '覆盖状态'],
+          rows: trend.points.map((pt) => [pt.key, pt.from, pt.to, pt.revenueYuan, pt.orderCount, pt.aovYuan, pt.coverageState]),
+        })
+      }
+      if (posDrilldown?.ok) {
+        sheets.push({
+          name: 'POS优惠与退款拆解',
+          columns: ['指标', '单数/值', '金额(元)'],
+          rows: [
+            ['已结算订单数', posDrilldown.settledOrderCount, ''],
+            ['定额减免（满减/自定义）', posDrilldown.reductionOrderCount, posDrilldown.reductionYuan],
+            ['百分比折扣', posDrilldown.percentDiscountOrderCount, posDrilldown.percentDiscountYuan],
+            ['赠品减免', posDrilldown.giftOrderCount, posDrilldown.giftDiscountYuan],
+            ['优惠合计', '', posDrilldown.totalDiscountYuan],
+            ['甜意卡支付', posDrilldown.sweetCardOrderCount, posDrilldown.sweetCardYuan],
+            ['平台订单', posDrilldown.platformOrderCount, posDrilldown.platformRevenueYuan],
+            ['退款', posDrilldown.refundSummary.refundCount, posDrilldown.refundSummary.refundYuan],
+          ],
+        })
+      }
+      const exportDatasetId = registerExportDataset(context, 'sales', {
+        defaultTitle: `${from}至${to}营收经营汇总`,
+        sheets,
+        summaryRows: [
+          ['统计区间', `${from} 至 ${to}`],
+          ['营业收入(元)', centsToYuanText(summary.metrics?.revenue?.valueCents)],
+          ['订单数', summary.metrics?.orderCount?.value ?? ''],
+          ['客单价(元)', centsToYuanText(summary.metrics?.aov?.valueCents)],
+          ['原价销售额(元)', centsToYuanText(summary.metrics?.grossSales?.valueCents)],
+          ['优惠总额(元)', centsToYuanText(summary.metrics?.discount?.valueCents)],
+          ['退款金额(元)', centsToYuanText(summary.metrics?.refund?.valueCents)],
+        ],
+      })
+
       return {
         ok: true,
+        ...(exportDatasetId ? { exportDatasetId } : {}),
         unit: '元（yuan）',
         range: summary.range,
         businessDate: summary.businessDate,
@@ -600,15 +874,11 @@ export function createAiToolRegistry({
           discountYuan: centsToYuanText(summary.metrics?.discount?.valueCents),
           refundYuan: centsToYuanText(summary.metrics?.refund?.valueCents),
         },
-        storeComparison: (summary.storeComparison || []).map((row) => ({
-          storeName: resolveStoreDisplayName(row.storeKey || row.storeId, storeNameMap, row.storeName),
-          revenueYuan: centsToYuanText(row.revenueCents),
-          orderCount: row.orderCount,
-          aovYuan: centsToYuanText(row.aovCents),
-          coverageState: row.coverageState,
-          coveredDays: row.coveredDays,
-          uncoveredDays: row.uncoveredDays,
-        })),
+        ...(comparisons ? { comparisons } : {}),
+        ...(trend ? { trend } : {}),
+        ...(profit ? { profit } : {}),
+        ...(posDrilldown ? { posDrilldown } : {}),
+        storeComparison: storeComparisonOut,
         channelComposition: (summary.channelComposition?.rows || []).map((row) => ({
           key: row.key,
           revenueYuan: centsToYuanText(row.revenueCents),
@@ -623,13 +893,15 @@ export function createAiToolRegistry({
       }
     },
 
-    async get_daily_inventory_status(user, args = {}) {
+    async get_daily_inventory_status(user, args = {}, context = null) {
       const today = getShanghaiNow().dateStr
       const date = cleanOptionalDate(args.date, today)
       if (!date) return { ok: false, status: 400, error: '日期格式应为 YYYY-MM-DD' }
       const storeNameMap = await loadStoreDisplayNameMap(db)
       const storeKey = resolveStoreFilterParam(args.storeKey, storeNameMap)
       const candyOnly = args.candyOnly === true
+      const includeStockLedger = args.includeStockLedger === true
+      const includeCatalogHealth = args.includeCatalogHealth === true
       const overview = await buildDailyInventoryOverview({
         user,
         date,
@@ -653,22 +925,82 @@ export function createAiToolRegistry({
           inTransitUnit: item.inTransitUnit || '',
           inTransitOrderCount: item.inTransitOrderCount || 0,
         }))
+
+      let extraHealth = {}
+      if (includeStockLedger || includeCatalogHealth) {
+        try {
+          extraHealth = await queryInventoryAndCatalogHealth(user, {
+            storeKey,
+            includeStockLedger,
+            includeCatalogHealth,
+            storeNameMap,
+          }, db)
+        } catch (err) {
+          const safeErr = formatSafeToolError(err)
+          extraHealth = {
+            ...(includeStockLedger ? { stockLedgerSummary: safeErr } : {}),
+            ...(includeCatalogHealth ? { catalogHealth: safeErr } : {}),
+          }
+        }
+      }
+
+      const storesOut = (overview.stores || []).map((s) => ({
+        storeName: resolveStoreDisplayName(s.storeKey || s.storeId, storeNameMap, s.storeName),
+        status: s.status,
+        counterName: s.counterName,
+        submittedAt: s.submittedAt,
+        earliestTime: s.earliestTime,
+        totalItems: s.totalItems,
+        filledCount: s.filledCount,
+        outCount: s.outCount,
+        lowCount: s.lowCount,
+      }))
+
+      const sheets = []
+      if (alerts.length > 0) {
+        sheets.push({
+          name: '盘点缺货偏低',
+          columns: ['门店', '分类', '货品名称', '级别', '当前值', '建议动作', '在途说明'],
+          rows: alerts.map((a) => [a.storeName, a.categoryName, a.itemName, a.severity, a.valueText, a.suggestionLabel, a.inTransitQtyText]),
+        })
+      }
+      if (extraHealth.stockLedgerSummary?.ok && extraHealth.stockLedgerSummary.byStore?.length > 0) {
+        sheets.push({
+          name: '库存台账汇总',
+          columns: ['门店', '跟踪项数', '零库存数', '低库存预警数'],
+          rows: extraHealth.stockLedgerSummary.byStore.map((s) => [s.storeName, s.totalTrackedItems, s.zeroStockCount, s.lowStockCount]),
+        })
+      }
+      if (sheets.length === 0 && storesOut.length > 0) {
+        sheets.push({
+          name: '盘点进度',
+          columns: ['门店', '状态', '已填项', '总项数', '缺货数', '偏低数'],
+          rows: storesOut.map((s) => [s.storeName, s.status, s.filledCount, s.totalItems, s.outCount, s.lowCount]),
+        })
+      }
+      const exportDatasetId = registerExportDataset(context, 'inventory', {
+        defaultTitle: `${overview.date}每日盘点与库存汇总`,
+        sheets,
+        summaryRows: [
+          ['盘点日期', overview.date],
+          ['缺货/偏低条数', alerts.length],
+          ...(extraHealth.stockLedgerSummary?.ok
+            ? [
+                ['台账零库存数', extraHealth.stockLedgerSummary.zeroStockCount],
+                ['台账低库存数', extraHealth.stockLedgerSummary.lowStockCount],
+                ['近30天报损笔数', extraHealth.stockLedgerSummary.waste30d?.totalWasteRecords ?? 0],
+              ]
+            : []),
+        ],
+      })
+
       return {
         ok: true,
+        ...(exportDatasetId ? { exportDatasetId } : {}),
         date: overview.date,
         serverTime: overview.serverTime,
         candyBoxRule: '太妃糖在途与盘点均按 2500g = 1 箱 换算',
-        stores: (overview.stores || []).map((s) => ({
-          storeName: resolveStoreDisplayName(s.storeKey || s.storeId, storeNameMap, s.storeName),
-          status: s.status,
-          counterName: s.counterName,
-          submittedAt: s.submittedAt,
-          earliestTime: s.earliestTime,
-          totalItems: s.totalItems,
-          filledCount: s.filledCount,
-          outCount: s.outCount,
-          lowCount: s.lowCount,
-        })),
+        stores: storesOut,
         alertsCount: alerts.length,
         alerts,
         candyInTransit: (overview.candyInTransit || []).map((item) => ({
@@ -679,15 +1011,20 @@ export function createAiToolRegistry({
           inTransitUnit: item?.inTransitUnit || '',
           inTransitOrderCount: item?.inTransitOrderCount || 0,
         })),
+        ...(includeStockLedger ? { stockLedgerSummary: extraHealth.stockLedgerSummary || null } : {}),
+        ...(includeCatalogHealth ? { catalogHealth: extraHealth.catalogHealth || null } : {}),
       }
     },
 
-    async get_pending_approvals_and_alerts(user, args = {}) {
+    async get_pending_approvals_and_alerts(user, args = {}, context = null) {
       const storeNameMap = await loadStoreDisplayNameMap(db)
       const store = resolveStoreFilterParam(args.store, storeNameMap)
       const approvalScope = args.approvalScope === 'all' ? 'all' : 'todo'
+      const approvalStatus = ['pending', 'approved', 'rejected', 'all'].includes(args.approvalStatus)
+        ? args.approvalStatus
+        : 'pending'
       const [approvalsRes, stockRes, dailyRes, pendingReceiptsRes] = await Promise.allSettled([
-        listApprovalRequests(user, { scope: approvalScope, status: 'pending', limit: 50 }),
+        listApprovalRequests(user, { scope: approvalScope, status: approvalStatus, limit: 50 }),
         listStockAlerts(user, { store }),
         buildDailyInventoryOverview({ user, storeKey: store, includeInTransit: false }),
         db?.procurementReceipt?.findMany
@@ -718,20 +1055,58 @@ export function createAiToolRegistry({
           : Promise.resolve(null),
       ])
 
+      const nowMs = Date.now()
       const approvals = approvalsRes.status === 'fulfilled'
-        ? {
-            ok: true,
-            scope: approvalScope,
-            count: approvalsRes.value.length,
-            rows: approvalsRes.value.slice(0, 30).map((row) => ({
-              requestNo: row.requestNo,
-              templateName: row.templateName,
-              title: row.title,
-              amountYuan: centsToYuanText(row.amountCents),
-              submitterName: row.submitterName,
-              createdAt: row.createdAt,
-            })),
-          }
+        ? (() => {
+            const list = Array.isArray(approvalsRes.value) ? approvalsRes.value : []
+            let totalAmountCents = 0n
+            let overdue48hCount = 0
+            let oldestHours = null
+            const byTemplateMap = new Map()
+            for (const row of list) {
+              let amt = 0n
+              try {
+                if (row.amountCents !== null && row.amountCents !== undefined && row.amountCents !== '') {
+                  amt = BigInt(row.amountCents)
+                }
+              } catch {
+                amt = 0n
+              }
+              totalAmountCents += amt
+              if (row.createdAt && approvalStatus === 'pending') {
+                const hrs = (nowMs - new Date(row.createdAt).getTime()) / 3600000
+                if (Number.isFinite(hrs) && hrs >= 0) {
+                  if (hrs > 48) overdue48hCount += 1
+                  if (oldestHours === null || hrs > oldestHours) oldestHours = hrs
+                }
+              }
+              const tpl = String(row.templateName || '未分类')
+              const prev = byTemplateMap.get(tpl) || { templateName: tpl, count: 0, amountCents: 0n }
+              prev.count += 1
+              prev.amountCents += amt
+              byTemplateMap.set(tpl, prev)
+            }
+            return {
+              ok: true,
+              scope: approvalScope,
+              status: approvalStatus,
+              count: list.length,
+              totalAmountYuan: centsToYuanText(totalAmountCents),
+              overdue48hCount,
+              oldestPendingHours: oldestHours === null ? null : round1(oldestHours),
+              byTemplate: [...byTemplateMap.values()]
+                .sort((a, b) => b.count - a.count)
+                .map((t) => ({ templateName: t.templateName, count: t.count, amountYuan: centsToYuanText(t.amountCents) })),
+              rows: list.slice(0, 30).map((row) => ({
+                requestNo: row.requestNo,
+                templateName: row.templateName,
+                title: row.title,
+                amountYuan: centsToYuanText(row.amountCents),
+                submitterName: row.submitterName,
+                createdAt: row.createdAt,
+              })),
+            }
+          })()
         : formatSafeToolError(approvalsRes.reason)
 
       const stockAlerts = stockRes.status === 'fulfilled'
@@ -776,8 +1151,36 @@ export function createAiToolRegistry({
               })
         : formatSafeToolError(pendingReceiptsRes.reason)
 
+      const sheets = []
+      if (approvals.ok && approvals.rows?.length > 0) {
+        sheets.push({
+          name: '审批单据清单',
+          columns: ['单号', '模板', '标题', '金额(元)', '提交人', '提交时间'],
+          rows: approvals.rows.map((r) => [r.requestNo, r.templateName, r.title, r.amountYuan, r.submitterName, r.createdAt ? String(r.createdAt).slice(0, 19) : '']),
+        })
+      }
+      if (stockAlerts.ok && stockAlerts.rows?.length > 0) {
+        sheets.push({
+          name: '低库存预警',
+          columns: ['门店', '货品名称', '当前库存', '最低阈值'],
+          rows: stockAlerts.rows.map((r) => [r.storeName, r.name || '', r.quantity ?? '', r.minQty ?? '']),
+        })
+      }
+      const exportDatasetId = registerExportDataset(context, 'approvals', {
+        defaultTitle: '审批待办与库存预警汇总',
+        sheets,
+        summaryRows: [
+          ['审批状态筛选', approvalStatus],
+          ['审批单数', approvals.ok ? approvals.count : '无权限'],
+          ['审批总金额(元)', approvals.ok ? approvals.totalAmountYuan : ''],
+          ['超48h未处理', approvals.ok ? approvals.overdue48hCount : ''],
+          ['低库存预警数', stockAlerts.ok ? stockAlerts.count : '无权限'],
+        ],
+      })
+
       return {
         ok: true,
+        ...(exportDatasetId ? { exportDatasetId } : {}),
         approvals,
         pendingProcurementReceipts: pendingReceipts,
         stockLedgerAlerts: stockAlerts,
@@ -785,7 +1188,7 @@ export function createAiToolRegistry({
       }
     },
 
-    async get_top_selling_products(user, args = {}) {
+    async get_top_selling_products(user, args = {}, context = null) {
       const today = getShanghaiNow().dateStr
       const defaultFrom = shiftDateDays(today, -6)
       const from = cleanOptionalDate(args.from, defaultFrom)
@@ -808,27 +1211,41 @@ export function createAiToolRegistry({
         page: 1,
         pageSize: limit,
       })
+      const rowsOut = (result.rows || []).map((row) => ({
+        productName: row.productName,
+        salesQuantity: row.salesQuantity,
+        giftQuantity: row.giftQuantity ?? '0',
+        productRevenueYuan: centsToYuanText(row.productRevenueCents),
+        salesYuan: centsToYuanText(row.salesCents),
+        giftYuan: centsToYuanText(row.giftCents),
+        discountYuan: centsToYuanText(row.discountCents),
+        refundQuantity: row.refundQuantity,
+        refundYuan: centsToYuanText(row.refundCents),
+        refundSharePct: bpsToPctText(row.refundShareBps),
+        productRevenueSharePct: bpsToPctText(row.productRevenueShareBps),
+        orderRatePct: bpsToPctText(row.orderRateBps),
+      }))
+      const exportDatasetId = registerExportDataset(context, 'products', {
+        defaultTitle: `${from}至${to}热销单品排行`,
+        sheets: rowsOut.length > 0 ? [{
+          name: '热销单品排行',
+          columns: ['商品名称', '销量', '赠品量', '净销售额(元)', '原价销售额(元)', '赠品金额(元)', '折扣金额(元)', '退款量', '退款额(元)', '净销占比', '点单率'],
+          rows: rowsOut.map((r) => [r.productName, r.salesQuantity, r.giftQuantity, r.productRevenueYuan, r.salesYuan, r.giftYuan, r.discountYuan, r.refundQuantity, r.refundYuan, r.productRevenueSharePct, r.orderRatePct]),
+        }] : [],
+      })
       return {
         ok: true,
+        ...(exportDatasetId ? { exportDatasetId } : {}),
         unit: '元（yuan）',
         range: result.range,
         sort,
         coverage: result.coverage,
         total: result.total,
-        rows: (result.rows || []).map((row) => ({
-          productName: row.productName,
-          salesQuantity: row.salesQuantity,
-          productRevenueYuan: centsToYuanText(row.productRevenueCents),
-          salesYuan: centsToYuanText(row.salesCents),
-          refundQuantity: row.refundQuantity,
-          refundYuan: centsToYuanText(row.refundCents),
-          productRevenueSharePct: bpsToPctText(row.productRevenueShareBps),
-          orderRatePct: bpsToPctText(row.orderRateBps),
-        })),
+        rows: rowsOut,
       }
     },
 
-    async get_schedule_shifts(user, args = {}) {
+    async get_schedule_shifts(user, args = {}, context = null) {
       const today = getShanghaiNow().dateStr
       const weekStart = cleanOptionalDate(args.weekStart, '')
       if (args.weekStart && !weekStart) return { ok: false, status: 400, error: '周起始日期格式应为 YYYY-MM-DD' }
@@ -838,32 +1255,81 @@ export function createAiToolRegistry({
       const storeNameMap = await loadStoreDisplayNameMap(db)
       const store = resolveStoreFilterParam(args.store, storeNameMap)
       const staffName = String(args.staffName ?? '').trim().slice(0, 30)
+      const includeActual = args.includeActualAttendanceSummary === true
 
       const result = await listScheduleShifts(
         user,
         { weekStart, from, to, store, staffName, restrictManagerToBoundStores: true },
         db,
       )
-      const rows = (result.rows || []).slice(0, 120).map((r) => ({
-        date: r.date,
-        storeName: resolveStoreDisplayName(r.storeKey || r.storeId, storeNameMap),
-        shifts: (Array.isArray(r.shifts) ? r.shifts : []).map((s) => ({
+      const byStoreMap = new Map()
+      const dailyHeadcountMap = new Map()
+      const rows = (result.rows || []).slice(0, 120).map((r) => {
+        const sName = resolveStoreDisplayName(r.storeKey || r.storeId, storeNameMap)
+        const shifts = (Array.isArray(r.shifts) ? r.shifts : []).map((s) => ({
           staff: String(s?.staff || ''),
           time: String(s?.time || ''),
           note: String(s?.note || ''),
-        })),
-      }))
+        }))
+        byStoreMap.set(sName, (byStoreMap.get(sName) || 0) + shifts.length)
+        if (r.date) dailyHeadcountMap.set(r.date, (dailyHeadcountMap.get(r.date) || 0) + shifts.length)
+        return {
+          date: r.date,
+          storeName: sName,
+          shifts,
+        }
+      })
+
+      let actualAttendanceSummary = null
+      if (includeActual) {
+        const attFrom = weekStart || from
+        const attTo = weekStart ? shiftDateDays(weekStart, 6) : to
+        try {
+          actualAttendanceSummary = await queryActualAttendanceAggregate(user, {
+            from: attFrom,
+            to: attTo,
+            store,
+            storeNameMap,
+          }, db)
+        } catch (err) {
+          actualAttendanceSummary = formatSafeToolError(err)
+        }
+      }
+
+      const flatShiftRows = []
+      for (const r of rows) {
+        for (const s of r.shifts) {
+          flatShiftRows.push([r.date, r.storeName, s.staff, s.time, s.note])
+        }
+      }
+      const exportDatasetId = registerExportDataset(context, 'schedule', {
+        defaultTitle: `${weekStart || from}门店排班表`,
+        sheets: flatShiftRows.length > 0 ? [{
+          name: '排班明细',
+          columns: ['日期', '门店', '员工', '班次时段', '备注'],
+          rows: flatShiftRows.slice(0, 500),
+        }] : [],
+      })
+
       return {
         ok: true,
+        ...(exportDatasetId ? { exportDatasetId } : {}),
         source: 'SCHEDULE_PLAN',
         sourceNote: '来自门店排班计划表（含计划班次时段），区别于日录实际出勤考勤',
         range: weekStart ? { weekStart } : { from, to },
         totalShiftDays: (result.rows || []).length,
+        summary: {
+          byStore: Object.fromEntries(byStoreMap.entries()),
+          dailyHeadcount: [...dailyHeadcountMap.entries()]
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([date, headcount]) => ({ date, headcount })),
+        },
+        ...(includeActual ? { actualAttendanceSummary } : {}),
         rows,
       }
     },
 
-    async get_staff_payroll_and_roi(user, args = {}) {
+    async get_staff_payroll_and_roi(user, args = {}, context = null) {
       if (!canUseAiPayrollTool(user)) {
         return {
           ok: false,
@@ -1018,8 +1484,20 @@ export function createAiToolRegistry({
           detail: String(b?.detail || '').slice(0, 120),
         }))
 
+      const payrollExportId = normalized.length > 0
+        ? registerExportDataset(context, 'payroll', {
+            defaultTitle: `${period?.periodKey || period?.periodStart || ''}薪酬与人效汇总`,
+            sheets: [{
+              name: '薪酬与人效汇总',
+              columns: ['员工编号', '姓名', '类型', '门店', '天数', '计薪工时', '底薪(元)', '提成(元)', '大单奖(元)', '应发工资(元)', '均摊营收(元)', '人效ROI', '每小时营收(元)'],
+              rows: normalized.slice(0, 200).map((e) => [e.employeeNo, e.displayName, e.employmentType, (e.storeNames || []).join('/'), e.days, e.payableHours, e.basePay, e.commission, e.bigBonus, e.salary, e.workedRevenue, e.revenueToSalaryRoi, e.revenuePerHour]),
+            }],
+          })
+        : ''
+
       return {
         ok: true,
+        ...(payrollExportId ? { exportDatasetId: payrollExportId } : {}),
         unit: '元（yuan）',
         period: {
           periodType: period?.periodType || '',
@@ -1478,17 +1956,67 @@ export function createAiToolRegistry({
       }
     },
 
-    async get_sweet_card_and_service_queue(user, args = {}) {
+    async get_sweet_card_and_service_queue(user, args = {}, context = null) {
       const storeNameMap = await loadStoreDisplayNameMap(db)
       const store = resolveStoreFilterParam(args.store, storeNameMap)
       const includeSweetCard = args.includeSweetCard !== false
+      const includeBatches = args.includeBatches === true
+      const includePolicies = args.includePolicies === true
       const includeServices = args.includeServices !== false
-      const privacyNotice = '已按隐私白名单剔除收件人姓名、手机号、地址、发票抬头与税号等个人/隐私信息'
+      const privacyNotice = '已按隐私白名单剔除卡号、收件人姓名、手机号、地址、发票抬头与税号等个人/隐私信息'
 
-      const [sweetCardRes, servicesRes] = await Promise.allSettled([
+      const [sweetCardRes, sweetDetailsRes, servicesRes] = await Promise.allSettled([
         includeSweetCard ? buildSweetCardOverview(user, { businessPurpose: 'COMMERCIAL', archived: 'false' }, db) : Promise.resolve(null),
+        (includeBatches || includePolicies)
+          ? querySweetCardDetailsSafe(user, { includeBatches, includePolicies, storeNameMap }, db)
+          : Promise.resolve(null),
         includeServices ? summarizePendingStoreServices(user, { store }, db) : Promise.resolve(null),
       ])
+
+      let sweetDetails = null
+      if (includeBatches || includePolicies) {
+        if (sweetDetailsRes.status === 'fulfilled' && sweetDetailsRes.value?.ok) {
+          const sd = sweetDetailsRes.value
+          sweetDetails = {
+            ok: true,
+            ...(includeBatches && Array.isArray(sd.batches)
+              ? {
+                  batches: sd.batches.map((b) => ({
+                    name: b.name,
+                    purpose: b.purpose,
+                    faceValueYuan: centsToYuanText(b.faceValueCents),
+                    cardCount: b.cardCount,
+                    totalInitialAmountYuan: centsToYuanText(b.totalInitialAmountCents),
+                    validityType: b.validityType,
+                    carrierType: b.carrierType,
+                    bindingMode: b.bindingMode,
+                    createdAt: b.createdAt,
+                  })),
+                }
+              : {}),
+            ...(includePolicies
+              ? {
+                  blockedCategories: sd.blockedCategories || [],
+                  eligibleStores: sd.eligibleStores || [],
+                  expiring30d: {
+                    count: sd.expiring30d?.count ?? 0,
+                    balanceYuan: centsToYuanText(sd.expiring30d?.balanceCents),
+                  },
+                  ledgerSummary: Object.fromEntries(
+                    Object.entries(sd.ledgerSummary || {}).map(([type, v]) => [
+                      type,
+                      { count: v.count, amountYuan: centsToYuanText(v.amountCents) },
+                    ]),
+                  ),
+                }
+              : {}),
+          }
+        } else if (sweetDetailsRes.status === 'fulfilled') {
+          sweetDetails = sweetDetailsRes.value
+        } else {
+          sweetDetails = formatSafeToolError(sweetDetailsRes.reason)
+        }
+      }
 
       const sweetCard = !includeSweetCard
         ? { skipped: true }
@@ -1556,6 +2084,9 @@ export function createAiToolRegistry({
                 pendingCount: inv.pendingCount,
                 totalAmountYuan: centsToYuanText(inv.totalAmountCents),
                 oldestPendingAt: inv.oldestPendingAt,
+                ...(inv.overdue48hCount !== undefined ? { overdue48hCount: inv.overdue48hCount } : {}),
+                ...(inv.overdue7dCount !== undefined ? { overdue7dCount: inv.overdue7dCount } : {}),
+                ...(inv.maxPendingHours !== undefined ? { maxPendingHours: inv.maxPendingHours } : {}),
                 byStore: invoiceByStore,
               }
             : inv,
@@ -1564,11 +2095,46 @@ export function createAiToolRegistry({
         storeServices = formatSafeToolError(servicesRes.reason)
       }
 
+      const sheets = []
+      if (sweetDetails?.ok && sweetDetails.batches?.length > 0) {
+        sheets.push({
+          name: '甜意卡商业批次',
+          columns: ['批次名', '用途', '面值(元)', '张数', '总面值(元)', '有效期类型', '载体', '绑定模式', '创建日期'],
+          rows: sweetDetails.batches.map((b) => [b.name, b.purpose, b.faceValueYuan, b.cardCount, b.totalInitialAmountYuan, b.validityType, b.carrierType, b.bindingMode, b.createdAt]),
+        })
+      }
+      if (storeServices?.ok) {
+        const svcRows = []
+        if (storeServices.mailing?.ok) {
+          for (const [s, c] of Object.entries(storeServices.mailing.byStore || {})) {
+            svcRows.push(['待邮寄', s, c, ''])
+          }
+        }
+        if (storeServices.invoices?.ok) {
+          for (const [s, v] of Object.entries(storeServices.invoices.byStore || {})) {
+            svcRows.push(['待开票', s, v.count, v.amountYuan])
+          }
+        }
+        if (svcRows.length > 0) {
+          sheets.push({
+            name: '门店待处理服务队列',
+            columns: ['类型', '门店', '待办笔数', '金额(元)'],
+            rows: svcRows,
+          })
+        }
+      }
+      const exportDatasetId = registerExportDataset(context, 'services', {
+        defaultTitle: '甜意卡与门店服务队列汇总',
+        sheets,
+      })
+
       return {
         ok: true,
+        ...(exportDatasetId ? { exportDatasetId } : {}),
         unit: '元（yuan）',
         privacyNotice,
         sweetCard,
+        ...(sweetDetails ? { sweetCardDetails: sweetDetails } : {}),
         storeServices,
       }
     },
@@ -1617,25 +2183,39 @@ export function createAiToolRegistry({
         }
       }
 
+      const safeItems = (publicSummary.items || []).map(({ storeKey, id: _dropId, licenseNo: _dropLic, issuingAuthority: _dropIssuer, description: _dropDesc, invoiceInfo: _dropInv, downloadPath: _dropDl, previewPath: _dropPv, dataUrl: _dropData, storageKey: _dropStorage, ...rest }, idx) => {
+        const matchedId = matchedFileIds[idx] || ''
+        const card = matchedId ? cardsById.get(matchedId) : null
+        const categoryLabel = String(rest.categoryLabel || rest.categoryName || rest.category || '')
+        const fileKind = card?.fileKind || rest.fileKind || 'other'
+        const hasFile = card ? Boolean(card.hasFile) : Boolean(rest.hasFile)
+        const hasLicenseNo = card ? Boolean(card.licenseNo) : Boolean(rest.hasLicenseNo)
+        return {
+          ...rest,
+          categoryLabel,
+          storeName: resolveStoreDisplayName(storeKey, storeNameMap, rest.storeName, { allowEmpty: true }),
+          fileKind,
+          hasFile,
+          hasLicenseNo,
+        }
+      })
+
+      const exportDatasetId = safeItems.length > 0
+        ? registerExportDataset(context, 'archive', {
+            defaultTitle: 'budu档案馆文件清单',
+            sheets: [{
+              name: '档案馆元数据清单',
+              columns: ['文件名称', '分类', '关联门店', '状态', '到期日', '文件类型'],
+              rows: safeItems.map((it) => [it.name || '', it.categoryLabel || '', it.storeName || '', it.status || '', it.expiryDate || '', it.fileKind || '']),
+            }],
+          })
+        : ''
+
       return {
         ok: true,
+        ...(exportDatasetId ? { exportDatasetId } : {}),
         ...publicSummary,
-        items: (publicSummary.items || []).map(({ storeKey, id: _dropId, licenseNo: _dropLic, issuingAuthority: _dropIssuer, description: _dropDesc, invoiceInfo: _dropInv, downloadPath: _dropDl, previewPath: _dropPv, dataUrl: _dropData, storageKey: _dropStorage, ...rest }, idx) => {
-          const matchedId = matchedFileIds[idx] || ''
-          const card = matchedId ? cardsById.get(matchedId) : null
-          const categoryLabel = String(rest.categoryLabel || rest.categoryName || rest.category || '')
-          const fileKind = card?.fileKind || rest.fileKind || 'other'
-          const hasFile = card ? Boolean(card.hasFile) : Boolean(rest.hasFile)
-          const hasLicenseNo = card ? Boolean(card.licenseNo) : Boolean(rest.hasLicenseNo)
-          return {
-            ...rest,
-            categoryLabel,
-            storeName: resolveStoreDisplayName(storeKey, storeNameMap, rest.storeName, { allowEmpty: true }),
-            fileKind,
-            hasFile,
-            hasLicenseNo,
-          }
-        }),
+        items: safeItems,
         reminders: (publicSummary.reminders || []).map(({ storeKey, ...rest }) => ({
           ...rest,
           storeName: resolveStoreDisplayName(storeKey, storeNameMap, rest.storeName, { allowEmpty: true }),
@@ -1724,7 +2304,15 @@ export function createAiToolRegistry({
 
       const rows = []
       const byStatus = {}
+      const byStorePairMap = new Map()
+      const itemTotalsMap = new Map()
       let totalItemQuantity = 0
+      let shipHoursSum = 0
+      let shipHoursCount = 0
+      let overduePendingCount = 0
+      let inTransitCount = 0
+      let shortShippedCount = 0
+      const nowMs = Date.now()
 
       for (const r of rawRows || []) {
         const fromStoreName = resolveStoreDisplayName(
@@ -1767,6 +2355,33 @@ export function createAiToolRegistry({
         totalItemQuantity += rowQty
         const st = String(r?.status || 'unknown')
         byStatus[st] = (byStatus[st] || 0) + 1
+        if (st === 'shipped') inTransitCount += 1
+        if (st === 'pending' && r.createdAt && (nowMs - new Date(r.createdAt).getTime()) > 48 * 3600000) {
+          overduePendingCount += 1
+        }
+        if (r.shippedAt && r.createdAt) {
+          const diffHrs = (new Date(r.shippedAt).getTime() - new Date(r.createdAt).getTime()) / 3600000
+          if (Number.isFinite(diffHrs) && diffHrs >= 0) {
+            shipHoursSum += diffHrs
+            shipHoursCount += 1
+          }
+        }
+        const pairKey = `${fromStoreName} → ${toStoreName}`
+        const pairPrev = byStorePairMap.get(pairKey) || { pair: pairKey, count: 0, totalQuantity: 0 }
+        pairPrev.count += 1
+        pairPrev.totalQuantity += rowQty
+        byStorePairMap.set(pairKey, pairPrev)
+
+        for (const it of items) {
+          if (it.shippedQuantity !== null && it.shippedQuantity < it.quantity) {
+            shortShippedCount += 1
+          }
+          const ik = `${it.itemName}__${it.unit}`
+          const ip = itemTotalsMap.get(ik) || { itemName: it.itemName, unit: it.unit, quantity: 0, orders: 0 }
+          ip.quantity += it.quantity
+          ip.orders += 1
+          itemTotalsMap.set(ik, ip)
+        }
 
         rows.push({
           transferNo: String(r?.id || '').slice(0, 20),
@@ -1782,7 +2397,10 @@ export function createAiToolRegistry({
         })
       }
 
-      // 若本轮存在请求级 exportDatasets 缓存，写入完整结构化双 Sheet 供 generate_export_file 直接引用，避免模型手抄长表。
+      const byStorePair = [...byStorePairMap.values()].sort((a, b) => b.count - a.count || b.totalQuantity - a.totalQuantity).slice(0, 10)
+      const topTransferredItems = [...itemTotalsMap.values()].sort((a, b) => b.quantity - a.quantity).slice(0, 15)
+      const avgShipHours = shipHoursCount > 0 ? round1(shipHoursSum / shipHoursCount) : null
+
       let exportDatasetId = ''
       if (context?.exportDatasets instanceof Map && rows.length > 0) {
         let seq = 1
@@ -1828,11 +2446,25 @@ export function createAiToolRegistry({
             rows: detailSheetRows.slice(0, 500),
           })
         }
+        if (byStorePair.length > 0 || topTransferredItems.length > 0) {
+          sheets.push({
+            name: '货品与流向汇总',
+            columns: ['维度', '名称/流向', '单数', '数量/单位'],
+            rows: [
+              ...byStorePair.map((p) => ['门店流向', p.pair, p.count, p.totalQuantity]),
+              ...topTransferredItems.map((it) => ['高频货品', it.itemName, it.orders, `${it.quantity}${it.unit}`]),
+            ],
+          })
+        }
         const overviewSummaryRows = [
           ['查询范围', `${from} 至 ${to}`],
           ['调拨方向', direction === 'in' ? '调入' : direction === 'out' ? '调出' : '全部'],
           ['总调拨单数', rows.length],
           ['货品总申请数量', totalItemQuantity],
+          ['平均发货耗时(小时)', avgShipHours ?? '暂无样本'],
+          ['超时未发(>48h)', overduePendingCount],
+          ['在途单数', inTransitCount],
+          ['少发异常明细数', shortShippedCount],
           ...Object.entries(byStatus).map(([k, v]) => [`状态-${STATUS_LABELS[k] || k}`, v]),
         ]
         context.exportDatasets.set(exportDatasetId, {
@@ -1851,6 +2483,12 @@ export function createAiToolRegistry({
           totalCount: rows.length,
           byStatus,
           totalItemQuantity,
+          avgShipHours,
+          overduePendingCount,
+          inTransitCount,
+          shortShippedCount,
+          byStorePair,
+          topTransferredItems,
           cappedAt100: (rawRows || []).length >= 100,
         },
         rows,

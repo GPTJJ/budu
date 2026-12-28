@@ -1564,6 +1564,27 @@ export async function summarizePendingStoreServices(user, { store = '' } = {}, d
   if (storeKey && !canStore(user, storeKey)) throw bad('无权限', 403)
   const storeFilter = whereStores(user, storeKey || undefined)
 
+  const nowMs = Date.now()
+  const HOUR_MS = 3600000
+  const computeOverdueStats = (rows = []) => {
+    let overdue48hCount = 0
+    let overdue7dCount = 0
+    let maxHours = null
+    for (const r of rows) {
+      if (!r?.createdAt) continue
+      const hrs = (nowMs - new Date(r.createdAt).getTime()) / HOUR_MS
+      if (!Number.isFinite(hrs) || hrs < 0) continue
+      if (hrs > 48) overdue48hCount += 1
+      if (hrs > 168) overdue7dCount += 1
+      if (maxHours === null || hrs > maxHours) maxHours = hrs
+    }
+    return {
+      overdue48hCount,
+      overdue7dCount,
+      maxPendingHours: maxHours === null ? null : Math.round(maxHours * 10) / 10,
+    }
+  }
+
   let mailing
   if (!hasModuleAccess(user, MODULE_KEYS.STORE_MAILING)) {
     mailing = { ok: false, status: 403, error: '当前账号未开通门店邮寄查看权限' }
@@ -1584,6 +1605,7 @@ export async function summarizePendingStoreServices(user, { store = '' } = {}, d
       ok: true,
       pendingCount: (rows || []).length,
       oldestPendingAt: oldestAt ? new Date(oldestAt).toISOString() : null,
+      ...computeOverdueStats(rows),
       byStore,
     }
   }
@@ -1613,6 +1635,7 @@ export async function summarizePendingStoreServices(user, { store = '' } = {}, d
       pendingCount: (rows || []).length,
       totalAmountCents: totalAmountCents.toString(),
       oldestPendingAt: oldestAt ? new Date(oldestAt).toISOString() : null,
+      ...computeOverdueStats(rows),
       byStore: Object.fromEntries(
         Object.entries(byStore).map(([k, v]) => [k, { count: v.count, amountCents: v.amountCents.toString() }]),
       ),
