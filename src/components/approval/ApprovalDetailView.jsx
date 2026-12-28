@@ -94,7 +94,7 @@ function Timeline({ detail, nameOf }) {
   )
 }
 
-export default function ApprovalDetailView({ detail, user, onBack, onChanged, onEdit }) {
+export default function ApprovalDetailView({ detail, user, onBack, onChanged, onEdit, onBottomBarChange }) {
   const { request, template, nodes, ccs, attachments, comments, logs } = detail
   const [comment, setComment] = useState('')
   const [busy, setBusy] = useState('')
@@ -167,8 +167,15 @@ export default function ApprovalDetailView({ detail, user, onBack, onChanged, on
 
   const showBottomBar = canDecide || isSubmitter || (isSuper && (request.status === 'approved' || request.status === 'rejected'))
 
+  useEffect(() => {
+    onBottomBarChange?.(showBottomBar)
+    return () => {
+      onBottomBarChange?.(false)
+    }
+  }, [showBottomBar, onBottomBarChange])
+
   return (
-    <div className="pb-28">
+    <div className="pb-[calc(7.5rem+env(safe-area-inset-bottom))]">
       {/* 顶部导航 */}
       <div className="mx-auto flex w-full max-w-[860px] items-center gap-2 px-2 py-2">
         <button onClick={onBack} className="grid h-10 w-10 place-items-center rounded-xl text-slate-500 active:bg-slate-100" aria-label="返回">

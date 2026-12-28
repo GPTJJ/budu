@@ -80,6 +80,7 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
     (user.bindingComplete === false || (user.bindingComplete === undefined && (!user.storeKeys || user.storeKeys.length === 0))) &&
     user.bindingLegacyExempt !== true
   const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [hideBottomNav, setHideBottomNav] = useState(false)
   const { rendered: sidebarScrimRendered, dataState: sidebarScrimState } = useOverlayPresence(sidebarOpen, 200)
   const [aiOpen, setAiOpen] = useState(false)
   const [aiMounted, setAiMounted] = useState(false)
@@ -496,7 +497,7 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
               ) : isInvoiceView && hasModuleAccess(user, 'finance-invoice') ? (
                 <InvoicePage currentUser={user} onBack={returnToOverview} />
               ) : isApprovalView && hasModuleAccess(user, 'approval') ? (
-                <ApprovalCenterPage user={user} onBack={returnToOverview} />
+                <ApprovalCenterPage user={user} onBack={returnToOverview} onBottomNavHiddenChange={setHideBottomNav} />
               ) : isAssetCenterView && hasModuleAccess(user, 'asset-center') ? (
                 <AssetCenterPage user={user} onBack={returnToOverview} />
               ) : isSweetCardView && hasModuleAccess(user, 'sweet-card') && hasSweetCardCapability(user, SWEET_CARD_CAPABILITIES.VIEW) ? (
@@ -520,14 +521,16 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
             <ComplianceFooter className="pb-2 pt-1" />
           </main>
         </div>
-        <MobileBottomNav
-          view={view}
-          user={user}
-          aiOpen={aiOpen}
-          onNavigate={handleNavigate}
-          onMore={() => setSidebarOpen(true)}
-          onOpenAi={openAiAssistant}
-        />
+        {!(isApprovalView && hideBottomNav) && (
+          <MobileBottomNav
+            view={view}
+            user={user}
+            aiOpen={aiOpen}
+            onNavigate={handleNavigate}
+            onMore={() => setSidebarOpen(true)}
+            onOpenAi={openAiAssistant}
+          />
+        )}
         <PwaInstallPrompt authenticated />
         {!isPosView && (
           <AiAssistantFab onClick={openAiAssistant} hidden={aiOpen} />

@@ -11,13 +11,14 @@ import ApprovalDetailView from './ApprovalDetailView'
 
 const POLL_MS = 8000
 
-export default function ApprovalCenterPage({ user, onBack }) {
+export default function ApprovalCenterPage({ user, onBack, onBottomNavHiddenChange }) {
   const allowed = Boolean(user && user.role !== 'public' && user.role !== 'cashier')
 
   const [view, setView] = useState('home') // home | form | detail
   const [formTemplate, setFormTemplate] = useState(null)
   const [editTarget, setEditTarget] = useState(null)
   const [detail, setDetail] = useState(null)
+  const [detailHasBottomBar, setDetailHasBottomBar] = useState(false)
   const [templates, setTemplates] = useState([])
   // 铃铛通知跳转时按通知类型打开对应列表页（一次性）
   const [scope, setScope] = useState(() => {
@@ -59,6 +60,17 @@ export default function ApprovalCenterPage({ user, onBack }) {
     if (allowed && tick > 0 && scope !== 'launch') load()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tick])
+
+  useEffect(() => {
+    const shouldHide = Boolean(
+      (view === 'form' && formTemplate) ||
+      (view === 'detail' && detail && detailHasBottomBar),
+    )
+    onBottomNavHiddenChange?.(shouldHide)
+    return () => {
+      onBottomNavHiddenChange?.(false)
+    }
+  }, [view, formTemplate, detail, detailHasBottomBar, onBottomNavHiddenChange])
 
   const openDetail = async (id) => {
     try {
@@ -176,10 +188,12 @@ export default function ApprovalCenterPage({ user, onBack }) {
           user={user}
           onBack={() => {
             setDetail(null)
+            setDetailHasBottomBar(false)
             setView('home')
           }}
           onChanged={handleChanged}
           onEdit={handleEdit}
+          onBottomBarChange={setDetailHasBottomBar}
         />
       )}
     </div>
