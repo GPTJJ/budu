@@ -13,6 +13,8 @@ import { loadAuthoritativePayrollRange as defaultLoadAuthoritativePayrollRange }
 import {
   buildOnlineCatalogOverview as defaultBuildOnlineCatalogOverview,
   buildOnlineCatalogAnalytics as defaultBuildOnlineCatalogAnalytics,
+  buildOnlineCatalogDrilldown as defaultBuildOnlineCatalogDrilldown,
+  buildOnlineCouponReport as defaultBuildOnlineCouponReport,
   listOnlineArchiveOrdersSafe as defaultListOnlineArchiveOrdersSafe,
   listOnlineProductProfilesSummary as defaultListOnlineProductProfilesSummary,
   listOnlineRefundsSummarySafe as defaultListOnlineRefundsSummarySafe,
@@ -356,23 +358,38 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
     type: 'function',
     function: {
       name: 'get_miniprogram_overview_and_orders',
-      description: '查询小程序管理台的纯本地 PostgreSQL 只读数据：概览成交/待发货/退款、待发货订单摘要（已脱敏）、交易分析与商品榜、商品上下架档案、退款汇总。返回附带 archiveLatestImportedAt 说明订单归档同步新鲜度。',
+      description: '查询小程序管理台的纯本地 PostgreSQL 只读数据与多维下钻分析：概览成交/待发货/退款、待发货订单摘要（已脱敏）、交易分析与商品榜、按日/商品/状态/退款拆解、等长上一周期环比对比（comparePrev）、发布异常项排查（includeAnomalies）。支持写入 exportDatasetId 供 generate_export_file 一键导出 Excel/PDF。返回附带 archiveLatestImportedAt 说明订单归档同步新鲜度。',
       parameters: {
         type: 'object',
         properties: {
           section: {
             type: 'string',
             enum: ['overview', 'pending_shipments', 'analytics', 'products', 'refunds'],
-            description: '查询模块：overview（概览，默认）/ pending_shipments（待发货脱敏清单）/ analytics（交易分析与商品榜）/ products（商品上下架）/ refunds（退款汇总）',
+            description: '查询模块：overview（概览，默认）/ pending_shipments（待发货脱敏清单）/ analytics（交易分析与商品榜）/ products（商品上下架）/ refunds（退款汇总）。若传 startDate/endDate/groupBy/comparePrev/includeAnomalies 则自动走下钻分析模式。',
           },
-          days: { type: 'integer', minimum: 7, maximum: 90, description: 'analytics 统计天数 7–90，默认 30' },
+          days: { type: 'integer', minimum: 1, maximum: 90, description: '统计天数 1–90，下钻模式默认 7，analytics 兼容模式默认 30' },
+          startDate: { type: 'string', description: '可选，下钻分析开始日期 YYYY-MM-DD（默认近 7 天，最长跨度 90 天）' },
+          endDate: { type: 'string', description: '可选，下钻分析结束日期 YYYY-MM-DD（默认今日）' },
+          groupBy: {
+            type: 'string',
+            enum: ['summary', 'day', 'product', 'status', 'refund'],
+            description: '可选，下钻拆解维度：summary（汇总）/ day（按日趋势）/ product（商品动销 Top 20）/ status（订单状态分布）/ refund（退款状态与原因聚合）',
+          },
+          comparePrev: {
+            type: 'boolean',
+            description: '可选，开启后自动对比等长上一周期，返回订单数/实收金额/客单价/退款笔数/退款率的绝对变化与环比百分比',
+          },
+          includeAnomalies: {
+            type: 'boolean',
+            description: '可选，开启后列出商品档案中发布失败（FAILED）、含错误或已上架但未发布的异常项',
+          },
           productStatus: {
             type: 'string',
             enum: ['ON', 'OFF', 'DRAFT', 'FAILED'],
             description: 'products 筛选状态：ON / OFF / DRAFT / FAILED（发布失败）',
           },
           search: { type: 'string', description: '可选，按商品名称/mpId 或订单号尾号关键词搜索（限 50 字）' },
-          limit: { type: 'integer', minimum: 1, maximum: 30, description: '返回条数上限 1–30，默认 15' },
+          limit: { type: 'integer', minimum: 1, maximum: 30, description: '返回条数上限 1–30，默认 15（商品榜默认上限 20）' },
         },
         additionalProperties: false,
       },
@@ -489,7 +506,7 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
     type: 'function',
     function: {
       name: 'get_mp_coupons',
-      description: '查询小程序优惠券模板列表、种类、面额、使用门槛、有效期、发放/剩余数量、启用状态以及权威适用/排除规则（如酒水、12样商店、赠品、甜意卡订单）。仅返回脱敏模板元数据，不含任何顾客个人信息。权限由服务端实时校验，请直接调用。',
+      description: '查询小程序优惠券模板列表、种类、面额、使用门槛、有效期、发放/剩余数量、启用状态以及权威适用/排除规则（如酒水、12样商店、赠品、甜意卡订单）。传 includeReport=true 可附加周期内发放/核销/核销率/过期/抵扣金额效果报表。仅返回脱敏模板元数据与聚合指标，不含任何顾客个人信息。权限由服务端实时校验，请直接调用。',
       parameters: {
         type: 'object',
         properties: {
@@ -502,6 +519,16 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
             type: 'string',
             enum: ['all', 'newcomer', 'campaign', 'repurchase', 'share', 'manual', 'repurchase-code'],
             description: '可选，按券来源筛选：all（默认全部）、newcomer（新人券）、campaign（活动券）、repurchase（首单复购券）、share（分享券）、manual（后台手动发放）、repurchase-code（复购码券）。',
+          },
+          includeReport: {
+            type: 'boolean',
+            description: '可选，是否同时返回周期内优惠券效果报表（发放数、核销数、核销率、过期数、抵扣金额），默认 false。',
+          },
+          days: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 31,
+            description: '可选，includeReport=true 时的统计天数（1–31，默认 7）。',
           },
         },
         additionalProperties: false,
@@ -519,6 +546,8 @@ export function createAiToolRegistry({
   loadAuthoritativePayrollRange = defaultLoadAuthoritativePayrollRange,
   buildOnlineCatalogOverview = defaultBuildOnlineCatalogOverview,
   buildOnlineCatalogAnalytics = defaultBuildOnlineCatalogAnalytics,
+  buildOnlineCatalogDrilldown = defaultBuildOnlineCatalogDrilldown,
+  buildOnlineCouponReport = defaultBuildOnlineCouponReport,
   listOnlineArchiveOrdersSafe = defaultListOnlineArchiveOrdersSafe,
   listOnlineProductProfilesSummary = defaultListOnlineProductProfilesSummary,
   listOnlineRefundsSummarySafe = defaultListOnlineRefundsSummarySafe,
@@ -1003,14 +1032,221 @@ export function createAiToolRegistry({
       }
     },
 
-    async get_miniprogram_overview_and_orders(user, args = {}) {
+    async get_miniprogram_overview_and_orders(user, args = {}, context = null) {
+      const privacyNotice = '已按隐私白名单剔除顾客姓名、手机号、收货地址、openid/unionid 及支付凭证'
+      const useDrilldown = Boolean(
+        args.startDate
+        || args.endDate
+        || args.groupBy
+        || args.comparePrev === true
+        || args.includeAnomalies === true,
+      )
+
+      if (useDrilldown) {
+        const rawDays = Number(args.days)
+        const days = Number.isInteger(rawDays) ? Math.min(Math.max(rawDays, 1), 90) : 7
+        const rawLimit = Number(args.limit)
+        const limit = Number.isInteger(rawLimit) ? Math.min(Math.max(rawLimit, 1), 30) : 20
+        const groupBy = ['summary', 'day', 'product', 'status', 'refund'].includes(String(args.groupBy || 'summary'))
+          ? String(args.groupBy || 'summary')
+          : 'summary'
+
+        const data = await buildOnlineCatalogDrilldown(user, {
+          startDate: String(args.startDate || '').trim(),
+          endDate: String(args.endDate || '').trim(),
+          days,
+          groupBy,
+          comparePrev: args.comparePrev === true,
+          includeAnomalies: args.includeAnomalies === true,
+          limit,
+        }, db)
+
+        const formatDeltaCents = (d) => d ? {
+          currentYuan: centsToYuanText(d.current),
+          previousYuan: centsToYuanText(d.previous),
+          diffYuan: centsToYuanText(d.diff),
+          diffPct: d.diffPct != null ? `${d.diffPct}%` : null,
+        } : null
+        const formatDeltaNum = (d, suffix = '') => d ? {
+          current: d.current,
+          previous: d.previous,
+          diff: d.diff,
+          diffPct: d.diffPct != null ? `${d.diffPct}%` : null,
+          ...(suffix ? { unit: suffix } : {}),
+        } : null
+
+        const out = {
+          ok: true,
+          mode: 'drilldown',
+          groupBy: data.groupBy,
+          range: data.range,
+          unit: '元（yuan）',
+          privacyNotice,
+          archiveLatestImportedAt: data.archiveLatestImportedAt || null,
+          truncated: Boolean(data.truncated),
+          freshnessNote: '小程序订单来自本地只读归档镜像，如需秒级最新微信订单请先在管理台同步',
+          totals: {
+            orders: data.totals?.orders ?? 0,
+            paidOrders: data.totals?.paidOrders ?? 0,
+            cancelled: data.totals?.cancelled ?? 0,
+            grossYuan: centsToYuanText(data.totals?.grossCents),
+            paidYuan: centsToYuanText(data.totals?.paidCents),
+            refundYuan: centsToYuanText(data.totals?.refundCents),
+            refundedOrders: data.totals?.refundedOrders ?? 0,
+            refundRatePct: data.totals?.refundRate != null ? `${data.totals.refundRate}%` : null,
+            avgOrderYuan: centsToYuanText(data.totals?.avgOrderCents),
+          },
+        }
+
+        if (data.previousRange && data.comparison) {
+          out.previousRange = data.previousRange
+          out.comparison = {
+            orders: formatDeltaNum(data.comparison.orders),
+            paidOrders: formatDeltaNum(data.comparison.paidOrders),
+            paidYuan: formatDeltaCents(data.comparison.paidCents),
+            avgOrderYuan: formatDeltaCents(data.comparison.avgOrderCents),
+            refundedOrders: formatDeltaNum(data.comparison.refundedOrders),
+            refundYuan: formatDeltaCents(data.comparison.refundCents),
+            refundRate: formatDeltaNum(data.comparison.refundRate, 'pct_point'),
+          }
+        }
+
+        const sheets = []
+        if (Array.isArray(data.dailySeries)) {
+          out.dailySeries = data.dailySeries.map((d) => ({
+            date: d.date,
+            orders: d.orders,
+            paidOrders: d.paidOrders,
+            paidYuan: centsToYuanText(d.paidCents),
+            grossYuan: centsToYuanText(d.grossCents),
+            refundedOrders: d.refundedOrders,
+            refundYuan: centsToYuanText(d.refundCents),
+            cancelled: d.cancelled,
+          }))
+          if (out.dailySeries.length > 0) {
+            sheets.push({
+              name: '按日趋势',
+              columns: ['日期', '总订单数', '已付款单数', '实收净额(元)', '付款总额(元)', '退款单数', '退款金额(元)', '取消单数'],
+              rows: out.dailySeries.map((d) => [d.date, d.orders, d.paidOrders, d.paidYuan, d.grossYuan, d.refundedOrders, d.refundYuan, d.cancelled]),
+            })
+          }
+        }
+
+        if (Array.isArray(data.topProducts)) {
+          out.topProducts = data.topProducts.map((p) => ({
+            name: p.name,
+            quantity: p.quantity,
+            orders: p.orders,
+            amountYuan: centsToYuanText(p.amountCents),
+          }))
+          if (out.topProducts.length > 0) {
+            sheets.push({
+              name: '商品动销排行',
+              columns: ['商品名称', '销量(件)', '涉及订单数', '销售金额(元)'],
+              rows: out.topProducts.map((p) => [p.name, p.quantity, p.orders, p.amountYuan]),
+            })
+          }
+        }
+
+        if (Array.isArray(data.statusBreakdown)) {
+          out.statusBreakdown = data.statusBreakdown.map((s) => ({
+            status: s.status,
+            statusLabel: s.statusLabel,
+            orders: s.orders,
+            paidYuan: centsToYuanText(s.paidCents),
+            refundYuan: centsToYuanText(s.refundCents),
+          }))
+          if (out.statusBreakdown.length > 0) {
+            sheets.push({
+              name: '订单状态分布',
+              columns: ['状态', '订单数', '实收净额(元)', '退款金额(元)'],
+              rows: out.statusBreakdown.map((s) => [s.statusLabel, s.orders, s.paidYuan, s.refundYuan]),
+            })
+          }
+        }
+
+        if (data.refundBreakdown) {
+          out.refundBreakdown = {
+            archiveByStatus: (data.refundBreakdown.archiveByStatus || []).map((s) => ({
+              status: s.status,
+              statusLabel: s.statusLabel,
+              orders: s.orders,
+              refundYuan: centsToYuanText(s.refundCents),
+            })),
+            settlementByStatus: (data.refundBreakdown.settlementByStatus || []).map((s) => ({
+              status: s.status,
+              count: s.count,
+              totalYuan: centsToYuanText(s.totalCents),
+            })),
+            settlementByReason: (data.refundBreakdown.settlementByReason || []).map((r) => ({
+              reason: r.reason,
+              count: r.count,
+              totalYuan: centsToYuanText(r.totalCents),
+            })),
+          }
+          const rfRows = [
+            ...out.refundBreakdown.archiveByStatus.map((s) => ['归档订单', s.statusLabel, s.orders, s.refundYuan]),
+            ...out.refundBreakdown.settlementByReason.map((r) => ['新结算退款原因', r.reason, r.count, r.totalYuan]),
+          ]
+          if (rfRows.length > 0) {
+            sheets.push({
+              name: '退款拆解',
+              columns: ['来源', '状态/原因', '笔数', '金额(元)'],
+              rows: rfRows,
+            })
+          }
+        }
+
+        if (Array.isArray(data.anomalies)) {
+          out.anomalies = data.anomalies
+          if (out.anomalies.length > 0) {
+            sheets.push({
+              name: '异常商品项',
+              columns: ['商品名称', '上下架状态', '发布状态', '错误摘要'],
+              rows: out.anomalies.map((a) => [a.title, a.status, a.publishState, a.lastError || '待发布']),
+            })
+          }
+        }
+
+        const summaryRows = [
+          ['统计范围', `${data.range?.startDate || ''} 至 ${data.range?.endDate || ''}`],
+          ['总订单数', out.totals.orders],
+          ['已付款订单数', out.totals.paidOrders],
+          ['实收净额(元)', out.totals.paidYuan],
+          ['客单价(元)', out.totals.avgOrderYuan],
+          ['退款单数', out.totals.refundedOrders],
+          ['退款金额(元)', out.totals.refundYuan],
+          ['退款率', out.totals.refundRatePct || '0%'],
+        ]
+        if (sheets.length === 0) {
+          sheets.push({
+            name: '经营汇总',
+            columns: ['指标', '数值'],
+            rows: summaryRows,
+          })
+        }
+
+        if (context?.exportDatasets instanceof Map) {
+          let seq = 1
+          while (context.exportDatasets.has(`mp_drilldown_${seq}`)) seq += 1
+          const exportDatasetId = `mp_drilldown_${seq}`
+          context.exportDatasets.set(exportDatasetId, {
+            defaultTitle: `${data.range?.startDate || ''}至${data.range?.endDate || ''}小程序经营分析`,
+            sheets,
+            summaryRows,
+          })
+          out.exportDatasetId = exportDatasetId
+        }
+
+        return out
+      }
+
       const section = ['overview', 'pending_shipments', 'analytics', 'products', 'refunds'].includes(args.section)
         ? args.section
         : 'overview'
       const rawLimit = Number(args.limit)
       const limit = Number.isInteger(rawLimit) ? Math.min(Math.max(rawLimit, 1), 30) : 15
       const search = String(args.search ?? '').trim().slice(0, 50)
-      const privacyNotice = '已按隐私白名单剔除顾客姓名、手机号、收货地址、openid/unionid 及支付凭证'
 
       if (section === 'overview') {
         const data = await buildOnlineCatalogOverview(user, db)
@@ -1594,24 +1830,35 @@ export function createAiToolRegistry({
       const sourceFilter = ['all', 'newcomer', 'campaign', 'repurchase', 'share', 'manual', 'repurchase-code'].includes(String(args.source || 'all'))
         ? String(args.source || 'all')
         : 'all'
+      const includeReport = args.includeReport === true
+      const rawDays = Number(args.days)
+      const reportDays = Number.isInteger(rawDays) ? Math.min(Math.max(rawDays, 1), 31) : 7
 
-      let timeoutId = null
+      const withTimeout = async (fn, label) => {
+        let timeoutId = null
+        try {
+          return await Promise.race([
+            fn(),
+            new Promise((_, reject) => {
+              timeoutId = setTimeout(() => {
+                const err = new Error(`查询${label}超时，请稍后重试`)
+                err.status = 504
+                reject(err)
+              }, MP_COUPON_TIMEOUT_MS)
+            }),
+          ])
+        } finally {
+          if (timeoutId !== null) clearTimeout(timeoutId)
+        }
+      }
+
       let rawRows = []
       try {
-        rawRows = await Promise.race([
-          (async () => {
-            const publisher = await getOnlineCatalogPublisher()
-            const rows = await publisher.listCouponTemplates()
-            return Array.isArray(rows) ? rows : []
-          })(),
-          new Promise((_, reject) => {
-            timeoutId = setTimeout(() => {
-              const err = new Error('查询小程序优惠券超时，请稍后重试')
-              err.status = 504
-              reject(err)
-            }, MP_COUPON_TIMEOUT_MS)
-          }),
-        ])
+        rawRows = await withTimeout(async () => {
+          const publisher = await getOnlineCatalogPublisher()
+          const rows = await publisher.listCouponTemplates()
+          return Array.isArray(rows) ? rows : []
+        }, '小程序优惠券')
       } catch (err) {
         const status = Number(err?.status || err?.statusCode || 503)
         if (status === 504) {
@@ -1622,8 +1869,62 @@ export function createAiToolRegistry({
           return { ok: false, status: 503, error: '小程序云开发尚未完成配置，暂无法读取优惠券模板' }
         }
         return { ok: false, status: 503, error: '暂无法读取小程序优惠券模板，请稍后重试' }
-      } finally {
-        if (timeoutId !== null) clearTimeout(timeoutId)
+      }
+
+      let report = null
+      let reportError = null
+      if (includeReport) {
+        try {
+          const rawReport = await withTimeout(
+            () => buildOnlineCouponReport(user, { days: reportDays, minDays: 1, maxDays: 31 }),
+            '优惠券效果报表',
+          )
+          report = {
+            days: rawReport?.days ?? reportDays,
+            since: rawReport?.since || null,
+            cohort: rawReport?.cohort ?? 0,
+            truncated: Boolean(rawReport?.truncated),
+            totals: {
+              received: rawReport?.totals?.received ?? 0,
+              used: rawReport?.totals?.used ?? 0,
+              expired: rawReport?.totals?.expired ?? 0,
+              locked: rawReport?.totals?.locked ?? 0,
+              unused: rawReport?.totals?.unused ?? 0,
+              usedYuan: centsToYuanText(rawReport?.totals?.usedCents),
+              redeemRatePct: rawReport?.totals?.redeemRate != null ? `${rawReport.totals.redeemRate}%` : '0%',
+              drivenRevenueYuan: null,
+            },
+            drivenRevenueNote: '当前 user_coupons 集合未记录带动订单实收金额，仅可提供发放/核销/过期/抵扣金额统计。',
+            rows: (rawReport?.rows || []).map((r) => ({
+              name: r.name,
+              sourceLabel: r.sourceLabel,
+              statusLabel: r.status === 'on' ? '启用中' : '已停用',
+              faceYuan: centsToYuanText(r.faceCent),
+              thresholdYuan: centsToYuanText(r.thresholdCent),
+              received: r.received,
+              used: r.used,
+              expired: r.expired,
+              locked: r.locked,
+              unused: r.unused,
+              usedYuan: centsToYuanText(r.usedCents),
+              redeemRatePct: r.redeemRate != null ? `${r.redeemRate}%` : '0%',
+              drivenRevenueYuan: null,
+            })),
+          }
+        } catch (err) {
+          const status = Number(err?.status || err?.statusCode || 503)
+          if (status === 403) {
+            return { ok: false, status: 403, error: '当前账号未获授权查看小程序营销/优惠券数据' }
+          }
+          if (status === 504) {
+            reportError = '查询优惠券效果报表超时（超过 8 秒），已仅返回券模板配置'
+          } else {
+            const msg = String(err?.message || '')
+            reportError = /TCB_|CloudBase|未配置|初始化/.test(msg)
+              ? '小程序云开发尚未完成配置，暂无法读取优惠券效果报表'
+              : '暂无法读取优惠券效果报表，已仅返回券模板配置'
+          }
+        }
       }
 
       const normalized = rawRows
@@ -1672,8 +1973,8 @@ export function createAiToolRegistry({
         ok: true,
         sourceAuthority: 'CloudBase coupon_templates（实时只读，不含领取明细与顾客隐私）',
         unit: '元（yuan）',
-        privacyNotice: '仅返回优惠券模板元数据与权威排除规则，不含 openid、unionid、手机号或明细订单',
-        filters: { status: statusFilter, source: sourceFilter },
+        privacyNotice: '仅返回优惠券模板元数据与聚合指标、权威排除规则，不含 openid、unionid、手机号或明细订单',
+        filters: { status: statusFilter, source: sourceFilter, includeReport, ...(includeReport ? { days: reportDays } : {}) },
         summary: {
           total: normalized.length,
           enabled: enabledCount,
@@ -1687,6 +1988,7 @@ export function createAiToolRegistry({
           note: '排除规则由小程序云函数服务端统一校验，适用于全部券模板；已发出的券在领取时已快照面额/门槛/有效期。',
         },
         coupons,
+        ...(includeReport ? { report, ...(reportError ? { reportError } : {}) } : {}),
       }
     },
   }

@@ -12,6 +12,8 @@ import * as XLSX from 'xlsx'
 import { listScheduleShifts } from '../server/schedule.js'
 import {
   buildOnlineCatalogOverview,
+  buildOnlineCatalogDrilldown,
+  buildOnlineCouponReport,
   listOnlineArchiveOrdersSafe,
   listOnlineProductProfilesSummary,
   listOnlineRefundsSummarySafe,
@@ -2425,5 +2427,259 @@ test('get_mp_coupons：marketing 权限 fail-closed、分转元与无门槛文�
     assert.equal(res.status, 200)
     assert.match(seenPrompts[0], /必须先调用 get_mp_coupons/)
     assert.match(seenPrompts[0], /小程序优惠券=已开通/)
+    assert.match(seenPrompts[0], /小程序经营多步下钻规则/)
   })
+})
+
+test('小程序满血下钻分析：comparePrev 精度、groupBy 维度、includeAnomalies、零 PII 与 exportDatasetId 导出', async () => {
+  const devUser = { id: 'dev-1', role: 'developer', status: 'active' }
+  const staffWithAi = {
+    id: 'staff-ai-1',
+    role: 'staff',
+    status: 'active',
+    permissions: { aiAssistant: true, modules: {}, mpConsole: { data: false, marketing: false } },
+  }
+
+  const capturedSelects = []
+  const nowImported = new Date('2026-12-28T01:00:00.000Z')
+  const currentRows = [
+    {
+      createdAt: new Date('2026-12-27T04:00:00.000Z'),
+      status: 'COMPLETED',
+      paidAt: new Date('2026-12-27T04:01:00.000Z'),
+      paidCents: 10000,
+      refundCents: 0,
+      items: [{ productId: 'p1', productName: '太妃糖12颗礼盒', qty: 2, lineAmountCent: 10000 }],
+      importedAt: nowImported,
+      recipientName: 'SECRET_NAME',
+      recipientPhone: '13900001111',
+      recipientAddress: 'SECRET_ADDR',
+      openid: 'SECRET_OPENID',
+    },
+    {
+      createdAt: new Date('2026-12-26T04:00:00.000Z'),
+      status: 'REFUNDED',
+      paidAt: new Date('2026-12-26T04:01:00.000Z'),
+      paidCents: 5000,
+      refundCents: 5000,
+      items: [{ productId: 'p2', productName: '经典单颗装', qty: 1, lineAmountCent: 5000 }],
+      importedAt: nowImported,
+    },
+  ]
+  const prevRows = [
+    {
+      createdAt: new Date('2026-12-20T04:00:00.000Z'),
+      status: 'COMPLETED',
+      paidAt: new Date('2026-12-20T04:01:00.000Z'),
+      paidCents: 5000,
+      refundCents: 0,
+      items: [{ productId: 'p1', productName: '太妃糖12颗礼盒', qty: 1, lineAmountCent: 5000 }],
+      importedAt: nowImported,
+    },
+  ]
+  let callIndex = 0
+  const mockDb = {
+    onlineOrderArchive: {
+      findMany: async (args) => {
+        capturedSelects.push(args.select)
+        callIndex += 1
+        return callIndex % 2 === 1 ? currentRows : prevRows
+      },
+      aggregate: async () => ({ _max: { importedAt: nowImported } }),
+    },
+    onlineRefund: {
+      findMany: async () => [
+        { status: 'SETTLED', approvalReason: '客户临时取消', totalCents: 5000, wechatCents: 5000, sweetCardCents: 0, createdAt: new Date('2026-12-26T05:00:00.000Z') },
+      ],
+    },
+    onlineProductProfile: {
+      findMany: async () => [
+        { mpId: 'mp-fail-1', title: '异常测试礼盒', status: 'ON', publishState: 'FAILED', lastError: '图片同步超时', updatedAt: nowImported },
+      ],
+    },
+  }
+
+  // 1. 权限 fail-closed：无 data 权限必须抛 403
+  await assert.rejects(
+    () => buildOnlineCatalogDrilldown(staffWithAi, { startDate: '2026-12-21', endDate: '2026-12-27' }, mockDb),
+    (err) => err?.status === 403,
+  )
+
+  // 2. 直接测试 comparePrev + groupBy='product' + includeAnomalies
+  callIndex = 0
+  const prodRes = await buildOnlineCatalogDrilldown(devUser, {
+    startDate: '2026-12-21',
+    endDate: '2026-12-27',
+    groupBy: 'product',
+    comparePrev: true,
+    includeAnomalies: true,
+  }, mockDb)
+  assert.equal(prodRes.ok, true)
+  assert.equal(prodRes.totals.orders, 2)
+  assert.equal(prodRes.totals.paidOrders, 2)
+  assert.equal(prodRes.totals.paidCents, 10000)
+  assert.equal(prodRes.totals.refundedOrders, 1)
+  assert.equal(prodRes.totals.refundRate, 50)
+  assert.deepEqual(prodRes.previousRange, { startDate: '2026-12-14', endDate: '2026-12-20', days: 7 })
+  assert.equal(prodRes.comparison.orders.diff, 1)
+  assert.equal(prodRes.comparison.orders.diffPct, 100)
+  assert.equal(prodRes.comparison.paidCents.diff, 5000)
+  assert.equal(prodRes.comparison.paidCents.diffPct, 100)
+  assert.equal(prodRes.comparison.refundedOrders.previous, 0)
+  assert.equal(prodRes.comparison.refundedOrders.diffPct, null) // 上期为 0 时百分比必须为 null
+  assert.equal(prodRes.topProducts.length, 2)
+  assert.equal(prodRes.topProducts[0].name, '太妃糖12颗礼盒')
+  assert.equal(prodRes.anomalies.length, 1)
+  assert.equal(prodRes.anomalies[0].lastError, '图片同步超时')
+
+  // 严格校验 DB select 不含任何 PII 列
+  for (const sel of capturedSelects) {
+    assert.equal(Boolean(sel.recipientName), false)
+    assert.equal(Boolean(sel.recipientPhone), false)
+    assert.equal(Boolean(sel.recipientAddress), false)
+    assert.equal(Boolean(sel.trackingNo), false)
+    assert.equal(Boolean(sel.transactionId), false)
+    assert.equal(Boolean(sel.raw), false)
+  }
+
+  // 3. groupBy='refund' 聚合归档退款与新结算退款原因
+  callIndex = 0
+  const refundRes = await buildOnlineCatalogDrilldown(devUser, {
+    startDate: '2026-12-21',
+    endDate: '2026-12-27',
+    groupBy: 'refund',
+  }, mockDb)
+  assert.equal(refundRes.refundBreakdown.archiveByStatus.length, 1)
+  assert.equal(refundRes.refundBreakdown.settlementByReason[0].reason, '客户临时取消')
+
+  // 4. 通过 createAiToolRegistry 验证 exportDatasetId 写入与一键生成 Excel
+  const exportStore = createAiExportStore()
+  const registry = createAiToolRegistry({
+    exportStore,
+    buildOnlineCatalogDrilldown: async (u, opts) => {
+      callIndex = 0
+      return buildOnlineCatalogDrilldown(u, opts, mockDb)
+    },
+  })
+  const context = { exportDatasets: new Map(), generatedFiles: [] }
+  const toolRes = JSON.parse(await registry.execute('get_miniprogram_overview_and_orders', {
+    startDate: '2026-12-21',
+    endDate: '2026-12-27',
+    groupBy: 'product',
+    comparePrev: true,
+    includeAnomalies: true,
+  }, devUser, context))
+  assert.equal(toolRes.ok, true)
+  assert.equal(toolRes.mode, 'drilldown')
+  assert.equal(toolRes.exportDatasetId, 'mp_drilldown_1')
+  assert.equal(context.exportDatasets.has('mp_drilldown_1'), true)
+  assert.equal(toolRes.comparison.paidYuan.diffYuan, '50.00')
+  assert.equal(toolRes.comparison.refundedOrders.diffPct, null)
+  const serializedTool = JSON.stringify(toolRes)
+  for (const forbidden of ['SECRET_NAME', '13900001111', 'SECRET_ADDR', 'SECRET_OPENID']) {
+    assert.equal(serializedTool.includes(forbidden), false, `drilldown must not contain ${forbidden}`)
+  }
+
+  const exportRes = JSON.parse(await registry.execute('generate_export_file', {
+    title: '小程序经营下钻',
+    exportDatasetId: 'mp_drilldown_1',
+    format: 'xlsx',
+  }, devUser, context))
+  assert.equal(exportRes.ok, true)
+  assert.equal(context.generatedFiles.length, 1)
+  assert.equal(context.generatedFiles[0].format, 'xlsx')
+})
+
+test('get_mp_coupons includeReport=true：复用优惠券报表、fail-closed 403、不编造带动成交额与故障降级', async () => {
+  const devUser = { id: 'dev-1', role: 'developer', status: 'active' }
+  const staffWithAi = {
+    id: 'staff-ai-1',
+    role: 'staff',
+    status: 'active',
+    permissions: { aiAssistant: true, modules: {}, mpConsole: { marketing: false } },
+  }
+  const sampleTemplates = [
+    {
+      _id: 'tpl-1',
+      name: '新人 20 元券',
+      source: 'newcomer',
+      status: 'on',
+      faceCent: 2000,
+      thresholdCent: 10000,
+      validDays: 7,
+      totalQty: 500,
+      issuedQty: 10,
+    },
+  ]
+  const now = Date.now()
+  const mockCloudBase = {
+    database: () => ({
+      collection: (name) => {
+        if (name === 'coupon_templates') {
+          return { limit: () => ({ get: async () => ({ data: sampleTemplates }) }) }
+        }
+        if (name === 'user_coupons') {
+          return {
+            skip: () => ({
+              limit: () => ({
+                get: async () => ({
+                  data: [
+                    { templateId: 'tpl-1', status: 'used', discountCent: 2000, receiveTime: now - 1000, openid: 'SECRET_OPENID' },
+                    { templateId: 'tpl-1', status: 'expired', discountCent: 0, receiveTime: now - 2000 },
+                    { templateId: 'tpl-1', status: 'unused', discountCent: 0, receiveTime: now - 3000 },
+                  ],
+                }),
+              }),
+            }),
+          }
+        }
+        return { limit: () => ({ get: async () => ({ data: [] }) }) }
+      },
+    }),
+  }
+
+  // 1. 直接验证 buildOnlineCouponReport 权限 fail-closed
+  await assert.rejects(
+    () => buildOnlineCouponReport(staffWithAi, { days: 7 }, { getCloudBaseClient: async () => mockCloudBase }),
+    (err) => err?.status === 403,
+  )
+
+  // 2. 通过 createAiToolRegistry 验证 includeReport=true
+  const registry = createAiToolRegistry({
+    getOnlineCatalogPublisher: async () => ({
+      listCouponTemplates: async () => sampleTemplates,
+    }),
+    buildOnlineCouponReport: (u, opts) => buildOnlineCouponReport(u, opts, { getCloudBaseClient: async () => mockCloudBase }),
+  })
+  const okRes = JSON.parse(await registry.execute('get_mp_coupons', { includeReport: true, days: 7 }, devUser))
+  assert.equal(okRes.ok, true)
+  assert.equal(okRes.report.totals.received, 3)
+  assert.equal(okRes.report.totals.used, 1)
+  assert.equal(okRes.report.totals.expired, 1)
+  assert.equal(okRes.report.totals.unused, 1)
+  assert.equal(okRes.report.totals.usedYuan, '20.00')
+  assert.equal(okRes.report.totals.redeemRatePct, '33.3%')
+  assert.equal(okRes.report.totals.drivenRevenueYuan, null)
+  assert.match(okRes.report.drivenRevenueNote, /未记录带动订单实收金额/)
+  assert.equal(JSON.stringify(okRes.report).includes('SECRET_OPENID'), false)
+
+  // 3. 无权限严格 403
+  const denyRes = JSON.parse(await registry.execute('get_mp_coupons', { includeReport: true }, staffWithAi))
+  assert.equal(denyRes.ok, false)
+  assert.equal(denyRes.status, 403)
+
+  // 4. 报表故障时降级保留模板列表并返回 reportError
+  const fallbackRegistry = createAiToolRegistry({
+    getOnlineCatalogPublisher: async () => ({
+      listCouponTemplates: async () => sampleTemplates,
+    }),
+    buildOnlineCouponReport: async () => {
+      throw new Error('CloudBase 未配置')
+    },
+  })
+  const fbRes = JSON.parse(await fallbackRegistry.execute('get_mp_coupons', { includeReport: true, days: 7 }, devUser))
+  assert.equal(fbRes.ok, true)
+  assert.equal(fbRes.coupons.length, 1)
+  assert.equal(fbRes.report, null)
+  assert.match(fbRes.reportError, /尚未完成配置/)
 })

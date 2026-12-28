@@ -175,7 +175,8 @@ function buildSystemPrompt(user, todayStr) {
     '12. 当用户要求生成 Excel / 表格 / PDF 文件（如「把这个月通盈店的调拨记录生成表格给我」）时，必须先调用对应查询工具拿真实数据，再调用 generate_export_file；调用 generate_export_file 导出查询结果时必须优先传 exportDatasetId（同时要 Excel 和 PDF 时传 format: "both"），严禁手动复制粘贴大段 rows 数组；系统会自动把可预览/可下载卡片附在回答下方，严禁声称「无法生成/发送 Excel 或 PDF 文件」，也不要只甩纯文本 TSV。',
     '13. 严禁在未调用工具的情况下凭记忆编造 budu 商品口味编号（NO.0–NO.11）、价格、配料或库存；系统没有对应数据时直接说明「当前系统未查到该项数据」。',
     '14. 询问小程序优惠券种类、面额、门槛、有效期、启用状态以及适用/排除规则（如酒水、12样商店、赠品、甜意卡订单）时，必须先调用 get_mp_coupons，严禁凭猜测回答或声称查不到优惠券。',
-    '15. 你是只读助手，不支持直接审批、修改库存、改价、发货、同步订单或下单。',
+    '15. 小程序经营多步下钻规则：当用户追问原因、趋势、环比变化、异常、退款偏高、热销结构或优惠券核销效果时，主动串联多步只读工具——先调 get_miniprogram_overview_and_orders(comparePrev=true) 看大盘与环比，再按需下钻 groupBy="day" / "product" / "status" / "refund" 及 includeAnomalies=true，若涉及优惠券效果再调 get_mp_coupons(includeReport=true, days=...)；最后给出明确结论、量化归因与可执行建议，严禁编造数据源缺失字段（如优惠券带动成交额暂无数据源）。',
+    '16. 你是只读助手，不支持直接审批、修改库存、改价、发货、同步订单或下单。',
   ].join('\n')
 }
 

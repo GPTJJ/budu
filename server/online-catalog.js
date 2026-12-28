@@ -1165,6 +1165,316 @@ onlineCatalogRouter.get('/online-catalog/analytics', wrap(async (req, res) => {
   }))
 }))
 
+const DRILLDOWN_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+const DRILLDOWN_DAY_MS = 24 * 60 * 60 * 1000
+const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000
+
+function shanghaiStartOfDayUtc(dateStr) {
+  const [y, m, d] = dateStr.split('-').map(Number)
+  return new Date(Date.UTC(y, m - 1, d) - SHANGHAI_OFFSET_MS)
+}
+
+function shanghaiTodayDateStr(nowMs = Date.now()) {
+  const shifted = new Date(nowMs + SHANGHAI_OFFSET_MS)
+  const y = shifted.getUTCFullYear()
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, '0')
+  const d = String(shifted.getUTCDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+function addDaysToDateStr(dateStr, deltaDays) {
+  const ms = shanghaiStartOfDayUtc(dateStr).getTime() + SHANGHAI_OFFSET_MS + deltaDays * DRILLDOWN_DAY_MS
+  const dt = new Date(ms)
+  const y = dt.getUTCFullYear()
+  const m = String(dt.getUTCMonth() + 1).padStart(2, '0')
+  const d = String(dt.getUTCDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+function diffDaysInclusive(startStr, endStr) {
+  const startMs = shanghaiStartOfDayUtc(startStr).getTime()
+  const endMs = shanghaiStartOfDayUtc(endStr).getTime()
+  return Math.floor((endMs - startMs) / DRILLDOWN_DAY_MS) + 1
+}
+
+function calcDelta(current, previous) {
+  const cur = Number(current) || 0
+  const prev = Number(previous) || 0
+  const abs = Math.round((cur - prev) * 100) / 100
+  const pct = prev === 0 ? null : Math.round(((cur - prev) / prev) * 1000) / 10
+  return { current: cur, previous: prev, diff: abs, diffPct: pct }
+}
+
+function aggregateArchivePeriod(archiveRows = []) {
+  const byDay = new Map()
+  const byProduct = new Map()
+  const byStatus = new Map()
+  const byRefundStatus = new Map()
+
+  let orders = 0
+  let paidOrders = 0
+  let cancelled = 0
+  let refundedOrders = 0
+  let grossCents = 0
+  let paidCents = 0
+  let refundCents = 0
+
+  for (const row of archiveRows) {
+    orders += 1
+    const status = String(row.status || 'UNKNOWN')
+    const statusLabel = ARCHIVE_STATE_LABEL[status] || status
+    if (!byStatus.has(status)) {
+      byStatus.set(status, { status, statusLabel, orders: 0, paidCents: 0, refundCents: 0 })
+    }
+    const stBucket = byStatus.get(status)
+    stBucket.orders += 1
+
+    const day = shanghaiDayKey(row.createdAt)
+    if (!byDay.has(day)) {
+      byDay.set(day, { date: day, orders: 0, paidOrders: 0, paidCents: 0, grossCents: 0, refundCents: 0, refundedOrders: 0, cancelled: 0 })
+    }
+    const dayBucket = byDay.get(day)
+    dayBucket.orders += 1
+
+    if (status === 'CANCELLED') {
+      cancelled += 1
+      dayBucket.cancelled += 1
+    }
+
+    const rowRefund = Number(row.refundCents || 0)
+    const isRefunded = status === 'REFUNDED' || rowRefund > 0
+    if (isRefunded) {
+      refundedOrders += 1
+      dayBucket.refundedOrders += 1
+      if (!byRefundStatus.has(status)) {
+        byRefundStatus.set(status, { status, statusLabel, orders: 0, refundCents: 0 })
+      }
+      const rfBucket = byRefundStatus.get(status)
+      rfBucket.orders += 1
+      rfBucket.refundCents += rowRefund
+    }
+    refundCents += rowRefund
+    dayBucket.refundCents += rowRefund
+    stBucket.refundCents += rowRefund
+
+    const isPaid = Boolean(row.paidAt) || (status !== 'PENDING_PAYMENT' && status !== 'CANCELLED' && Number(row.paidCents || 0) > 0)
+    if (isPaid) {
+      paidOrders += 1
+      dayBucket.paidOrders += 1
+      const amount = Number(row.paidCents || 0)
+      const net = Math.max(0, amount - (status === 'REFUNDED' && rowRefund === 0 ? amount : rowRefund))
+      grossCents += amount
+      paidCents += net
+      dayBucket.grossCents += amount
+      dayBucket.paidCents += net
+      stBucket.paidCents += net
+
+      const items = Array.isArray(row.items) ? row.items : []
+      for (const item of items) {
+        const key = String(item?.productId || item?.productName || item?.name || 'unknown')
+        const name = String(item?.productName || item?.name || key)
+        if (!byProduct.has(key)) {
+          byProduct.set(key, { id: key, name, quantity: 0, orders: 0, amountCents: 0 })
+        }
+        const p = byProduct.get(key)
+        p.quantity += Number(item?.qty ?? item?.quantity ?? 0) || 0
+        p.orders += 1
+        p.amountCents += Number(item?.lineAmountCent ?? item?.lineAmountCents ?? 0) || 0
+      }
+    }
+  }
+
+  const refundRate = paidOrders ? Math.round((refundedOrders / paidOrders) * 1000) / 10 : 0
+  const avgOrderCents = paidOrders ? Math.round(grossCents / paidOrders) : 0
+
+  return {
+    totals: { orders, paidOrders, cancelled, grossCents, paidCents, refundCents, refundedOrders, refundRate, avgOrderCents },
+    byDay,
+    byProduct,
+    byStatus,
+    byRefundStatus,
+  }
+}
+
+/**
+ * AI 只读「满血下钻分析版」小程序经营查询（纯本地 PG，零 PII）。
+ * 严禁 select/返回 recipientName/recipientPhone/recipientAddress/trackingNo/transactionId/raw。
+ */
+export async function buildOnlineCatalogDrilldown(user, {
+  startDate = '',
+  endDate = '',
+  days = 7,
+  groupBy = 'summary',
+  comparePrev = false,
+  includeAnomalies = false,
+  limit = 20,
+} = {}, db = prisma) {
+  requireConsole(user, 'data')
+
+  const validGroup = ['summary', 'day', 'product', 'status', 'refund'].includes(groupBy) ? groupBy : 'summary'
+  const safeLimit = integer(limit, '条数上限', { min: 1, max: 30, fallback: 20 })
+  const todayStr = shanghaiTodayDateStr()
+
+  let endStr = String(endDate || '').trim() || todayStr
+  if (!DRILLDOWN_DATE_RE.test(endStr)) throw httpError('结束日期格式应为 YYYY-MM-DD')
+
+  let startStr = String(startDate || '').trim()
+  if (!startStr) {
+    const safeDays = integer(days, '统计天数', { min: 1, max: 90, fallback: 7 })
+    startStr = addDaysToDateStr(endStr, -(safeDays - 1))
+  }
+  if (!DRILLDOWN_DATE_RE.test(startStr)) throw httpError('开始日期格式应为 YYYY-MM-DD')
+
+  const spanDays = diffDaysInclusive(startStr, endStr)
+  if (spanDays < 1) throw httpError('开始日期不能晚于结束日期')
+  if (spanDays > 90) throw httpError('单次分析时间跨度不能超过 90 天')
+
+  const rangeStart = shanghaiStartOfDayUtc(startStr)
+  const rangeEnd = new Date(shanghaiStartOfDayUtc(addDaysToDateStr(endStr, 1)).getTime() - 1)
+
+  const archiveSelect = {
+    createdAt: true,
+    status: true,
+    paidAt: true,
+    paidCents: true,
+    refundCents: true,
+    items: true,
+    importedAt: true,
+  }
+
+  const queries = [
+    db.onlineOrderArchive.findMany({
+      where: { createdAt: { gte: rangeStart, lte: rangeEnd } },
+      select: archiveSelect,
+      take: 3000,
+    }),
+    db.onlineOrderArchive.aggregate({ _max: { importedAt: true } }),
+  ]
+
+  let prevRange = null
+  if (comparePrev) {
+    const prevEndStr = addDaysToDateStr(startStr, -1)
+    const prevStartStr = addDaysToDateStr(prevEndStr, -(spanDays - 1))
+    prevRange = {
+      startDate: prevStartStr,
+      endDate: prevEndStr,
+      gte: shanghaiStartOfDayUtc(prevStartStr),
+      lte: new Date(shanghaiStartOfDayUtc(addDaysToDateStr(prevEndStr, 1)).getTime() - 1),
+    }
+    queries.push(
+      db.onlineOrderArchive.findMany({
+        where: { createdAt: { gte: prevRange.gte, lte: prevRange.lte } },
+        select: archiveSelect,
+        take: 3000,
+      }),
+    )
+  } else {
+    queries.push(Promise.resolve([]))
+  }
+
+  if (validGroup === 'refund' && db.onlineRefund?.findMany) {
+    queries.push(
+      db.onlineRefund.findMany({
+        where: { createdAt: { gte: rangeStart, lte: rangeEnd } },
+        select: { status: true, approvalReason: true, totalCents: true, wechatCents: true, sweetCardCents: true, createdAt: true },
+        take: 500,
+      }),
+    )
+  } else {
+    queries.push(Promise.resolve([]))
+  }
+
+  if (includeAnomalies && db.onlineProductProfile?.findMany) {
+    queries.push(
+      db.onlineProductProfile.findMany({
+        where: {
+          OR: [
+            { publishState: 'FAILED' },
+            { lastError: { not: '' } },
+            { status: 'ON', publishState: { not: 'PUBLISHED' } },
+          ],
+        },
+        select: { mpId: true, title: true, status: true, publishState: true, lastError: true, updatedAt: true },
+        orderBy: [{ updatedAt: 'desc' }],
+        take: 30,
+      }),
+    )
+  } else {
+    queries.push(Promise.resolve([]))
+  }
+
+  const [archiveRows, archiveMeta, prevArchiveRows, settlementRefundRows, anomalyRows] = await Promise.all(queries)
+  const latestImported = archiveMeta?._max?.importedAt || null
+
+  const current = aggregateArchivePeriod(archiveRows)
+  const result = {
+    ok: true,
+    groupBy: validGroup,
+    range: { startDate: startStr, endDate: endStr, days: spanDays },
+    archiveLatestImportedAt: latestImported ? new Date(latestImported).toISOString() : null,
+    truncated: archiveRows.length >= 3000,
+    totals: current.totals,
+  }
+
+  if (comparePrev && prevRange) {
+    const prev = aggregateArchivePeriod(prevArchiveRows)
+    result.previousRange = { startDate: prevRange.startDate, endDate: prevRange.endDate, days: spanDays }
+    result.comparison = {
+      orders: calcDelta(current.totals.orders, prev.totals.orders),
+      paidOrders: calcDelta(current.totals.paidOrders, prev.totals.paidOrders),
+      paidCents: calcDelta(current.totals.paidCents, prev.totals.paidCents),
+      avgOrderCents: calcDelta(current.totals.avgOrderCents, prev.totals.avgOrderCents),
+      refundedOrders: calcDelta(current.totals.refundedOrders, prev.totals.refundedOrders),
+      refundCents: calcDelta(current.totals.refundCents, prev.totals.refundCents),
+      refundRate: calcDelta(current.totals.refundRate, prev.totals.refundRate),
+    }
+  }
+
+  if (validGroup === 'day') {
+    result.dailySeries = [...current.byDay.values()].sort((a, b) => a.date.localeCompare(b.date))
+  } else if (validGroup === 'product') {
+    result.topProducts = [...current.byProduct.values()]
+      .sort((a, b) => b.amountCents - a.amountCents || b.quantity - a.quantity)
+      .slice(0, safeLimit)
+  } else if (validGroup === 'status') {
+    result.statusBreakdown = [...current.byStatus.values()].sort((a, b) => b.orders - a.orders)
+  } else if (validGroup === 'refund') {
+    const reasonMap = new Map()
+    const settleStatusMap = new Map()
+    for (const r of settlementRefundRows || []) {
+      const reason = String(r.approvalReason || '').trim() || '未填写原因'
+      if (!reasonMap.has(reason)) reasonMap.set(reason, { reason, count: 0, totalCents: 0 })
+      const rb = reasonMap.get(reason)
+      rb.count += 1
+      rb.totalCents += Number(r.totalCents || 0)
+
+      const st = String(r.status || 'UNKNOWN')
+      if (!settleStatusMap.has(st)) settleStatusMap.set(st, { status: st, count: 0, totalCents: 0 })
+      const sb = settleStatusMap.get(st)
+      sb.count += 1
+      sb.totalCents += Number(r.totalCents || 0)
+    }
+    result.refundBreakdown = {
+      archiveByStatus: [...current.byRefundStatus.values()].sort((a, b) => b.orders - a.orders),
+      settlementByStatus: [...settleStatusMap.values()].sort((a, b) => b.count - a.count),
+      settlementByReason: [...reasonMap.values()].sort((a, b) => b.count - a.count).slice(0, safeLimit),
+    }
+  }
+
+  if (includeAnomalies) {
+    result.anomalies = (anomalyRows || []).map((p) => ({
+      mpId: p.mpId,
+      title: p.title,
+      status: p.status,
+      publishState: p.publishState,
+      lastError: String(p.lastError || '').slice(0, 120),
+      updatedAt: p.updatedAt ? new Date(p.updatedAt).toISOString() : null,
+    }))
+  }
+
+  return result
+}
+
 /** AI 只读脱敏版退款汇总：绝不读取或返回顾客姓名/昵称/username/openid。 */
 export async function listOnlineRefundsSummarySafe(user, { status = '', limit = 15 } = {}, db = prisma) {
   requireConsole(user, 'after-sales')
@@ -1684,13 +1994,17 @@ onlineCatalogRouter.put('/online-catalog/buy-gift', wrap(async (req, res) => {
 
 // 券效果报表：按模板统计「本期领取 / 已用 / 过期 / 未用 / 核销率」。
 // 口径：本期 = 领取时间落在范围内的券（同期群），之后再变状态仍归属本期。
-onlineCatalogRouter.get('/online-catalog/coupon-report', wrap(async (req, res) => {
-  if (!dbReady()) throw httpError('数据库未配置', 503)
-  requireConsole(req.user, 'marketing')
-  const days = integer(req.query.days, '统计天数', { min: 7, max: 365, fallback: 30 })
-  const since = Date.now() - days * 24 * 60 * 60 * 1000
+// 注：user_coupons 当前未存储带动订单实收金额（drivenRevenueYuan 暂无数据源）。
+export async function buildOnlineCouponReport(
+  user,
+  { days = 30, minDays = 1, maxDays = 31 } = {},
+  { getCloudBaseClient: injectedGetClient = getCloudBaseClient } = {},
+) {
+  requireConsole(user, 'marketing')
+  const safeDays = integer(days, '统计天数', { min: minDays, max: maxDays, fallback: Math.min(Math.max(30, minDays), maxDays) })
+  const since = Date.now() - safeDays * 24 * 60 * 60 * 1000
 
-  const app = await getCloudBaseClient()
+  const app = await injectedGetClient()
   if (!app) throw httpError('CloudBase 未配置', 503)
   const db = app.database({ throwOnNotFound: false })
 
@@ -1769,7 +2083,16 @@ onlineCatalogRouter.get('/online-catalog/coupon-report', wrap(async (req, res) =
   }), { received: 0, used: 0, expired: 0, locked: 0, unused: 0, usedCents: 0 })
   totals.redeemRate = totals.received ? Math.round((totals.used / totals.received) * 1000) / 10 : 0
 
-  res.json({ ok: true, days, since: new Date(since).toISOString(), cohort, truncated, rows, totals })
+  return { ok: true, days: safeDays, since: new Date(since).toISOString(), cohort, truncated, rows, totals }
+}
+
+onlineCatalogRouter.get('/online-catalog/coupon-report', wrap(async (req, res) => {
+  if (!dbReady()) throw httpError('数据库未配置', 503)
+  res.json(await buildOnlineCouponReport(req.user, {
+    days: req.query.days,
+    minDays: 7,
+    maxDays: 365,
+  }))
 }))
 
 onlineCatalogRouter.get('/online-catalog/coupon-templates', wrap(async (req, res) => {
