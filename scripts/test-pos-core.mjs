@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { buildOrderSnapshot, hashCart, normalizeCartItems, normalizeSku, parseCents } from '../server/pos-core.js'
+import { buildOrderSnapshot, hashCart, normalizeCartItems, normalizeSku, parseCents, parseReductionCents } from '../server/pos-core.js'
 import { cartTotalCents, changeCartQuantity, formatCents, yuanToCents } from '../src/utils/pos.js'
 
 const product = {
@@ -122,4 +122,102 @@ test('赠送状态计入购物车哈希', () => {
   const c = hashCart({ items: [{ productId: 'product-1', quantity: 1, gift: true }], discountPercent: 100, remark: 'x' })
   assert.notEqual(a, b)
   assert.notEqual(a, c)
+})
+
+test('定额减免支持满100减6与先折后减叠加计算', () => {
+  const itemA = { ...product, id: 'p-a', sku: 'BUDU-A', salePriceCents: 6000n, costPriceCents: 2000n }
+  const itemB = { ...product, id: 'p-b', sku: 'BUDU-B', salePriceCents: 6000n, costPriceCents: 2000n }
+  // 原价 ¥120，无折扣，满100减6 -> 实收 ¥114
+  const full100 = buildOrderSnapshot([itemA, itemB], [
+    { productId: 'p-a', quantity: 1 },
+    { productId: 'p-b', quantity: 1 },
+  ], { discountPercent: 100, reductionCents: '600' })
+  assert.equal(full100.subtotal, 12000n)
+  assert.equal(full100.payableAmount, 11400n)
+  assert.equal(full100.discountAmount, 600n)
+  assert.equal(full100.reductionCents, 600n)
+  assert.equal(full100.lines[0].actualAmount + full100.lines[1].actualAmount, 11400n)
+
+  // 原价 ¥120，9折后 ¥108，再减 ¥6 -> 实收 ¥102，总优惠 ¥18
+  const stacked = buildOrderSnapshot([itemA, itemB], [
+    { productId: 'p-a', quantity: 1 },
+    { productId: 'p-b', quantity: 1 },
+  ], { discountPercent: 90, reductionCents: 600 })
+  assert.equal(stacked.subtotal, 12000n)
+  assert.equal(stacked.payableAmount, 10200n)
+  assert.equal(stacked.discountAmount, 1800n)
+  assert.equal(stacked.lines[0].actualAmount, 5100n)
+  assert.equal(stacked.lines[1].actualAmount, 5100n)
+  assert.equal(stacked.lines[0].discountAmount + stacked.lines[1].discountAmount, 1800n)
+})
+
+test('定额减免多行比例分摊余数守恒且小额行不越界', () => {
+  const p1 = { ...product, id: 'p-1', sku: 'S1', salePriceCents: 3333n, costPriceCents: 1000n }
+  const p2 = { ...product, id: 'p-2', sku: 'S2', salePriceCents: 3333n, costPriceCents: 1000n }
+  const p3 = { ...product, id: 'p-3', sku: 'S3', salePriceCents: 3334n, costPriceCents: 1000n }
+  const giftItem = { ...product, id: 'p-gift', sku: 'SG', salePriceCents: 5000n, costPriceCents: 1500n }
+  const snap = buildOrderSnapshot([p1, p2, p3, giftItem], [
+    { productId: 'p-1', quantity: 1 },
+    { productId: 'p-2', quantity: 1 },
+    { productId: 'p-3', quantity: 1 },
+    { productId: 'p-gift', quantity: 1, gift: true },
+  ], { discountPercent: 95, reductionCents: '100' })
+  // 收费原价 10000，95折 = 9500，减100 = 9400，赠品5000 -> 总优惠 5600
+  assert.equal(snap.subtotal, 15000n)
+  assert.equal(snap.payableAmount, 9400n)
+  assert.equal(snap.discountAmount, 5600n)
+  const paidLines = snap.lines.filter((l) => !l.isGift)
+  const giftLine = snap.lines.find((l) => l.isGift)
+  assert.equal(giftLine.actualAmount, 0n)
+  assert.equal(giftLine.discountAmount, 5000n)
+  assert.equal(paidLines.reduce((sum, l) => sum + l.actualAmount, 0n), snap.payableAmount)
+  assert.equal(snap.lines.reduce((sum, l) => sum + l.discountAmount, 0n), snap.discountAmount)
+  for (const line of paidLines) {
+    assert.ok(line.actualAmount >= 0n)
+    assert.ok(line.discountAmount >= 0n)
+  }
+
+  // 小额行 + 大额行极值分摊：减免额接近折后小计，不得出现负行实付
+  const tiny = { ...product, id: 'p-tiny', sku: 'ST', salePriceCents: 1n, costPriceCents: 0n }
+  const big = { ...product, id: 'p-big', sku: 'SB', salePriceCents: 10000n, costPriceCents: 1000n }
+  const extreme = buildOrderSnapshot([tiny, big], [
+    { productId: 'p-tiny', quantity: 1 },
+    { productId: 'p-big', quantity: 1 },
+  ], { discountPercent: 100, reductionCents: '10000' })
+  assert.equal(extreme.payableAmount, 1n)
+  assert.equal(extreme.lines.reduce((sum, l) => sum + l.actualAmount, 0n), 1n)
+  for (const line of extreme.lines) {
+    assert.ok(line.actualAmount >= 0n && line.actualAmount <= line.lineAmount)
+  }
+})
+
+test('定额减免越界、非法格式与实收<=0拦截', () => {
+  const item = { ...product, id: 'p-r', sku: 'SR', salePriceCents: 5000n, costPriceCents: 1000n }
+  assert.equal(parseReductionCents(undefined), 0n)
+  assert.equal(parseReductionCents(''), 0n)
+  assert.equal(parseReductionCents(600), 600n)
+  assert.equal(parseReductionCents('600'), 600n)
+  assert.equal(parseReductionCents(0n), 0n)
+  assert.throws(() => parseReductionCents(-1), /非负整数/)
+  assert.throws(() => parseReductionCents(1.5), /非负整数/)
+  assert.throws(() => parseReductionCents('12.34'), /非负整数/)
+  assert.throws(() => parseReductionCents('abc'), /非负整数/)
+  assert.throws(() => parseReductionCents({}), /非负整数/)
+
+  // 超过折后金额
+  assert.throws(() => buildOrderSnapshot([item], [{ productId: 'p-r', quantity: 1 }], { discountPercent: 100, reductionCents: 5001 }), /超过折后金额/)
+  // 折后为 4000，减免 4500 越界
+  assert.throws(() => buildOrderSnapshot([item], [{ productId: 'p-r', quantity: 1 }], { discountPercent: 80, reductionCents: 4500 }), /超过折后金额/)
+  // 减免导致实收 == 0
+  assert.throws(() => buildOrderSnapshot([item], [{ productId: 'p-r', quantity: 1 }], { discountPercent: 100, reductionCents: 5000 }), /大于 ¥0\.00/)
+  assert.throws(() => buildOrderSnapshot([item], [{ productId: 'p-r', quantity: 1 }], { discountPercent: 80, reductionCents: 4000 }), /大于 ¥0\.00/)
+})
+
+test('定额减免计入购物车哈希防止复用旧幂等键', () => {
+  const items = normalizeCartItems([{ productId: 'product-1', quantity: 2 }])
+  const baseHash = hashCart({ items, discountPercent: 100, remark: '' })
+  const r600Hash = hashCart({ items, discountPercent: 100, reductionCents: '600', remark: '' })
+  const r500Hash = hashCart({ items, discountPercent: 100, reductionCents: '500', remark: '' })
+  assert.notEqual(baseHash, r600Hash)
+  assert.notEqual(r600Hash, r500Hash)
 })

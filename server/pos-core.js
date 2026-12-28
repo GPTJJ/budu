@@ -51,11 +51,30 @@ export function hashCart(items) {
   return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex')
 }
 
+export function parseReductionCents(value) {
+  if (value === undefined || value === null || value === '') return 0n
+  if (typeof value === 'bigint') {
+    if (value < 0n || value > 99999999999n) throw httpError('减免金额必须是非负整数（单位：分）')
+    return value
+  }
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value < 0 || value > 99999999999) {
+      throw httpError('减免金额必须是非负整数（单位：分）')
+    }
+    return BigInt(value)
+  }
+  if (typeof value === 'string') {
+    return parseCents(value, '减免金额')
+  }
+  throw httpError('减免金额必须是非负整数（单位：分）')
+}
+
 export function buildOrderSnapshot(products, items, options = {}) {
   const discountPercent = Number(options.discountPercent ?? 100)
   if (!Number.isInteger(discountPercent) || discountPercent < 1 || discountPercent > 100) {
     throw httpError('折扣必须是 1-100 之间的整数百分比')
   }
+  const reductionCents = parseReductionCents(options.reductionCents ?? 0)
   const remark = String(options.remark ?? '').slice(0, 200)
   const byId = new Map(products.map((product) => [product.id, product]))
   const lines = items.map(({ productId, quantity, gift, comboFlavorIds }) => {
@@ -90,24 +109,64 @@ export function buildOrderSnapshot(products, items, options = {}) {
     }
   })
   // 折前金额包含赠送商品原价；实付只计算非赠送商品。
-  // 因此优惠金额同时包含“赠送减免”和普通折扣减免。
+  // 叠加顺序：先百分比折扣 → 再定额减免；整单优惠同时包含赠送减免、百分比折扣与定额减免。
   const subtotal = lines.reduce((sum, line) => sum + line.unitPrice * BigInt(line.quantity), 0n)
   const chargeableAmount = lines.reduce((sum, line) => sum + line.lineAmount, 0n)
-  const payableAmount = (chargeableAmount * BigInt(discountPercent) + 50n) / 100n
+  const afterPercentAmount = (chargeableAmount * BigInt(discountPercent) + 50n) / 100n
+  if (reductionCents < 0n || reductionCents > afterPercentAmount) {
+    throw httpError('减免金额不能超过折后金额')
+  }
+  const payableAmount = afterPercentAmount - reductionCents
+  if (reductionCents > 0n && payableAmount <= 0n) {
+    throw httpError('实收金额需大于 ¥0.00')
+  }
   const discountAmount = subtotal - payableAmount
   const paidLines = lines.filter((line) => !line.isGift)
-  let allocated = 0n
+  let percentAllocated = 0n
+  const afterPercentByPaidIndex = paidLines.map((line, index) => {
+    const isLast = index === paidLines.length - 1
+    const lineAfterPercent = isLast
+      ? afterPercentAmount - percentAllocated
+      : (line.lineAmount * BigInt(discountPercent) + 50n) / 100n
+    percentAllocated += lineAfterPercent
+    return lineAfterPercent
+  })
+  const reductionAllocations = afterPercentByPaidIndex.map(() => 0n)
+  if (reductionCents > 0n && afterPercentAmount > 0n) {
+    let baseSum = 0n
+    const entries = afterPercentByPaidIndex.map((weight, index) => {
+      const numerator = reductionCents * weight
+      const base = numerator / afterPercentAmount
+      const remainder = numerator % afterPercentAmount
+      baseSum += base
+      reductionAllocations[index] = base
+      return { index, weight, remainder }
+    })
+    let leftover = reductionCents - baseSum
+    const sorted = [...entries].sort((a, b) => {
+      if (a.remainder !== b.remainder) return a.remainder > b.remainder ? -1 : 1
+      return a.index - b.index
+    })
+    for (const entry of sorted) {
+      if (leftover <= 0n) break
+      if (reductionAllocations[entry.index] < entry.weight) {
+        reductionAllocations[entry.index] += 1n
+        leftover -= 1n
+      }
+    }
+    if (leftover !== 0n) throw httpError('减免金额分摊无法严格守恒', 409)
+  }
+  let paidCursor = 0
   const finalizedLines = lines.map((line) => {
     const grossAmount = line.unitPrice * BigInt(line.quantity)
     if (line.isGift) return { ...line, discountAmount: grossAmount, actualAmount: 0n }
-    const isLast = line === paidLines[paidLines.length - 1]
-    const actualAmount = isLast
-      ? payableAmount - allocated
-      : (line.lineAmount * BigInt(discountPercent) + 50n) / 100n
-    allocated += actualAmount
+    const lineAfterPercent = afterPercentByPaidIndex[paidCursor]
+    const lineReduction = reductionAllocations[paidCursor]
+    paidCursor += 1
+    const actualAmount = lineAfterPercent - lineReduction
     return { ...line, discountAmount: grossAmount - actualAmount, actualAmount }
   })
-  return { lines: finalizedLines, subtotal, discountAmount, payableAmount, discountPercent, remark }
+  return { lines: finalizedLines, subtotal, discountAmount, payableAmount, discountPercent, reductionCents, remark }
 }
 
 export function httpError(message, status = 400) {

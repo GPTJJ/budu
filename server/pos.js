@@ -5,7 +5,7 @@ import { Router } from 'express'
 import { Prisma } from '@prisma/client'
 import { prisma, dbReady } from './pg.js'
 import { productListSelect, serializeProduct } from './products.js'
-import { assertOrderCancelable, assertOrderDeletable, buildOrderSnapshot, buildRecognizedRevenueWhere, canCancelOrder, hashCart, httpError, normalizeCartItems, normalizeOrderCancelReason } from './pos-core.js'
+import { assertOrderCancelable, assertOrderDeletable, buildOrderSnapshot, buildRecognizedRevenueWhere, canCancelOrder, hashCart, httpError, normalizeCartItems, normalizeOrderCancelReason, parseReductionCents } from './pos-core.js'
 import { paymentService } from './payments/index.js'
 import { paymentMode, serializePayment } from './payments/payment-service.js'
 import { wechatPayFrontendStatus } from './payments/wechat-config.js'
@@ -465,8 +465,14 @@ posRouter.post('/pos/orders', wrap(async (req, res) => {
   if (checkoutKey.length < 8 || checkoutKey.length > 100) throw httpError('结算标识不正确')
   const normalizedItems = normalizeCartItems(req.body?.items)
   const discountPercent = Number(req.body?.discountPercent ?? 100)
+  const reductionCents = parseReductionCents(req.body?.reductionCents ?? 0)
   const remark = String(req.body?.remark ?? '').slice(0, 200)
-  const cartHash = hashCart({ items: normalizedItems, discountPercent, remark })
+  const cartHash = hashCart({
+    items: normalizedItems,
+    discountPercent,
+    ...(reductionCents > 0n ? { reductionCents: reductionCents.toString() } : {}),
+    remark,
+  })
   const previous = await prisma.order.findUnique({ where: { checkoutKey }, include: orderInclude() })
   if (previous) return res.json({ ok: true, reused: true, order: serializeOrder(replayOrder(previous, req.user, storeId, cartHash)) })
 
@@ -479,7 +485,7 @@ posRouter.post('/pos/orders', wrap(async (req, res) => {
   const businessDateText = buduBusinessDate()
   const rawProducts = await prisma.inventoryItem.findMany({ where: { id: { in: [...needIds] } } })
   const products = await resolveEffectiveProductCosts(prisma, rawProducts, businessDateText)
-  const snapshot = buildOrderSnapshot(products, normalizedItems, { discountPercent, remark })
+  const snapshot = buildOrderSnapshot(products, normalizedItems, { discountPercent, reductionCents, remark })
   const now = new Date()
   const businessDate = new Date(`${businessDateText}T00:00:00.000Z`)
   const id = `ord-${crypto.randomUUID()}`

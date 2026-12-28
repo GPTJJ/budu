@@ -36,6 +36,29 @@ export default function OrderDetailSheet({ order, onClose, actions = null, onQue
 
   if (!rendered || !order) return null
   const payable = valueOf(order, 'payableCents', 'payableAmount')
+  const settlement = BigInt(valueOf(order, 'settlementCents', 'payableCents', 'payableAmount') || 0)
+  const items = order.items || []
+  const chargeableSubtotal = items.length > 0
+    ? items.reduce((sum, item) => (
+      item.isGift ? sum : sum + BigInt(valueOf(item, 'unitPriceCents', 'unitPrice') || 0) * BigInt(item.quantity || 0)
+    ), 0n)
+    : BigInt(valueOf(order, 'grossCents', 'subtotal') || 0)
+  const hasDiscountPercent = order.discountPercent !== undefined && order.discountPercent !== null
+  const afterPercentSubtotal = hasDiscountPercent
+    ? (chargeableSubtotal * BigInt(order.discountPercent) + 50n) / 100n
+    : null
+  const percentDiscount = hasDiscountPercent && chargeableSubtotal > afterPercentSubtotal
+    ? chargeableSubtotal - afterPercentSubtotal
+    : 0n
+  const reductionCents = hasDiscountPercent && afterPercentSubtotal > settlement
+    ? afterPercentSubtotal - settlement
+    : 0n
+  const fallbackTotalDiscount = !hasDiscountPercent
+    ? BigInt(valueOf(order, 'discountCents') ?? (chargeableSubtotal > settlement ? chargeableSubtotal - settlement : 0n))
+    : 0n
+  const hasOrderDiscount = hasDiscountPercent
+    ? (percentDiscount > 0n || reductionCents > 0n)
+    : fallbackTotalDiscount > 0n
   const refunds = order.refunds || []
   const refunded = refunds
     .filter((refund) => !refund.status || refund.status === 'completed')
@@ -107,7 +130,35 @@ export default function OrderDetailSheet({ order, onClose, actions = null, onQue
                     </tr>
                   ))}
                 </tbody>
-                <tfoot className="block border-t border-slate-100 bg-slate-50/60 text-sm font-bold text-slate-800 sm:table-footer-group"><tr className="flex items-center justify-between sm:table-row"><td colSpan="4" className="px-4 py-3 text-right">结算金额</td><td className="px-4 py-3 text-right text-lg tabular-nums text-budu-700 sm:text-sm">{formatReportCents(valueOf(order, 'settlementCents', 'payableAmount'))}</td></tr></tfoot>
+                <tfoot className="block border-t border-slate-100 bg-slate-50/60 text-sm font-bold text-slate-800 sm:table-footer-group">
+                  {hasOrderDiscount && (
+                    <>
+                      <tr className="flex items-center justify-between text-xs font-medium text-slate-500 sm:table-row">
+                        <td colSpan="4" className="px-4 pt-2.5 pb-0.5 sm:text-right">原价</td>
+                        <td className="px-4 pt-2.5 pb-0.5 text-right tabular-nums">{formatReportCents(chargeableSubtotal)}</td>
+                      </tr>
+                      {hasDiscountPercent && percentDiscount > 0n && (
+                        <tr className="flex items-center justify-between text-xs font-medium text-budu-600 sm:table-row">
+                          <td colSpan="4" className="px-4 py-0.5 sm:text-right">折扣</td>
+                          <td className="px-4 py-0.5 text-right tabular-nums">-{formatReportCents(percentDiscount)}</td>
+                        </tr>
+                      )}
+                      {hasDiscountPercent && reductionCents > 0n && (
+                        <tr className="flex items-center justify-between text-xs font-medium text-budu-600 sm:table-row">
+                          <td colSpan="4" className="px-4 py-0.5 sm:text-right">减免</td>
+                          <td className="px-4 py-0.5 text-right tabular-nums">-{formatReportCents(reductionCents)}</td>
+                        </tr>
+                      )}
+                      {!hasDiscountPercent && fallbackTotalDiscount > 0n && (
+                        <tr className="flex items-center justify-between text-xs font-medium text-budu-600 sm:table-row">
+                          <td colSpan="4" className="px-4 py-0.5 sm:text-right">优惠</td>
+                          <td className="px-4 py-0.5 text-right tabular-nums">-{formatReportCents(fallbackTotalDiscount)}</td>
+                        </tr>
+                      )}
+                    </>
+                  )}
+                  <tr className="flex items-center justify-between sm:table-row"><td colSpan="4" className="px-4 py-3 text-right">结算金额</td><td className="px-4 py-3 text-right text-lg tabular-nums text-budu-700 sm:text-sm">{formatReportCents(valueOf(order, 'settlementCents', 'payableAmount'))}</td></tr>
+                </tfoot>
               </table>
             </div>
           </section>

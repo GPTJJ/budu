@@ -35,7 +35,21 @@ import {
 
 const paymentLabels = { wechat: '微信支付', alipay: '支付宝', cash: '现金', 'sweet-card': 'budu 甜意卡', 'sweet-card+wechat': '甜意卡 + 微信', 'sweet-card+alipay': '甜意卡 + 支付宝', 'sweet-card+cash': '甜意卡 + 现金' }
 const PRODUCTS_CACHE_TTL = 60 * 1000
+const FULL_REDUCTION_THRESHOLD_CENTS = 10000n
+const FULL_REDUCTION_AMOUNT_CENTS = 600n
 const productsCacheKey = (userId) => `budu-pos-products:${userId}`
+
+function parseCustomReductionInput(value) {
+  const text = String(value ?? '').trim()
+  if (!text) return { valid: true, cents: 0n, error: '' }
+  if (!/^\d+(?:\.\d{0,2})?$/.test(text)) {
+    return { valid: false, cents: 0n, error: '请输入正确金额（最多两位小数）' }
+  }
+  const [yuanPart, fracPart = ''] = text.split('.')
+  const cents = BigInt(yuanPart) * 100n + BigInt(fracPart.padEnd(2, '0'))
+  if (cents > 99999999999n) return { valid: false, cents: 0n, error: '减免金额超出允许范围' }
+  return { valid: true, cents, error: '' }
+}
 
 function isIpadViewport() {
   if (typeof window === 'undefined' || typeof navigator === 'undefined') return false
@@ -100,6 +114,8 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
   const [comboActiveSlot, setComboActiveSlot] = useState(0)
   const [comboReady, setComboReady] = useState(false)
   const [discount, setDiscount] = useState('10')
+  const [reductionMode, setReductionMode] = useState('none')
+  const [customReduction, setCustomReduction] = useState('')
   const [remark, setRemark] = useState('')
   const [variantGroup, setVariantGroup] = useState(null)
   const [isDesktop, setIsDesktop] = useState(() => (
@@ -186,6 +202,8 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
     const session = loadPosStoreSession(user.id, storeId)
     setCart(migratePosCart(session.cart && typeof session.cart === 'object' ? session.cart : {}))
     setDiscount('10')
+    setReductionMode('none')
+    setCustomReduction('')
     setRemark('')
     setCheckoutKeyState(session.checkoutKey)
     setOrder(null)
@@ -301,8 +319,42 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
   const chargeableSubtotal = cartLines.reduce((sum, line) => (
     line.gift ? sum : sum + BigInt(line.product.salePriceCents) * BigInt(line.quantity)
   ), 0n)
-  const cartTotal = (chargeableSubtotal * BigInt(discountPercent) + 50n) / 100n
+  const afterPercentSubtotal = (chargeableSubtotal * BigInt(discountPercent) + 50n) / 100n
+  const percentDiscountAmount = chargeableSubtotal - afterPercentSubtotal
+  const giftDiscountAmount = cartSubtotal - chargeableSubtotal
+  const canApplyFull100 = afterPercentSubtotal >= FULL_REDUCTION_THRESHOLD_CENTS
+  const full100Shortfall = canApplyFull100 ? 0n : FULL_REDUCTION_THRESHOLD_CENTS - afterPercentSubtotal
+  const customReductionParsed = parseCustomReductionInput(customReduction)
+  const reductionCents = reductionMode === 'full100_6'
+    ? (canApplyFull100 ? FULL_REDUCTION_AMOUNT_CENTS : 0n)
+    : reductionMode === 'custom'
+      ? (customReductionParsed.valid ? customReductionParsed.cents : 0n)
+      : 0n
+  const reductionError = (() => {
+    if (reductionMode === 'custom') {
+      if (!customReductionParsed.valid) return customReductionParsed.error
+      if (customReductionParsed.cents > afterPercentSubtotal) return '减免金额不能超过折后金额'
+      if (customReductionParsed.cents > 0n && afterPercentSubtotal - customReductionParsed.cents <= 0n) {
+        return '实收金额需大于 ¥0.00'
+      }
+    }
+    if (cartCount > 0 && afterPercentSubtotal - reductionCents <= 0n) {
+      return '实收金额需大于 ¥0.00'
+    }
+    return ''
+  })()
+  const cartTotal = afterPercentSubtotal > reductionCents ? afterPercentSubtotal - reductionCents : 0n
   const cartDiscountAmount = cartSubtotal - cartTotal
+  const hasOrderDiscountSummary = percentDiscountAmount > 0n || reductionCents > 0n || giftDiscountAmount > 0n
+  const discountBreakdownText = useMemo(() => {
+    if (!hasOrderDiscountSummary) return ''
+    const parts = [`原价 ${formatCents(cartSubtotal)}`]
+    if (giftDiscountAmount > 0n) parts.push(`赠品 -${formatCents(giftDiscountAmount)}`)
+    if (percentDiscountAmount > 0n) parts.push(`折扣 -${formatCents(percentDiscountAmount)}`)
+    if (reductionCents > 0n) parts.push(`减免 -${formatCents(reductionCents)}`)
+    return parts.join(' · ')
+  }, [hasOrderDiscountSummary, cartSubtotal, giftDiscountAmount, percentDiscountAmount, reductionCents])
+  const checkoutBlocked = !storeOperating || !cartCount || submitting || Boolean(reductionError) || cartTotal <= 0n
   const mockMode = posConfig ? posConfig.mock : (order ? order.paymentMode === 'mock' : true)
   // 通道完全以服务端 /pos/config 为准；读取失败时 fail closed（仅现金）。
   const channels = posConfig?.channels?.length ? posConfig.channels : ['cash']
@@ -311,8 +363,15 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
     setCheckoutKeyState('')
     if (storeId) saveCheckoutKey(user.id, storeId, '')
   }
+  useEffect(() => {
+    if (reductionMode === 'full100_6' && !canApplyFull100) {
+      setCheckoutKeyState('')
+      if (storeId) saveCheckoutKey(user.id, storeId, '')
+      setReductionMode('none')
+    }
+  }, [reductionMode, canApplyFull100, storeId, user.id])
   const offer = usePosOffer({ userId: user.id, storeId, cart, getCart: () => cartRef.current,
-    setCart, setProducts, stage, sessionLoaded, submitting, discountPercent, order, invalidateCheckout })
+    setCart, setProducts, stage, sessionLoaded, submitting, discountPercent, reductionCents, order, invalidateCheckout })
   const closeCartPanel = () => {
     if (offer.view) offer.close()
     else setCartOpen(false)
@@ -369,6 +428,17 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
   const setDiscountValue = (value) => {
     invalidateCheckout()
     setDiscount(value)
+  }
+  const selectReductionMode = (mode) => {
+    invalidateCheckout()
+    if (mode === 'full100_6' && !canApplyFull100) return
+    setReductionMode(mode)
+    if (mode !== 'custom') setCustomReduction('')
+  }
+  const setCustomReductionValue = (value) => {
+    invalidateCheckout()
+    setReductionMode('custom')
+    setCustomReduction(value)
   }
   const setRemarkValue = (value) => {
     invalidateCheckout()
@@ -447,11 +517,52 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
         <p className="text-xs text-slate-400">折扣</p>
         <div className="mt-1 flex items-center gap-1.5 overflow-x-auto">
           {[['10', '不打折'], ['9', '9折'], ['8.5', '8.5折'], ['8', '8折']].map(([value, label]) => (
-            <button key={value} onClick={() => setDiscountValue(value)} className={`shrink-0 rounded-lg px-2.5 py-1 text-xs font-semibold ${discount === value ? 'bg-budu-500 text-white' : 'bg-slate-100 text-slate-500'}`}>{label}</button>
+            <button key={value} type="button" onClick={() => setDiscountValue(value)} className={`shrink-0 rounded-lg px-2.5 py-1 text-xs font-semibold ${discount === value ? 'bg-budu-500 text-white' : 'bg-slate-100 text-slate-500'}`}>{label}</button>
           ))}
           <label className="relative shrink-0">
             <input value={discount} onChange={(e) => setDiscountValue(e.target.value)} inputMode="decimal" aria-label="折扣输入" className="h-10 w-16 rounded-lg border border-slate-200 bg-surface pl-2 pr-6 text-xs font-semibold tabular-nums outline-none focus:border-budu-500" />
             <span className="pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 text-[11px] text-ink-secondary">折</span>
+          </label>
+        </div>
+      </div>
+      <div>
+        <div className="flex items-center justify-between gap-2">
+          <p className="shrink-0 text-xs text-slate-400">减免</p>
+          {reductionError ? (
+            <p role="alert" className="truncate text-[11px] font-semibold text-rose-600">{reductionError}</p>
+          ) : cartCount > 0 && !canApplyFull100 ? (
+            <p className="truncate text-[11px] tabular-nums text-slate-400">满¥100可用，差{formatCents(full100Shortfall)}</p>
+          ) : null}
+        </div>
+        <div className="mt-1 flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => selectReductionMode('none')}
+            className={`shrink-0 rounded-lg px-2.5 py-1.5 text-xs font-semibold ${reductionMode === 'none' ? 'bg-budu-500 text-white' : 'bg-slate-100 text-slate-500'}`}
+          >
+            不减免
+          </button>
+          <button
+            type="button"
+            disabled={!canApplyFull100}
+            onClick={() => selectReductionMode('full100_6')}
+            className={`shrink-0 rounded-lg px-2.5 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-300 ${reductionMode === 'full100_6' ? 'bg-budu-500 text-white' : 'bg-slate-100 text-slate-500'}`}
+          >
+            满100减6
+          </button>
+          <label className="relative min-w-0 flex-1 max-w-[132px]">
+            <span className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-xs text-ink-secondary">¥</span>
+            <input
+              value={customReduction}
+              onFocus={() => {
+                if (reductionMode !== 'custom') selectReductionMode('custom')
+              }}
+              onChange={(e) => setCustomReductionValue(e.target.value)}
+              inputMode="decimal"
+              placeholder="自定义"
+              aria-label="自定义减免金额"
+              className={`h-9 w-full rounded-lg border bg-surface pl-5 pr-2 text-xs font-semibold tabular-nums outline-none ${reductionMode === 'custom' && reductionError ? 'border-rose-400 text-rose-700 focus:border-rose-500' : reductionMode === 'custom' ? 'border-budu-500 focus:border-budu-500' : 'border-slate-200 focus:border-budu-500'}`}
+            />
           </label>
         </div>
       </div>
@@ -462,6 +573,7 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
   const checkout = async () => {
     if (!storeOperating) return setError(closedStoreMessage(storeId))
     if (!storeId || cartLines.length === 0 || submitting) return
+    if (reductionError || cartTotal <= 0n) return setError(reductionError || '实收金额需大于 ¥0.00')
     setSubmitting(true)
     setError('')
     let key = checkoutKey
@@ -484,6 +596,7 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
             ...(Array.isArray(line.comboIds) && line.comboIds.length > 0 ? { comboFlavorIds: line.comboIds } : {}),
           })),
           discountPercent,
+          reductionCents: reductionCents.toString(),
           remark,
         }),
       })
@@ -500,7 +613,8 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
 
   const openPlatformCheckout = () => {
     if (!storeOperating) return setError(closedStoreMessage(storeId))
-    if (!cartCount || cartTotal <= 0n || submitting || !canCreateExternalOrder) return
+    if (reductionError || cartTotal <= 0n) return setError(reductionError || '实收金额需大于 ¥0.00')
+    if (!cartCount || submitting || !canCreateExternalOrder) return
     setCartOpen(false)
     setError('')
     setPlatformCheckout({ source: '', requestKey: '' })
@@ -514,7 +628,8 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
 
   const checkoutExternalOrder = async () => {
     if (!storeOperating) return setError(closedStoreMessage(storeId))
-    if (!storeId || cartLines.length === 0 || cartTotal <= 0n || submitting || !canCompletePlatformOrder || !platformCheckout?.source) return
+    if (!storeId || cartLines.length === 0 || submitting || !canCompletePlatformOrder || !platformCheckout?.source) return
+    if (reductionError || cartTotal <= 0n) return setError(reductionError || '实收金额需大于 ¥0.00')
     setSubmitting(true)
     setError('')
     try {
@@ -532,6 +647,7 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
             ...(Array.isArray(line.comboIds) && line.comboIds.length > 0 ? { comboFlavorIds: line.comboIds } : {}),
           })),
           discountPercent,
+          reductionCents: reductionCents.toString(),
           remark,
         }),
       })
@@ -723,6 +839,10 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
     }
     clearPosTransaction(user.id, storeId)
     setCart({})
+    setDiscount('10')
+    setReductionMode('none')
+    setCustomReduction('')
+    setRemark('')
     setOrder(null)
     setPayment(null)
     setScannerChannel('')
@@ -983,13 +1103,18 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
           </div>
           <div className="shrink-0 border-t border-slate-200/80 bg-surface p-3.5" style={{ paddingBottom: 'max(14px, env(safe-area-inset-bottom))' }}>
             {renderDiscountControls()}
-            <div className="mt-3 flex items-end justify-between border-t border-dashed border-slate-200 pt-3">
-              <div className="text-xs text-ink-secondary"><p className="font-semibold text-ink">合计 · {cartCount} 件</p><p className="mt-1 tabular-nums">商品小计 {formatCents(cartSubtotal)}</p>{cartDiscountAmount > 0n && <p className="mt-1 font-semibold tabular-nums text-budu-600">优惠 -{formatCents(cartDiscountAmount)}</p>}</div>
-              <div className="text-right"><p className="text-[11px] font-semibold text-ink-secondary">应收金额</p><p className="text-2xl font-bold tabular-nums tracking-apple-tight text-budu-600">{formatCents(cartTotal)}</p></div>
+            <div className="mt-3 border-t border-dashed border-slate-200 pt-3">
+              {discountBreakdownText && (
+                <p data-testid="pos-discount-breakdown" className="mb-1.5 text-[11px] font-medium tabular-nums text-ink-secondary">{discountBreakdownText}</p>
+              )}
+              <div className="flex items-end justify-between">
+                <div className="text-xs text-ink-secondary"><p className="font-semibold text-ink">合计 · {cartCount} 件</p>{cartDiscountAmount > 0n && <p className="mt-1 font-semibold tabular-nums text-budu-600">优惠 -{formatCents(cartDiscountAmount)}</p>}</div>
+                <div className="text-right"><p className="text-[11px] font-semibold text-ink-secondary">应收金额</p><p className="text-2xl font-bold tabular-nums tracking-apple-tight text-budu-600">{formatCents(cartTotal)}</p></div>
+              </div>
             </div>
             <div className={`mt-3 grid gap-2 ${canCreateExternalOrder ? 'grid-cols-2' : 'grid-cols-1'}`}>
-              <button onClick={checkout} disabled={!storeOperating || !cartCount || submitting || cartTotal <= 0n} className="min-h-11 rounded-xl bg-budu-500 py-3 text-sm font-bold text-white shadow-sm hover:bg-budu-600 active:scale-[0.98] disabled:bg-slate-200 disabled:text-slate-500 disabled:shadow-none">{submitting ? '正在创建…' : '结算'}</button>
-              {canCreateExternalOrder && <button onClick={openPlatformCheckout} disabled={!storeOperating || !cartCount || submitting || cartTotal <= 0n || !canConfirmExternalSettlement} className="min-h-11 rounded-xl border border-budusky-200 bg-budusky-50 py-3 text-sm font-bold text-budusky-700 hover:bg-budusky-100 active:scale-[0.98] disabled:border-slate-200 disabled:bg-slate-100 disabled:text-ink-tertiary" title={canConfirmExternalSettlement ? '记录已在平台付款的订单' : '需要外部结算确认权限'}>平台订单</button>}
+              <button onClick={checkout} disabled={checkoutBlocked} className="min-h-11 rounded-xl bg-budu-500 py-3 text-sm font-bold text-white shadow-sm hover:bg-budu-600 active:scale-[0.98] disabled:bg-slate-200 disabled:text-slate-500 disabled:shadow-none">{submitting ? '正在创建…' : '结算'}</button>
+              {canCreateExternalOrder && <button onClick={openPlatformCheckout} disabled={checkoutBlocked || !canConfirmExternalSettlement} className="min-h-11 rounded-xl border border-budusky-200 bg-budusky-50 py-3 text-sm font-bold text-budusky-700 hover:bg-budusky-100 active:scale-[0.98] disabled:border-slate-200 disabled:bg-slate-100 disabled:text-ink-tertiary" title={canConfirmExternalSettlement ? '记录已在平台付款的订单' : '需要外部结算确认权限'}>平台订单</button>}
             </div>
           </div>
           </>}
@@ -1084,8 +1209,8 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
             <p className="truncate text-lg font-bold tabular-nums tracking-apple-tight text-ink">{formatCents(cartTotal)}</p>
           </div>
           <div className="flex shrink-0 gap-2">
-            {canCreateExternalOrder && <button onClick={openPlatformCheckout} disabled={!storeOperating || !cartCount || submitting || cartTotal <= 0n || !canConfirmExternalSettlement} className="min-h-11 rounded-xl border border-budusky-200 bg-budusky-50 px-3.5 text-xs font-bold text-budusky-700 disabled:border-slate-200 disabled:bg-slate-100 disabled:text-ink-tertiary" title={canConfirmExternalSettlement ? '记录已在平台付款的订单' : '需要外部结算确认权限'}>平台订单</button>}
-            <button onClick={checkout} disabled={!storeOperating || !cartCount || submitting || cartTotal <= 0n} className="min-h-11 rounded-xl bg-budu-500 px-5 text-xs font-bold text-white shadow-sm active:scale-[0.98] disabled:bg-slate-200 disabled:text-slate-500 disabled:shadow-none">{submitting ? '创建中…' : '结算'}</button>
+            {canCreateExternalOrder && <button onClick={openPlatformCheckout} disabled={checkoutBlocked || !canConfirmExternalSettlement} className="min-h-11 rounded-xl border border-budusky-200 bg-budusky-50 px-3.5 text-xs font-bold text-budusky-700 disabled:border-slate-200 disabled:bg-slate-100 disabled:text-ink-tertiary" title={canConfirmExternalSettlement ? '记录已在平台付款的订单' : '需要外部结算确认权限'}>平台订单</button>}
+            <button onClick={checkout} disabled={checkoutBlocked} className="min-h-11 rounded-xl bg-budu-500 px-5 text-xs font-bold text-white shadow-sm active:scale-[0.98] disabled:bg-slate-200 disabled:text-slate-500 disabled:shadow-none">{submitting ? '创建中…' : '结算'}</button>
           </div>
         </div>
       </div>}
@@ -1116,13 +1241,18 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
             </div>
             <div className="budu-overlay-footer shrink-0 border-t border-slate-100 p-4">
               {renderDiscountControls()}
-              <div className="mb-3 flex items-end justify-between">
-                <div><p className="text-xs text-slate-400">合计 · {cartCount} 件</p><p className="mt-1 text-2xl font-black text-slate-900">{formatCents(cartTotal)}</p></div>
-                <div className="text-right"><button onClick={clearCart} disabled={!cartCount} className="inline-flex min-h-11 select-none items-center rounded-lg px-2.5 text-xs font-semibold text-slate-400 hover:bg-rose-50 hover:text-rose-500 disabled:opacity-30">清空</button>{cartDiscountAmount > 0n && <p className="mt-1 text-xs font-semibold text-rose-500">优惠 -{formatCents(cartDiscountAmount)}</p>}</div>
+              <div className="mb-3 mt-2 border-t border-dashed border-slate-200 pt-2.5">
+                {discountBreakdownText && (
+                  <p data-testid="pos-discount-breakdown" className="mb-1 text-[11px] font-medium tabular-nums text-slate-500">{discountBreakdownText}</p>
+                )}
+                <div className="flex items-end justify-between">
+                  <div><p className="text-xs text-slate-400">合计 · {cartCount} 件</p><p className="mt-1 text-2xl font-black tabular-nums text-slate-900">{formatCents(cartTotal)}</p></div>
+                  <div className="text-right"><button onClick={clearCart} disabled={!cartCount} className="inline-flex min-h-11 select-none items-center rounded-lg px-2.5 text-xs font-semibold text-slate-400 hover:bg-rose-50 hover:text-rose-500 disabled:opacity-30">清空</button>{cartDiscountAmount > 0n && <p className="mt-1 text-xs font-semibold tabular-nums text-rose-500">优惠 -{formatCents(cartDiscountAmount)}</p>}</div>
+                </div>
               </div>
               <div className={`grid gap-2 ${canCreateExternalOrder ? 'grid-cols-2' : 'grid-cols-1'}`}>
-                <button onClick={() => { setCartOpen(false); checkout() }} disabled={!storeOperating || !cartCount || submitting || cartTotal <= 0n} className="rounded-xl bg-budu-500 py-3 text-sm font-bold text-white shadow-lg shadow-budu-100 disabled:bg-slate-200 disabled:shadow-none">{submitting ? '正在创建…' : '结算'}</button>
-                {canCreateExternalOrder && <button onClick={openPlatformCheckout} disabled={!storeOperating || !cartCount || submitting || cartTotal <= 0n || !canConfirmExternalSettlement} className="rounded-xl border border-violet-200 bg-violet-50 py-3 text-sm font-bold text-violet-700 disabled:border-slate-200 disabled:bg-slate-100 disabled:text-slate-400">平台订单</button>}
+                <button onClick={() => { setCartOpen(false); checkout() }} disabled={checkoutBlocked} className="rounded-xl bg-budu-500 py-3 text-sm font-bold text-white shadow-lg shadow-budu-100 disabled:bg-slate-200 disabled:shadow-none">{submitting ? '正在创建…' : '结算'}</button>
+                {canCreateExternalOrder && <button onClick={openPlatformCheckout} disabled={checkoutBlocked || !canConfirmExternalSettlement} className="rounded-xl border border-violet-200 bg-violet-50 py-3 text-sm font-bold text-violet-700 disabled:border-slate-200 disabled:bg-slate-100 disabled:text-slate-400">平台订单</button>}
               </div>
             </div>
             </>}
@@ -1163,7 +1293,7 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
                   <div className="rounded-2xl border border-violet-100 bg-violet-50/70 p-4 text-center">
                     <p className="text-sm font-bold text-violet-800">{orderSourceLabel(platformCheckout.source)}</p>
                     <p className="mt-2 text-4xl font-black tracking-tight text-slate-900">{formatCents(cartTotal)}</p>
-                    <p className="mt-2 text-xs text-slate-500">{cartCount} 件商品 · {cartDiscountAmount > 0n ? `已优惠 ${formatCents(cartDiscountAmount)}` : '无订单优惠'}</p>
+                    <p className="mt-2 text-xs text-slate-500">{cartCount} 件商品 · {discountBreakdownText || (cartDiscountAmount > 0n ? `已优惠 ${formatCents(cartDiscountAmount)}` : '无订单优惠')}</p>
                   </div>
                   <div className="mt-4 rounded-2xl border border-amber-100 bg-amber-50 px-4 py-3 text-sm leading-6 text-amber-800">
                     确认该订单已在{orderSourceLabel(platformCheckout.source)}完成付款，并记录到 budu？

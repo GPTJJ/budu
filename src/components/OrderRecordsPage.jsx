@@ -431,7 +431,7 @@ export default function OrderRecordsPage({ user, onBack, onPay }) {
           { label: '有效订单', value: `${summary.paidOrderCount} 笔`, note: `全部记录 ${summary.recordCount} 笔`, icon: ShoppingBag, tone: 'bg-budu-50 text-budu-600' },
           { label: '商品数量', value: `${summary.itemQuantity} 件`, note: '仅有效订单商品', icon: Package, tone: 'bg-sky-50 text-sky-600' },
           { label: '客单价', value: formatCents(summary.averageAmount), note: '按有效订单计算', icon: ReceiptText, tone: 'bg-violet-50 text-violet-600' },
-          { label: '优惠金额', value: formatCents(summary.discountAmount), note: '含折扣及赠送', icon: BadgePercent, tone: 'bg-amber-50 text-amber-600' },
+          { label: '优惠金额', value: formatCents(summary.discountAmount), note: '含折扣、减免及赠送', icon: BadgePercent, tone: 'bg-amber-50 text-amber-600' },
           { label: '退款金额', value: formatCents(summary.refundAmount), note: '已完成退款', icon: RotateCcw, tone: 'bg-rose-50 text-rose-600' },
         ].map(({ label, value, note, icon: Icon, tone }) => (
           <article key={label} className="min-w-0 rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm">

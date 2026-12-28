@@ -24,7 +24,7 @@ function quoteFor(input, cart, products, record, context) {
 }
 
 export default function usePosOffer({ userId, storeId, cart, getCart, setCart, setProducts,
-  stage, sessionLoaded, submitting, discountPercent, order, invalidateCheckout }) {
+  stage, sessionLoaded, submitting, discountPercent, reductionCents = 0n, order, invalidateCheckout }) {
   const [view, setView] = useState(false)
   const [input, setInput] = useState(emptyOfferInput)
   const [quote, setQuote] = useState(null)
@@ -40,7 +40,7 @@ export default function usePosOffer({ userId, storeId, cart, getCart, setCart, s
   const lastOpenedCart = useRef(null)
   const context = { userId, storeId, draftId: draftId.current }
   const latest = useRef(null)
-  latest.current = { context, input, quote, record, stage, sessionLoaded, submitting, discountPercent, view }
+  latest.current = { context, input, quote, record, stage, sessionLoaded, submitting, discountPercent, reductionCents, view }
 
   const forget = () => {
     saveRecord(latest.current.context, null)
@@ -110,6 +110,7 @@ export default function usePosOffer({ userId, storeId, cart, getCart, setCart, s
     return sameScope(startState) && current.view && current.stage === 'ordering' && current.sessionLoaded && !current.submitting
       && attemptToken.current === startState.token && inputSignature(current.input) === startState.inputKey
       && current.discountPercent === startState.discountPercent
+      && BigInt(current.reductionCents || 0) === BigInt(startState.reductionCents || 0)
       && cartSignature(getCart()) === startState.cartKey
   }
   const finish = () => { lock.current = false; setBusy(false) }
@@ -227,8 +228,10 @@ export default function usePosOffer({ userId, storeId, cart, getCart, setCart, s
       if (!current.quote || !offerRecordMatches(current.record, getCart(), current.context)) return
       try {
         const subtotal = validateOfferCart(getCart(), current.quote.products)
-        expected.current = { ...current.context, checkoutKey,
-          cents: String((subtotal * BigInt(current.discountPercent) + 50n) / 100n) }
+        const afterPercent = (subtotal * BigInt(current.discountPercent) + 50n) / 100n
+        const reduction = BigInt(current.reductionCents || 0)
+        const estimated = afterPercent > reduction ? afterPercent - reduction : 0n
+        expected.current = { ...current.context, checkoutKey, cents: String(estimated) }
       } catch { /* 仅提示差异，不介入原结算逻辑 */ }
     },
     resetDraft: () => { draftId.current = createCheckoutKey(); forget(); setQuote(null); setConfirmation(null); setView(false); setMessage(''); setPaymentNotice(''); lastOpenedCart.current = null },

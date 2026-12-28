@@ -1,6 +1,6 @@
 import crypto from 'node:crypto'
 import { assertOperatingStore } from '../store-operation-policy.js'
-import { buildOrderSnapshot, hashCart, httpError, normalizeCartItems, parseCents } from '../pos-core.js'
+import { buildOrderSnapshot, hashCart, httpError, normalizeCartItems, parseCents, parseReductionCents } from '../pos-core.js'
 import {
   assertNoClientSettlementState,
   externalCheckoutKey,
@@ -26,12 +26,19 @@ export class ExternalSettlementService {
     const actorId = String(input.actorId || '').trim()
     const actorName = String(input.actorName || '').trim().slice(0, 80)
     const discountPercent = Number(input.discountPercent ?? 100)
+    const reductionCents = parseReductionCents(input.reductionCents ?? 0)
     const remark = String(input.remark || '').slice(0, 200)
     const note = String(input.note || '').slice(0, 300)
     const confirm = input.confirm === true
     if (!storeId || !actorId || !actorName) throw httpError('外部订单门店或操作人不正确')
     const normalizedItems = normalizeCartItems(input.items)
-    const cartHash = hashCart({ items: normalizedItems, discountPercent, remark, orderSource: dimensions.orderSource })
+    const cartHash = hashCart({
+      items: normalizedItems,
+      discountPercent,
+      ...(reductionCents > 0n ? { reductionCents: reductionCents.toString() } : {}),
+      remark,
+      orderSource: dimensions.orderSource,
+    })
 
     const replay = await this.prisma.externalSettlement.findUnique({ where: { requestKey }, include: { order: true } })
     if (replay) return this.replayResult(replay, { storeId, cartHash, dimensions, confirm, actorId })
@@ -44,7 +51,7 @@ export class ExternalSettlementService {
     const businessDateText = buduBusinessDate()
     const rawProducts = await this.prisma.inventoryItem.findMany({ where: { id: { in: [...needIds] } } })
     const products = await resolveEffectiveProductCosts(this.prisma, rawProducts, businessDateText)
-    const snapshot = buildOrderSnapshot(products, normalizedItems, { discountPercent, remark })
+    const snapshot = buildOrderSnapshot(products, normalizedItems, { discountPercent, reductionCents, remark })
     if (snapshot.payableAmount <= 0n) throw httpError('外部订单应付金额必须大于 0')
     const checkoutKey = externalCheckoutKey(requestKey)
     const now = new Date()
