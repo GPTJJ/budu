@@ -589,6 +589,10 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
               canViewAllStores={Boolean(aiStatus.canViewAllStores)}
               quickPrompts={aiStatus.quickPrompts}
               onRemainingChange={(remainingToday) => setAiStatus((prev) => ({ ...prev, remainingToday }))}
+              onNavigateApproval={() => {
+                closeAiAssistant()
+                handleNavigate('approval')
+              }}
               onClose={closeAiAssistant}
               onExited={handleAiExited}
             />

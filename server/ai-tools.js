@@ -23,17 +23,25 @@ import {
 import { STORE_EARLIEST_TIMES } from './daily-inventory-seed.js'
 import {
   ACTION_TYPES,
+  EXPENSE_TYPES,
   canCreateTransferDraftForStore,
   canStoreWasteAccessStore,
+  cleanupOrphanReimbursementAttachments,
+  cleanupUserExpiredReimbursementAttachments,
+  evaluateInvoiceTitleMatch,
+  formatReimbursementDraftRemark,
   formatStoreWasteAuditReason,
   formatTransferDraftNote,
+  hasReimbursementDraftAccess,
   hasStoreWasteModuleAccess,
   hasTransferDraftModuleAccess,
   isStoreWasteManager,
   serializeActionProposalForClient,
 } from './ai-actions.js'
 import { transferItemCreates } from './v2.js'
-import { listApprovalRequests as defaultListApprovalRequests } from './approvals.js'
+import { listApprovalRequests as defaultListApprovalRequests, stageApprovalAttachment as defaultStageApprovalAttachment } from './approvals.js'
+import { deleteAssetData as defaultDeleteAssetData } from './asset-storage.js'
+import { extractInvoiceFromBase64 as defaultExtractInvoiceFromBase64, normalizeOcrDate } from './ocr.js'
 import { listStockAlerts as defaultListStockAlerts, summarizePendingStoreServices as defaultSummarizePendingStoreServices } from './v2.js'
 import { listScheduleShifts as defaultListScheduleShifts } from './schedule.js'
 import { loadAuthoritativePayrollRange as defaultLoadAuthoritativePayrollRange } from './payroll-authority.js'
@@ -848,7 +856,86 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'propose_reimbursement_draft',
+      description: '当用户拍摄/上传发票、小票、收据并要求报销或存报销草稿时，必须调用此工具生成待确认报销草稿卡（绝不自动提交审批或发通知！）。服务端会直接调用腾讯云 OCR 确定性提取金额、开票日期、抬头、销售方与发票号，并核验法定抬头「北京三三得久」及近 30 天本人重复报销。严禁视觉模型凭图片自行猜测或编造金额/日期：仅当用户文字中明确写出金额或日期时才可传入 amountYuan / occurredDate；若 OCR 未识别出金额或日期，工具将返回 needsClarification=true（OCR_MISSING_FIELDS），必须反问用户补齐后再重试。',
+      parameters: {
+        type: 'object',
+        properties: {
+          expenseType: {
+            type: 'string',
+            enum: ['餐饮', '交通', '办公', '物料', '其他'],
+            description: '可选，报销类型；未指定时由服务端根据销方/项目名称保守归类。',
+          },
+          amountYuan: {
+            type: 'number',
+            description: '可选，金额（元）。仅当用户文字明确说出金额时传入，严禁凭图片自行猜测！',
+          },
+          occurredDate: {
+            type: 'string',
+            description: '可选，发生日期 YYYY-MM-DD。仅当用户文字明确说出日期时传入，严禁凭图片自行猜测！',
+          },
+          remark: {
+            type: 'string',
+            description: '可选，补充备注（最多 200 字，服务端自动附加 [柚白] 前缀及 OCR 抬头/销方/发票号核查信息）。',
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
 ])
+
+function isAmountMentionedInText(rawText, amountYuan) {
+  const num = Number(amountYuan)
+  if (!Number.isFinite(num) || num <= 0) return false
+  const text = String(rawText ?? '').replace(/,/g, '')
+  if (!text) return false
+  const fixed2 = num.toFixed(2)
+  const trimmed = fixed2.replace(/\.?0+$/, '')
+  const fixed1 = num.toFixed(1)
+  const candidates = new Set([fixed2, trimmed, fixed1])
+  for (const cand of candidates) {
+    if (!cand) continue
+    const escaped = cand.replace('.', '\\.')
+    const re = new RegExp(`(?<![0-9.])${escaped}(?![0-9.])`)
+    if (re.test(text)) return true
+  }
+  return false
+}
+
+function isDateMentionedInText(rawText, dateStr, todayStr) {
+  const clean = String(dateStr || '').trim()
+  if (!DATE_RE.test(clean)) return false
+  const text = String(rawText ?? '')
+  if (!text) return false
+  if (text.includes(clean)) return true
+  const [, y, m, d] = clean.match(/^(\d{4})-(\d{2})-(\d{2})$/) || []
+  const mNum = Number(m)
+  const dNum = Number(d)
+  if (new RegExp(`${y}\\s*[年./-]\\s*0?${mNum}\\s*[月./-]\\s*0?${dNum}\\s*日?`).test(text)) return true
+  if (new RegExp(`(?<!\\d)0?${mNum}\\s*[月./-]\\s*0?${dNum}\\s*日?(?!\\d)`).test(text)) return true
+  if (todayStr && DATE_RE.test(todayStr)) {
+    const todayDate = new Date(`${todayStr}T00:00:00.000Z`)
+    if (clean === todayStr && /(今天|今日|当天)/.test(text)) return true
+    const yesterdayStr = new Date(todayDate.getTime() - 86400000).toISOString().slice(0, 10)
+    if (clean === yesterdayStr && /(昨天|昨日)/.test(text)) return true
+    const dayBeforeStr = new Date(todayDate.getTime() - 2 * 86400000).toISOString().slice(0, 10)
+    if (clean === dayBeforeStr && /前天/.test(text)) return true
+  }
+  return false
+}
+
+function inferExpenseType(sellerName, itemName) {
+  const hay = `${String(sellerName || '')} ${String(itemName || '')}`
+  if (/(滴滴|高德|首汽|曹操|T3|享道|高铁|铁路|12306|航空|机票|出行|出租|打车|地铁|公交|高速|通行费|停车|加油)/i.test(hay)) return '交通'
+  if (/(餐饮|饭店|酒楼|咖啡|茶饮|外卖|美团|饿了么|食堂|餐厅|小吃|面馆|烘焙)/i.test(hay)) return '餐饮'
+  if (/(文具|办公|快递|顺丰|圆通|中通|韵达|印刷|打印|复印|软件|云服务|通讯)/i.test(hay)) return '办公'
+  if (/(包装|纸箱|礼盒|物料|原料|食材|糖|奶油|耗材|贴纸|丝带|袋)/i.test(hay)) return '物料'
+  return '其他'
+}
 
 function normalizeInventoryMatchToken(raw) {
   return String(raw ?? '')
@@ -1035,7 +1122,11 @@ export function createAiToolRegistry({
   evaluateDailyCashPermissions = defaultEvaluateDailyCashPermissions,
   parseDailyInventoryDateStr = defaultParseDailyInventoryDateStr,
   exportStore = null,
+  extractInvoiceFromBase64 = defaultExtractInvoiceFromBase64,
+  stageApprovalAttachment = defaultStageApprovalAttachment,
+  deleteAssetData = defaultDeleteAssetData,
   getShanghaiNow = defaultGetShanghaiNow,
+  nowMs = () => Date.now(),
   db = prisma,
 } = {}) {
   const activeExportStore = exportStore || createAiExportStore()
@@ -4701,6 +4792,276 @@ export function createAiToolRegistry({
         itemCount: resolvedItems.length,
         note: auditNote,
         hint: '仅已生成调拨草稿待确认卡，尚未写入数据库，且保存草稿后不会发送企微备货群提醒。请提醒用户核对方向、货品数量单位与备注，点击「保存调拨草稿」落草稿；后续需在门店调拨页手动点击「正式提交」才会推送备货群。',
+      }
+    },
+
+    async propose_reimbursement_draft(user, args = {}, context = null) {
+      if (!hasReimbursementDraftAccess(user)) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'APPROVAL_FORBIDDEN',
+          error: '当前账号无费用报销创建权限（公开/收银账号或未开通审批中心不可创建报销草稿）',
+        }
+      }
+      if (!actionStore) {
+        return { ok: false, status: 503, error: '提案服务尚未就绪' }
+      }
+
+      const now = new Date(nowMs())
+      const todayStr = getShanghaiNow().dateStr
+      const userId = String(user?.id || user?.username || '')
+      await cleanupUserExpiredReimbursementAttachments({ db, userId, now, deleteAsset: deleteAssetData }).catch(() => {})
+
+      const uploadedImages = Array.isArray(context?.uploadedImages) ? context.uploadedImages : []
+      const latestUserContent = typeof context?.latestUserContent === 'string' ? context.latestUserContent : ''
+
+      // 1) 确定性调用腾讯 OCR，合并首个有效结构化字段
+      const mergedOcr = {
+        companyName: '',
+        taxNo: '',
+        amountYuan: null,
+        date: '',
+        invoiceNo: '',
+        invoiceCode: '',
+        sellerName: '',
+        itemName: '',
+      }
+      const ocrErrors = []
+      for (const dataUrl of uploadedImages) {
+        try {
+          const res = await extractInvoiceFromBase64(dataUrl)
+          const ex = res?.extracted || {}
+          if (!mergedOcr.companyName && ex.companyName) mergedOcr.companyName = String(ex.companyName).trim()
+          if (!mergedOcr.taxNo && ex.taxNo) mergedOcr.taxNo = String(ex.taxNo).trim()
+          if (mergedOcr.amountYuan == null && Number.isFinite(Number(ex.amountYuan)) && Number(ex.amountYuan) > 0) {
+            mergedOcr.amountYuan = Number(ex.amountYuan)
+          }
+          const normalizedDate = normalizeOcrDate(ex.date)
+          if (!mergedOcr.date && normalizedDate) mergedOcr.date = normalizedDate
+          if (!mergedOcr.invoiceNo && ex.invoiceNo) mergedOcr.invoiceNo = String(ex.invoiceNo).trim()
+          if (!mergedOcr.invoiceCode && ex.invoiceCode) mergedOcr.invoiceCode = String(ex.invoiceCode).trim()
+          if (!mergedOcr.sellerName && ex.sellerName) mergedOcr.sellerName = String(ex.sellerName).trim()
+          if (!mergedOcr.itemName && ex.itemName) mergedOcr.itemName = String(ex.itemName).trim()
+        } catch (err) {
+          ocrErrors.push(String(err?.message || 'OCR 识别失败').slice(0, 120))
+        }
+      }
+
+      // 2) 2A 零幻觉校验：OCR 缺金额或日期时，仅接受用户原话可佐证的明确值，严禁视觉模型猜测数字
+      const argAmount = Number(args.amountYuan)
+      const userMentionedArgAmount = Number.isFinite(argAmount) && argAmount > 0 && argAmount <= 9999999
+        && (!latestUserContent || isAmountMentionedInText(latestUserContent, argAmount))
+
+      const rawArgDate = normalizeOcrDate(args.occurredDate)
+      const userMentionedArgDate = Boolean(rawArgDate)
+        && (!latestUserContent || isDateMentionedInText(latestUserContent, rawArgDate, todayStr))
+
+      const finalAmountYuan = userMentionedArgAmount
+        ? Number(argAmount.toFixed(2))
+        : (mergedOcr.amountYuan != null ? Number(mergedOcr.amountYuan.toFixed(2)) : null)
+
+      const finalOccurredDate = userMentionedArgDate
+        ? rawArgDate
+        : (mergedOcr.date || '')
+
+      const missingFields = []
+      if (finalAmountYuan == null || !(finalAmountYuan > 0)) missingFields.push('金额（元）')
+      if (!finalOccurredDate) missingFields.push('发生日期（YYYY-MM-DD）')
+      if (missingFields.length > 0) {
+        return {
+          ok: false,
+          proposalCreated: false,
+          needsClarification: true,
+          code: 'OCR_MISSING_FIELDS',
+          missingFields,
+          ocrExtracted: {
+            companyName: mergedOcr.companyName,
+            sellerName: mergedOcr.sellerName,
+            invoiceNo: mergedOcr.invoiceNo,
+            amountYuan: mergedOcr.amountYuan,
+            occurredDate: mergedOcr.date,
+          },
+          ocrErrors,
+          error: `未能通过腾讯 OCR 确认以下必填字段：${missingFields.join('、')}。请直接向用户反问补充明确${missingFields.join('与')}（以及报销类别），严禁凭图片自行猜测数字。`,
+        }
+      }
+
+      const expenseType = EXPENSE_TYPES.includes(args.expenseType)
+        ? args.expenseType
+        : inferExpenseType(mergedOcr.sellerName, mergedOcr.itemName)
+
+      // 3) 1A 法定抬头三态校验（不符/无抬头均允许存草稿，但强标红并写入 [柚白] 备注）
+      const titleCheck = evaluateInvoiceTitleMatch(mergedOcr.companyName)
+
+      // 4) 3A 近 30 天本人重复报销核查
+      let duplicateWarning = null
+      if (db?.approvalRequest?.findMany) {
+        const thirtyDaysAgo = new Date(nowMs() - 30 * 24 * 60 * 60 * 1000)
+        const recentRequests = await db.approvalRequest.findMany({
+          where: {
+            submitterUsername: user.username,
+            templateKey: 'expense',
+            status: { notIn: ['rejected', 'withdrawn'] },
+            createdAt: { gte: thirtyDaysAgo },
+          },
+          select: {
+            id: true,
+            requestNo: true,
+            title: true,
+            status: true,
+            amountCents: true,
+            formData: true,
+            createdAt: true,
+          },
+          orderBy: { createdAt: 'desc' },
+          take: 200,
+        })
+
+        const targetCents = BigInt(Math.round(finalAmountYuan * 100))
+        if (mergedOcr.invoiceNo) {
+          const dupInvoiceHit = (recentRequests || []).find((row) => {
+            const fd = row?.formData || {}
+            return String(fd._invoiceNo || '').trim() === mergedOcr.invoiceNo
+              || String(fd.remark || '').includes(mergedOcr.invoiceNo)
+          })
+          if (dupInvoiceHit) {
+            return {
+              ok: false,
+              proposalCreated: false,
+              status: 409,
+              code: 'DUPLICATE_INVOICE_NO',
+              duplicate: {
+                type: 'invoice_no',
+                invoiceNo: mergedOcr.invoiceNo,
+                matchedRequestNo: dupInvoiceHit.requestNo,
+                matchedStatus: dupInvoiceHit.status,
+                matchedDate: String(dupInvoiceHit.formData?.occurredDate || ''),
+              },
+              error: `近 30 天内本人已存在相同发票号（${mergedOcr.invoiceNo}）的报销单（${dupInvoiceHit.requestNo}），已拦截防止一票两报。`,
+            }
+          }
+        }
+
+        const sameAmountDateHit = (recentRequests || []).find((row) => (
+          BigInt(row?.amountCents ?? 0) === targetCents
+          && String(row?.formData?.occurredDate || '') === finalOccurredDate
+        ))
+        if (sameAmountDateHit) {
+          duplicateWarning = {
+            type: 'same_amount_date',
+            matchedRequestNo: sameAmountDateHit.requestNo,
+            matchedStatus: sameAmountDateHit.status,
+            matchedTitle: sameAmountDateHit.title || '',
+            message: `近 30 天内存在同日期同金额报销单（${sameAmountDateHit.requestNo}），请核对是否重复报销。`,
+          }
+        }
+      }
+
+      const auditRemark = formatReimbursementDraftRemark({
+        userRemark: args.remark,
+        sellerName: mergedOcr.sellerName,
+        invoiceNo: mergedOcr.invoiceNo,
+        titleCheck,
+        duplicateWarning,
+      })
+
+      // 5) 暂存未绑定附件（AiActionProposal.payloadJson 绝不存 base64）
+      const attachmentIds = []
+      try {
+        for (let i = 0; i < uploadedImages.length; i += 1) {
+          const dataUrl = uploadedImages[i]
+          const mimeMatch = String(dataUrl).match(/^data:(image\/(?:jpeg|png|webp));base64,/i)
+          const fileType = mimeMatch ? mimeMatch[1].toLowerCase() : 'image/jpeg'
+          const ext = fileType === 'image/png' ? 'png' : (fileType === 'image/webp' ? 'webp' : 'jpg')
+          const staged = await stageApprovalAttachment({
+            db,
+            user,
+            name: `invoice-${todayStr}-${i + 1}.${ext}`,
+            fileType,
+            dataUrl,
+          })
+          if (staged?.id) attachmentIds.push(staged.id)
+        }
+
+        const warnings = []
+        if (titleCheck.warning) warnings.push(titleCheck.warning)
+        if (duplicateWarning?.message) warnings.push(duplicateWarning.message)
+
+        const payloadJson = {
+          templateKey: 'expense',
+          expenseType,
+          amountYuan: finalAmountYuan,
+          occurredDate: finalOccurredDate,
+          remark: auditRemark,
+          attachmentIds,
+          invoiceNo: mergedOcr.invoiceNo,
+          invoiceCode: mergedOcr.invoiceCode,
+          sellerName: mergedOcr.sellerName,
+          companyName: mergedOcr.companyName,
+          itemName: mergedOcr.itemName,
+          titleCheckStatus: titleCheck.status,
+        }
+
+        const previewJson = {
+          title: '费用报销草稿确认',
+          expenseType,
+          amountYuan: finalAmountYuan,
+          amountText: `¥${finalAmountYuan.toFixed(2)}`,
+          occurredDate: finalOccurredDate,
+          companyName: mergedOcr.companyName,
+          sellerName: mergedOcr.sellerName,
+          invoiceNo: mergedOcr.invoiceNo,
+          itemName: mergedOcr.itemName,
+          remark: auditRemark,
+          attachmentCount: attachmentIds.length,
+          titleCheck,
+          duplicateWarning,
+          draftOnly: true,
+          warnings,
+        }
+
+        const proposal = await actionStore.createProposal({
+          actionType: ACTION_TYPES.REIMBURSEMENT_DRAFT,
+          user,
+          storeKey: '',
+          storeName: '费用报销',
+          businessDate: finalOccurredDate,
+          baseVersion: 0,
+          baseSnapshotJson: { attachmentIds, invoiceNo: mergedOcr.invoiceNo },
+          payloadJson,
+          previewJson,
+          conversationId: context?.conversationId || null,
+          messageId: context?.messageId || null,
+        })
+
+        const card = serializeActionProposalForClient(proposal)
+        if (context && Array.isArray(context.actionProposals) && card) {
+          context.actionProposals.push(card)
+        }
+
+        return {
+          ok: true,
+          proposalCreated: true,
+          persisted: false,
+          notificationSent: false,
+          actionId: card.id,
+          expenseType,
+          amountYuan: finalAmountYuan,
+          occurredDate: finalOccurredDate,
+          companyName: mergedOcr.companyName,
+          sellerName: mergedOcr.sellerName,
+          invoiceNo: mergedOcr.invoiceNo,
+          titleCheckStatus: titleCheck.status,
+          hasDuplicateWarning: Boolean(duplicateWarning),
+          attachmentCount: attachmentIds.length,
+          hint: '仅已生成费用报销草稿待确认卡，尚未写入数据库，且存草稿后不会自动提交审批或发通知。请提醒用户核对金额、日期、报销类型、抬头校验与重复提示，点击「存为报销草稿」后再前往审批中心手动提交。',
+        }
+      } catch (err) {
+        if (attachmentIds.length > 0) {
+          await cleanupOrphanReimbursementAttachments({ db, attachmentIds, deleteAsset: deleteAssetData }).catch(() => {})
+        }
+        throw err
       }
     },
   }

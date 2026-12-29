@@ -72,3 +72,20 @@ export async function readAssetData(storageProvider, storageKey, localDataUrl) {
 export function assetObjectKey(fileId, version) {
   return `budu-assets/${fileId}/v${version}`
 }
+
+/** 尽力删除 COS 对象（失败仅打日志，不抛错阻断主流程） */
+export async function deleteAssetData(storageKey) {
+  const key = String(storageKey || '').trim()
+  if (!key || !isCosEnabled()) return { ok: false, skipped: true }
+  try {
+    await cosCall('deleteObject', {
+      Bucket: process.env.COS_BUCKET,
+      Region: process.env.COS_REGION,
+      Key: key,
+    })
+    return { ok: true }
+  } catch (err) {
+    console.warn('[asset-storage] deleteObject failed:', err?.message || err)
+    return { ok: false, error: err?.message || 'delete_failed' }
+  }
+}

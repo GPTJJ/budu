@@ -225,6 +225,9 @@ const TOOL_LABELS = {
   generate_export_file: '生成导出文件',
   propose_daily_inventory_count: '生成盘点确认卡',
   propose_daily_cash_count: '生成现金盘点确认卡',
+  propose_store_waste: '生成门店报损确认卡',
+  propose_transfer_draft: '生成调拨草稿确认卡',
+  propose_reimbursement_draft: '生成报销草稿确认卡',
 }
 
 function toExportApiPath(rawPath) {
@@ -986,6 +989,7 @@ export default function AiAssistantDrawer({
   canViewAllStores = false,
   quickPrompts: serverQuickPrompts = null,
   onRemainingChange,
+  onNavigateApproval,
   onClose,
   onExited,
 }) {
@@ -2341,6 +2345,7 @@ export default function AiAssistantDrawer({
                       <AiActionProposalCard
                         proposal={proposal}
                         onStatusChange={handleProposalStatusChange}
+                        onNavigateApproval={onNavigateApproval}
                       />
                       {proposal.conversationId && proposal.conversationId !== activeConversationId && (
                         <button

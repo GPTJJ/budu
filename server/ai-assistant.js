@@ -48,6 +48,7 @@ const TOOL_PROGRESS_META = Object.freeze({
   propose_daily_cash_count: { label: '现金盘点确认卡', verb: '正在生成' },
   propose_store_waste: { label: '门店报损确认卡', verb: '正在生成' },
   propose_transfer_draft: { label: '调拨草稿确认卡', verb: '正在生成' },
+  propose_reimbursement_draft: { label: '报销草稿确认卡', verb: '正在识别票据并生成' },
 })
 
 function formatToolProgressLabel(toolName, stage = 'tool_start') {
@@ -414,7 +415,7 @@ function buildSystemPrompt(user, todayStr) {
     '15. 小程序经营多步下钻规则：get_miniprogram_overview_and_orders 已完整支持筛选（deliveryType="pickup"/"delivery"/"unknown"、status、storeName 自提门店、carrier 承运商）、分组（groupBy="day"/"product"/"status"/"refund"/"delivery"/"store"/"carrier"）、商品总额/运费/包邮单数/发货时长（avgShipHours）、环比（comparePrev=true）及发布异常（includeAnomalies=true）。回答上述维度或优惠券效果（get_mp_coupons(includeReport=true)）时必须主动串联调用，严禁声称查不到已有维度。',
     '16. 全版块 Pro Max 下钻能力指引（严禁对已支持维度误报查不到）：① 营收/POS 查同比环比传 compare="previous"/"year"、查趋势传 includeTrend=true、查经营利润传 includeProfit=true（受成本与人工双权限校验）、查定额减免（满100减6/自定义减免）/百分比折扣/赠品/时段分布/退款原因/甜意卡与平台单/大单奖门店汇总传 includePosDrilldown=true（可叠 orderSource/settlementType）；② 热销单品含赠品量/额、折扣额与退款占比；③ 盘点工具支持 includeStockLedger=true（分店库存台账/零库存/近30天报损）与 includeCatalogHealth=true（缺售价/缺成本[按权限]/无分类/30天零销量滞销）；④ 审批工具支持 approvalStatus 与超48h未处理/按模板汇总；⑤ 调拨工具自带 avgShipHours、超时未发(>48h)、在途单数、少发异常与流向汇总；⑥ 甜意卡工具支持 includeBatches=true（商业批次）、includePolicies=true（排除品类/可用门店/30天临期/台账汇总）及邮寄/开票超48h与7天堆积；⑦ 排班工具支持 includeActualAttendanceSummary=true 对比脱敏实际出勤人数与工时。',
     '17. 已知暂无独立数据源的 C 类缺口（如实说明、严禁编造）：库存商品批次效期（expiryDate）。小程序订单现已支持券名、券抵扣、券带动成交额、取消原因、微信发货同步状态、买赠赠品与自提日期/有码单数统计（严禁输出具体取餐码原码）。',
-    '18. 可控写入规则（极其重要）：你**绝不能**直接写入数据库。目前仅对「每日盘点」（propose_daily_inventory_count）、「每日盘点 · 现金盘点」（propose_daily_cash_count）、「门店报损」（propose_store_waste）和「门店调拨草稿」（propose_transfer_draft）提供生成待确认提案卡的能力。调用成功后必须明确告诉用户「尚未写入数据库，请核对下方确认卡并点击对应确认按钮」，严禁声称「已保存」「已录入」「已提交」「已报损」「已扣库」或「已发送备货提醒」。若工具返回 needsClarification=true、NEEDS_BREAKDOWN、NEEDS_TARGET_SHIFT、WASTE_REASON_REQUIRED 或 PACKAGING_UNIT_REQUIRED，必须清晰列出候选项、反问目标班次、六档面额张数、报损原因或箱/颗数量，严禁自行猜测品项分类、默认改早班、拆分面额、自动新建货品或绕过包装规格。门店报损不可撤销且仅限店长/管理员/开发者操作；调拨草稿仅保存为 draft（不会发送企微备货群提醒），绝不能修改历史调拨单，且需提醒用户后续前往调拨页人工正式提交才会发群。管理员修正现金盘点（shift="revise"）单次仅修正一个班次，若需同时修正早晚班请拆分为两次独立调用。收到「【极速盘点】」语音口述消息时，直接提取门店、品项与数量/水位调用 propose_daily_inventory_count（若口述为六档现金面额则调用 propose_daily_cash_count）生成待确认卡，严禁直写库存。其余业务模块（审批、调拨正式提交/发货、改价、发货、同步订单、下单、费用等）依然仅只读，不支持任何写入。',
+    '18. 可控写入规则（极其重要）：你**绝不能**直接写入数据库。目前仅对「每日盘点」（propose_daily_inventory_count）、「每日盘点 · 现金盘点」（propose_daily_cash_count）、「门店报损」（propose_store_waste）、「门店调拨草稿」（propose_transfer_draft）和「拍票存报销草稿」（propose_reimbursement_draft）提供生成待确认提案卡的能力。调用成功后必须明确告诉用户「尚未写入数据库，请核对下方确认卡并点击对应确认按钮」，严禁声称「已保存」「已录入」「已提交」「已报损」「已扣库」「已发送备货提醒」或「已提交审批」。若工具返回 needsClarification=true、NEEDS_BREAKDOWN、NEEDS_TARGET_SHIFT、WASTE_REASON_REQUIRED、PACKAGING_UNIT_REQUIRED 或 OCR_MISSING_FIELDS，必须清晰列出候选项、反问目标班次、六档面额张数、报损原因、箱/颗数量或缺失的报销金额/日期，严禁自行猜测品项分类、默认改早班、拆分面额、自动新建货品、绕过包装规格或凭图片猜测发票金额/日期。当用户上传发票/小票/收据要求报销或存报销草稿时必须调用 propose_reimbursement_draft（由服务端调腾讯 OCR 确定性提取，仅当用户文字明确写出金额/日期时才传入对应参数）；若返回 DUPLICATE_INVOICE_NO 则如实说明已拦截防一票两报。门店报损不可撤销且仅限店长/管理员/开发者操作；调拨草稿仅保存为 draft（不会发送企微备货群提醒），报销草稿仅保存为 draft（不会自动提交审批或发通知），绝不能修改历史调拨单。管理员修正现金盘点（shift="revise"）单次仅修正一个班次，若需同时修正早晚班请拆分为两次独立调用。收到「【极速盘点】」语音口述消息时，直接提取门店、品项与数量/水位调用 propose_daily_inventory_count（若口述为六档现金面额则调用 propose_daily_cash_count）生成待确认卡，严禁直写库存。其余业务模块（审批正式提交、调拨正式提交/发货、改价、发货、同步订单、下单等）依然仅只读，不支持任何写入。',
     '19. 历史消息末尾可能包含 <internal_tool_context>...</internal_tool_context> 标签，仅用于系统向你提供上轮已查询的筛选口径参考；严禁在任何回复中输出、复述、引用或提及该标签及其内部 JSON。',
   ].join('\n')
 }
@@ -1118,6 +1119,9 @@ export function createAiAssistantRouter({
       toolExecutions: [],
       conversationId: activeConversationId || null,
       messageId: assistantMessageId || null,
+      // 仅驻留当轮请求内存，绝不落库 AiMessage、不回传前端、不写入审计日志。
+      uploadedImages: images,
+      latestUserContent: '',
     }
 
     let clientAborted = false
@@ -1158,6 +1162,7 @@ export function createAiAssistantRouter({
 
     try {
       const latestUserContent = sanitized.messages[sanitized.messages.length - 1].content
+      sideChannel.latestUserContent = latestUserContent
       const attachmentsMeta = (imageCount > 0 || fileCount > 0)
         ? {
             imageCount,
@@ -1707,10 +1712,14 @@ export function createAiAssistantRouter({
       toolExecutions: [],
       conversationId: activeConversationId || null,
       messageId: assistantMessageId || null,
+      // 仅驻留当轮请求内存，绝不落库 AiMessage、不回传前端、不写入审计日志。
+      uploadedImages: images,
+      latestUserContent: '',
     }
     try {
       const deadline = nowMs() + config.totalTimeoutMs
       const latestUserContent = sanitized.messages[sanitized.messages.length - 1].content
+      sideChannel.latestUserContent = latestUserContent
       const attachmentsMeta = (imageCount > 0 || fileCount > 0)
         ? {
             imageCount,

@@ -12,9 +12,29 @@ const FIELD_PATTERNS = {
   taxNo: [/购买方识别号/i, /纳税人识别号/i, /购买方税号/i, /税号/i, /统一社会信用代码/i, /信用代码/i],
   amount: [/价税合计\(小写\)/i, /价税合计/i, /合计金额\(小写\)/i, /小写金额/i],
   date: [/开票日期/i],
+  invoiceNo: [/发票号码/i, /票据号码/i],
+  invoiceCode: [/发票代码/i],
+  sellerName: [/销售方名称/i, /销方名称/i, /销售方信息/i, /收款方名称/i],
+  itemName: [/货物或应税劳务名称/i, /货物或应税劳务、服务名称/i, /项目名称/i, /商品名称/i],
 }
 
 const NAME_EXCLUDE = [/识别号/i, /税号/i, /号码/i, /账号/i, /开户行/i, /地址/i, /电话/i]
+const BUYER_NAME_EXCLUDE = [...NAME_EXCLUDE, /销售方/i, /销方/i]
+
+/** 将 OCR 日期字符串（如 2026年12月29日 / 2026.12.29 / 2026/12/29）规整为 YYYY-MM-DD，非法日期返回 '' */
+export function normalizeOcrDate(raw) {
+  const s = String(raw || '').trim()
+  if (!s) return ''
+  const dm = s.match(/(\d{4})\s*[年./-]\s*(\d{1,2})\s*[月./-]\s*(\d{1,2})\s*日?/)
+  if (!dm) return ''
+  const y = Number(dm[1])
+  const m = Number(dm[2])
+  const d = Number(dm[3])
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return ''
+  const dt = new Date(Date.UTC(y, m - 1, d))
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return ''
+  return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`
+}
 
 function parseAmount(text) {
   const m = String(text || '')
@@ -89,9 +109,25 @@ export function parseGeneralText(text) {
     }
   }
 
-  let date = ''
-  const dm = joined.match(/(\d{4})[年./-](\d{1,2})[月./-](\d{1,2})日?/)
-  if (dm) date = `${dm[1]}-${dm[2].padStart(2, '0')}-${dm[3].padStart(2, '0')}`
+  const date = normalizeOcrDate(joined)
+
+  let invoiceNo = ''
+  const invNoMatch = joined.match(/(?:发票号码|票据号码|发票号)[:：]?\s*([0-9]{8,20})/i)
+  if (invNoMatch) invoiceNo = invNoMatch[1].trim()
+
+  let invoiceCode = ''
+  const invCodeMatch = joined.match(/(?:发票代码)[:：]?\s*([0-9]{10,12})/i)
+  if (invCodeMatch) invoiceCode = invCodeMatch[1].trim()
+
+  let sellerName = ''
+  const sellerMatch = joined.match(/(?:销售方名称|销方名称|销方|收款方)[:：]?\s*([^\n]{2,50})/i)
+  if (sellerMatch && !/税号|识别号|信用代码/.test(sellerMatch[1])) {
+    sellerName = sellerMatch[1].replace(/[，。、\s]+$/, '').trim()
+  }
+
+  let itemName = ''
+  const itemMatch = joined.match(/(?:货物或应税劳务[^:：\n]*|项目名称)[:：]?\s*([^\n]{2,60})/i)
+  if (itemMatch) itemName = itemMatch[1].replace(/[，。、\s]+$/, '').trim()
 
   return {
     titleType: taxNo || companyName ? 'company' : 'personal',
@@ -99,6 +135,10 @@ export function parseGeneralText(text) {
     taxNo,
     amountYuan,
     date,
+    invoiceNo,
+    invoiceCode,
+    sellerName,
+    itemName,
   }
 }
 
@@ -131,16 +171,24 @@ export function mapVatInfos(infos) {
     }
     return ''
   }
-  const companyName = get(FIELD_PATTERNS.companyName, NAME_EXCLUDE)
+  const companyName = get(FIELD_PATTERNS.companyName, BUYER_NAME_EXCLUDE)
   const taxNo = get(FIELD_PATTERNS.taxNo)
   const amountText = get(FIELD_PATTERNS.amount)
-  const date = get(FIELD_PATTERNS.date)
+  const date = normalizeOcrDate(get(FIELD_PATTERNS.date))
+  const invoiceNo = get(FIELD_PATTERNS.invoiceNo).replace(/\s+/g, '')
+  const invoiceCode = get(FIELD_PATTERNS.invoiceCode).replace(/\s+/g, '')
+  const sellerName = get(FIELD_PATTERNS.sellerName, NAME_EXCLUDE)
+  const itemName = get(FIELD_PATTERNS.itemName)
   return {
     titleType: taxNo ? 'company' : 'personal',
     companyName,
     taxNo,
     amountYuan: parseAmount(amountText),
     date,
+    invoiceNo,
+    invoiceCode,
+    sellerName,
+    itemName,
   }
 }
 
@@ -217,6 +265,10 @@ export async function extractInvoiceFromBase64(imageBase64) {
       taxNo: extracted.taxNo || parsed.taxNo,
       amountYuan: extracted.amountYuan != null ? extracted.amountYuan : parsed.amountYuan,
       date: extracted.date || parsed.date,
+      invoiceNo: extracted.invoiceNo || parsed.invoiceNo,
+      invoiceCode: extracted.invoiceCode || parsed.invoiceCode,
+      sellerName: extracted.sellerName || parsed.sellerName,
+      itemName: extracted.itemName || parsed.itemName,
     }
   }
   extracted = await matchCompany(extracted)

@@ -382,33 +382,52 @@ function validatePayrollPeriod(template, normalized) {
   if (start && end && start > end) throw httpError('周期开始不能晚于周期结束')
 }
 
-// ---------------- 附件 ----------------
-approvalRouter.post('/approvals/attachments', wrap(async (req, res) => {
-  if (!dbReady()) throw httpError('数据库未配置', 503)
-  if (!canCreate(req.user)) throw httpError('无权限', 403)
-  const body = req.body || {}
-  const name = text(body.name, 120, '附件名称', true)
-  const fileType = text(body.fileType, 80, '附件类型')
-  if (!ALLOWED_MIME.test(fileType)) throw httpError('仅支持图片、PDF、Excel 附件')
-  const dataUrl = validDataUrl(body.dataUrl)
-  const size = decodeSize(dataUrl)
+/** 暂存未绑定审批附件（requestId 为空，草稿/提交时回填绑定） */
+export async function stageApprovalAttachment({
+  db = prisma,
+  user,
+  name,
+  fileType,
+  dataUrl,
+  storeAsset = storeAssetData,
+}) {
+  if (!canCreate(user)) throw httpError('无权限', 403)
+  const cleanName = text(name, 120, '附件名称', true)
+  const cleanFileType = text(fileType, 80, '附件类型')
+  if (!ALLOWED_MIME.test(cleanFileType)) throw httpError('仅支持图片、PDF、Excel 附件')
+  const validUrl = validDataUrl(dataUrl)
+  const size = decodeSize(validUrl)
   if (size <= 0) throw httpError('附件内容为空')
   if (size > MAX_ATTACH_SIZE) throw httpError('附件不能超过 8MB')
   const id = `aa-${crypto.randomUUID()}`
-  const storage = await storeAssetData(dataUrl, assetObjectKey(id, 1))
-  const row = await prisma.approvalAttachment.create({
+  const storage = await storeAsset(validUrl, assetObjectKey(id, 1))
+  const row = await db.approvalAttachment.create({
     data: {
       id,
-      name,
-      fileType,
+      name: cleanName,
+      fileType: cleanFileType,
       fileSize: size,
       dataUrl: storage.dataUrl,
       storageProvider: storage.provider,
       storageKey: storage.storageKey,
-      uploaderUsername: req.user.username,
+      uploaderUsername: user.username,
     },
   })
-  res.json({ ok: true, attachment: { id: row.id, name: row.name, fileType: row.fileType, fileSize: row.fileSize, createdAt: row.createdAt } })
+  return { id: row.id, name: row.name, fileType: row.fileType, fileSize: row.fileSize, createdAt: row.createdAt }
+}
+
+// ---------------- 附件 ----------------
+approvalRouter.post('/approvals/attachments', wrap(async (req, res) => {
+  if (!dbReady()) throw httpError('数据库未配置', 503)
+  const body = req.body || {}
+  const attachment = await stageApprovalAttachment({
+    db: prisma,
+    user: req.user,
+    name: body.name,
+    fileType: body.fileType,
+    dataUrl: body.dataUrl,
+  })
+  res.json({ ok: true, attachment })
 }))
 
 approvalRouter.get('/approvals/attachments/:id/download', wrap(async (req, res) => {
@@ -456,17 +475,129 @@ function buildTitle(template, formData) {
   return template.name
 }
 
+/**
+ * 在事务内创建审批草稿（强制 status='draft'，零审批节点、零抄送、零站内/企微通知）
+ * - 复核 canCreate(user)
+ * - 校验并绑定本人未归属附件（requestId 必须为空）
+ * - requestNo 含 P2002 唯一冲突重试保护
+ */
+export async function createApprovalDraftInTx(tx, {
+  user,
+  templateKey = 'expense',
+  formData,
+  title = '',
+  attachmentIds = [],
+  ccUsernames = [],
+  extraMeta = null,
+  now = new Date(),
+  enforceUnboundAttachments = true,
+}) {
+  if (!canCreate(user)) throw httpError('无权限', 403)
+  const key = text(templateKey, 30, '模板', true)
+  const template = await tx.approvalTemplate.findUnique({ where: { key } })
+  if (!template || !template.active) throw httpError('审批模板不存在或已停用')
+
+  const { errors, normalized } = validateFormData(template.schema, formData)
+  if (errors.length) throw httpError(`表单填写不完整：${errors[0]}`)
+  validatePayrollPeriod(template, normalized)
+  normalized._ccUsernames = Array.isArray(ccUsernames) ? ccUsernames : []
+  if (extraMeta && typeof extraMeta === 'object') {
+    for (const [k, v] of Object.entries(extraMeta)) {
+      if (k.startsWith('_') && k !== '_ccUsernames' && v !== undefined && v !== null && String(v).trim() !== '') {
+        normalized[k] = String(v).trim().slice(0, 100)
+      }
+    }
+  }
+
+  const finalTitle = text(title || buildTitle(template, normalized), 60, '标题')
+  const amountCents = amountFromForm(template.schema, normalized)
+  const id = `ar-${crypto.randomUUID()}`
+
+  const dayStart = new Date(now)
+  dayStart.setHours(0, 0, 0, 0)
+  const dayEnd = new Date(dayStart.getTime() + 86400000)
+  const todayCount = await tx.approvalRequest.count({ where: { createdAt: { gte: dayStart, lt: dayEnd } } })
+
+  let request = null
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const baseNo = genRequestNo(now, todayCount + 1 + attempt)
+    const candidateNo = attempt < 4
+      ? baseNo
+      : `${baseNo}-${crypto.randomUUID().slice(0, 4).toUpperCase()}`
+    try {
+      request = await tx.approvalRequest.create({
+        data: {
+          id,
+          requestNo: candidateNo,
+          templateKey: template.key,
+          title: finalTitle,
+          status: 'draft',
+          formData: normalized,
+          amountCents,
+          submitterUsername: user.username,
+          submitterName: user.displayName || user.username,
+        },
+      })
+      break
+    } catch (err) {
+      if (err?.code === 'P2002' && attempt < 4) continue
+      throw err
+    }
+  }
+
+  if (Array.isArray(attachmentIds) && attachmentIds.length > 0) {
+    const uniqueIds = [...new Set(attachmentIds.slice(0, 10).map((aid) => String(aid || '').trim()).filter(Boolean))]
+    const rows = await tx.approvalAttachment.findMany({ where: { id: { in: uniqueIds } } })
+    for (const aid of uniqueIds) {
+      const row = rows.find((r) => r.id === aid)
+      if (!row) {
+        const err = httpError(enforceUnboundAttachments ? '票据附件不存在或已过期清理，请重新拍票' : '附件不存在', enforceUnboundAttachments ? 409 : 400)
+        if (enforceUnboundAttachments) err.code = 'CONFLICT_STALE_DATA'
+        throw err
+      }
+      if (row.requestId && row.requestId !== id) {
+        const err = httpError('附件已被其他单据使用', enforceUnboundAttachments ? 409 : 400)
+        if (enforceUnboundAttachments) err.code = 'CONFLICT_STALE_DATA'
+        throw err
+      }
+      if (row.uploaderUsername !== user.username && !isSuperUser(user)) throw httpError('无权使用该附件', 403)
+      if (!row.requestId) await tx.approvalAttachment.update({ where: { id: row.id }, data: { requestId: id } })
+    }
+  }
+
+  await tx.approvalLog.create({
+    data: { id: `al-${crypto.randomUUID()}`, requestId: id, action: 'create', username: user.username, detail: '创建草稿' },
+  })
+  return request
+}
+
 approvalRouter.post('/approvals/requests', wrap(async (req, res) => {
   if (!dbReady()) throw httpError('数据库未配置', 503)
   if (!canCreate(req.user)) throw httpError('无权限', 403)
   const body = req.body || {}
+  const submit = body.submit === true
+  const extraCc = await validateCcUsernames(body.ccUsernames)
+
+  if (!submit) {
+    const created = await prisma.$transaction(async (tx) => createApprovalDraftInTx(tx, {
+      user: req.user,
+      templateKey: body.templateKey,
+      formData: body.formData,
+      title: body.title || '',
+      attachmentIds: Array.isArray(body.attachmentIds) ? body.attachmentIds : [],
+      ccUsernames: extraCc,
+      now: new Date(),
+      enforceUnboundAttachments: false,
+    }))
+    return res.json({ ok: true, request: serialize(created) })
+  }
+
   const template = await prisma.approvalTemplate.findUnique({ where: { key: text(body.templateKey, 30, '模板', true) } })
   if (!template || !template.active) throw httpError('审批模板不存在或已停用')
 
   const { errors, normalized } = validateFormData(template.schema, body.formData)
   if (errors.length) throw httpError(`表单填写不完整：${errors[0]}`)
   validatePayrollPeriod(template, normalized)
-  const extraCc = await validateCcUsernames(body.ccUsernames)
   normalized._ccUsernames = extraCc
 
   // 序号：当天单据数 + 1
@@ -475,14 +606,13 @@ approvalRouter.post('/approvals/requests', wrap(async (req, res) => {
   const dayEnd = new Date(dayStart.getTime() + 86400000)
   const todayCount = await prisma.approvalRequest.count({ where: { createdAt: { gte: dayStart, lt: dayEnd } } })
 
-  const submit = body.submit === true
   const title = text(body.title || buildTitle(template, normalized), 60, '标题')
   const amountCents = amountFromForm(template.schema, normalized)
   const id = `ar-${crypto.randomUUID()}`
   const requestNo = genRequestNo(new Date(), todayCount + 1)
   const ctx = await userCtx()
   const approvers = approverUsernames(template, ctx.users, req.user.username)
-  if (submit && approvers.length === 0) throw httpError('审批人未配置，无法提交')
+  if (approvers.length === 0) throw httpError('审批人未配置，无法提交')
 
   const created = await prisma.$transaction(async (tx) => {
     const request = await tx.approvalRequest.create({
@@ -491,7 +621,7 @@ approvalRouter.post('/approvals/requests', wrap(async (req, res) => {
         requestNo,
         templateKey: template.key,
         title,
-        status: submit ? 'pending' : 'draft',
+        status: 'pending',
         formData: normalized,
         amountCents,
         submitterUsername: req.user.username,
@@ -513,44 +643,42 @@ approvalRouter.post('/approvals/requests', wrap(async (req, res) => {
       }
     }
     await tx.approvalLog.create({
-      data: { id: `al-${crypto.randomUUID()}`, requestId: id, action: submit ? 'submit' : 'create', username: req.user.username, detail: submit ? '提交审批' : '创建草稿' },
+      data: { id: `al-${crypto.randomUUID()}`, requestId: id, action: 'submit', username: req.user.username, detail: '提交审批' },
     })
-    if (submit) {
-      for (const [index, username] of approvers.entries()) {
-        await tx.approvalNode.create({
-          data: { id: `an-${crypto.randomUUID()}`, requestId: id, nodeIndex: index + 1, approverUsername: username, status: index === 0 ? 'pending' : 'waiting' },
-        })
-        if (index > 0) continue
-        await tx.approvalNotification.create({
-          data: {
-            id: `anot-${crypto.randomUUID()}`,
-            requestId: id,
-            username,
-            type: 'todo',
-            title: '待你审批',
-            content: `${req.user.username} 提交了${template.name}申请「${title}」`,
-          },
-        })
-        // 通知中心（站内消息 + 微信提醒；与原通知并存，兼容零回归）
-        notify({
+    for (const [index, username] of approvers.entries()) {
+      await tx.approvalNode.create({
+        data: { id: `an-${crypto.randomUUID()}`, requestId: id, nodeIndex: index + 1, approverUsername: username, status: index === 0 ? 'pending' : 'waiting' },
+      })
+      if (index > 0) continue
+      await tx.approvalNotification.create({
+        data: {
+          id: `anot-${crypto.randomUUID()}`,
+          requestId: id,
           username,
-          templateKey: 'approval_todo',
-          data: { title, submitterName: req.user.displayName || req.user.username, templateName: template.name },
-          priority: 'high',
-          target: 'approval',
-          refType: 'approval',
-          refId: id,
-        }).catch(() => {})
-      }
-      // 提交即建立抄送关系（提交人 + 财务 + 手动添加）
-      const ccNames = await ccNamesOf(template, req.user.username, req.user.displayName || req.user.username, normalized, extraCc, ctx)
-      for (const [uname, unameName] of ccNames) {
-        await tx.approvalCc.upsert({
-          where: { requestId_ccUsername: { requestId: id, ccUsername: uname } },
-          create: { id: `acc-${crypto.randomUUID()}`, requestId: id, ccUsername: uname, ccName: unameName },
-          update: {},
-        })
-      }
+          type: 'todo',
+          title: '待你审批',
+          content: `${req.user.username} 提交了${template.name}申请「${title}」`,
+        },
+      })
+      // 通知中心（站内消息 + 微信提醒；与原通知并存，兼容零回归）
+      notify({
+        username,
+        templateKey: 'approval_todo',
+        data: { title, submitterName: req.user.displayName || req.user.username, templateName: template.name },
+        priority: 'high',
+        target: 'approval',
+        refType: 'approval',
+        refId: id,
+      }).catch(() => {})
+    }
+    // 提交即建立抄送关系（提交人 + 财务 + 手动添加）
+    const ccNames = await ccNamesOf(template, req.user.username, req.user.displayName || req.user.username, normalized, extraCc, ctx)
+    for (const [uname, unameName] of ccNames) {
+      await tx.approvalCc.upsert({
+        where: { requestId_ccUsername: { requestId: id, ccUsername: uname } },
+        create: { id: `acc-${crypto.randomUUID()}`, requestId: id, ccUsername: uname, ccName: unameName },
+        update: {},
+      })
     }
     return request
   })

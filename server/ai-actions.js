@@ -26,6 +26,9 @@ import {
   serializeTransfer,
   transferItemCreates,
 } from './v2.js'
+import { canCreate as canCreateApproval } from './approvals-core.js'
+import { createApprovalDraftInTx } from './approvals.js'
+import { deleteAssetData as defaultDeleteAssetData } from './asset-storage.js'
 import {
   assertDailyInventoryStoreAccess,
   commitDailyCashClosing,
@@ -43,7 +46,162 @@ export const ACTION_TYPES = Object.freeze({
   DAILY_CASH_COUNT: 'daily_cash_count',
   STORE_WASTE: 'store_waste',
   TRANSFER_DRAFT: 'transfer_draft',
+  REIMBURSEMENT_DRAFT: 'reimbursement_draft',
 })
+
+export const LEGAL_INVOICE_TITLE_KEYWORD = '北京三三得久'
+export const EXPENSE_TYPES = Object.freeze(['餐饮', '交通', '办公', '物料', '其他'])
+
+export function hasReimbursementDraftAccess(user) {
+  return Boolean(
+    user
+    && user.status !== 'disabled'
+    && hasModuleAccess(user, MODULE_KEYS.APPROVAL)
+    && canCreateApproval(user),
+  )
+}
+
+export function evaluateInvoiceTitleMatch(rawCompanyName) {
+  const clean = String(rawCompanyName ?? '').replace(/\u3000/g, ' ').trim()
+  if (!clean) {
+    return {
+      status: 'missing_title',
+      label: '无公司抬头',
+      matched: false,
+      companyName: '',
+      warning: '票据未识别到购买方公司抬头，请确认是否属合规可报销票据后在审批中心核对提交。',
+    }
+  }
+  const normalized = clean
+    .replace(/\s+/g, '')
+    .replace(/[（）()]/g, (ch) => (ch === '（' ? '(' : ch === '）' ? ')' : ch))
+  if (normalized.includes(LEGAL_INVOICE_TITLE_KEYWORD)) {
+    return {
+      status: 'matched',
+      label: '抬头一致',
+      matched: true,
+      companyName: clean,
+      warning: '',
+    }
+  }
+  return {
+    status: 'mismatch',
+    label: '抬头不符',
+    matched: false,
+    companyName: clean,
+    warning: `发票抬头为「${clean}」，与法定抬头「${LEGAL_INVOICE_TITLE_KEYWORD}」不符，请核对是否允许报销。`,
+  }
+}
+
+export function formatReimbursementDraftRemark({
+  userRemark = '',
+  sellerName = '',
+  invoiceNo = '',
+  titleCheck = null,
+  duplicateWarning = null,
+} = {}) {
+  const parts = []
+  if (titleCheck?.status === 'mismatch') {
+    parts.push(`抬头不符(${titleCheck.companyName})`)
+  } else if (titleCheck?.status === 'missing_title') {
+    parts.push('无公司抬头')
+  }
+  const cleanSeller = String(sellerName || '').trim()
+  if (cleanSeller) parts.push(`销方:${cleanSeller}`)
+  const cleanInvoiceNo = String(invoiceNo || '').trim()
+  if (cleanInvoiceNo) parts.push(`发票号:${cleanInvoiceNo}`)
+  if (duplicateWarning?.matchedRequestNo) {
+    parts.push(`疑似重复:${duplicateWarning.matchedRequestNo}`)
+  }
+  const cleanUserRemark = String(userRemark ?? '')
+    .replace(/^\s*\[柚白\]\s*/g, '')
+    .trim()
+  if (cleanUserRemark) parts.push(cleanUserRemark)
+  const body = parts.join('；') || '拍票存报销草稿'
+  return `${YOUBAI_AUDIT_PREFIX}${body}`.slice(0, 500)
+}
+
+/** 清理仍未绑定审批单（requestId: null）的孤儿附件记录及 COS 对象 */
+export async function cleanupOrphanReimbursementAttachments({
+  db = prisma,
+  attachmentIds = [],
+  deleteAsset = defaultDeleteAssetData,
+} = {}) {
+  const cleanIds = [...new Set((Array.isArray(attachmentIds) ? attachmentIds : []).map((v) => String(v || '').trim()).filter(Boolean))]
+  if (cleanIds.length === 0 || !db?.approvalAttachment) return { deletedCount: 0 }
+  try {
+    const rows = await db.approvalAttachment.findMany({
+      where: { id: { in: cleanIds }, requestId: null },
+      select: { id: true, storageProvider: true, storageKey: true },
+    })
+    if (!Array.isArray(rows) || rows.length === 0) return { deletedCount: 0 }
+    const targetIds = rows.map((r) => r.id)
+    const deleted = await db.approvalAttachment.deleteMany({
+      where: { id: { in: targetIds }, requestId: null },
+    })
+    for (const row of rows) {
+      if (row.storageProvider === 'cos' && row.storageKey && typeof deleteAsset === 'function') {
+        await Promise.resolve(deleteAsset(row.storageKey)).catch(() => {})
+      }
+    }
+    return { deletedCount: Number(deleted?.count ?? targetIds.length) || 0 }
+  } catch (err) {
+    console.warn('[ai-actions] cleanupOrphanReimbursementAttachments failed:', err?.message || err)
+    return { deletedCount: 0 }
+  }
+}
+
+/** 惰性过期并清理本人 EXPIRED/CANCELLED 报销草稿提案残留的未绑定附件 */
+export async function cleanupUserExpiredReimbursementAttachments({
+  db = prisma,
+  userId = '',
+  now = new Date(),
+  deleteAsset = defaultDeleteAssetData,
+} = {}) {
+  const cleanUserId = String(userId || '').trim()
+  if (!cleanUserId || !db?.aiActionProposal) return { deletedCount: 0 }
+  try {
+    await db.aiActionProposal.updateMany({
+      where: {
+        userId: cleanUserId,
+        actionType: ACTION_TYPES.REIMBURSEMENT_DRAFT,
+        status: 'PENDING',
+        expiresAt: { lte: now },
+      },
+      data: {
+        status: 'EXPIRED',
+        errorCode: 'PROPOSAL_EXPIRED',
+        errorMessage: TERMINAL_MESSAGES.EXPIRED,
+        updatedAt: now,
+      },
+    })
+    const staleProposals = await db.aiActionProposal.findMany({
+      where: {
+        userId: cleanUserId,
+        actionType: ACTION_TYPES.REIMBURSEMENT_DRAFT,
+        status: { in: ['EXPIRED', 'CANCELLED'] },
+      },
+      select: { payloadJson: true },
+      orderBy: { updatedAt: 'desc' },
+      take: 30,
+    })
+    const orphanIds = []
+    for (const p of staleProposals || []) {
+      const ids = p?.payloadJson?.attachmentIds
+      if (Array.isArray(ids)) {
+        for (const aid of ids) {
+          const cleanAid = String(aid || '').trim()
+          if (cleanAid) orphanIds.push(cleanAid)
+        }
+      }
+    }
+    if (orphanIds.length === 0) return { deletedCount: 0 }
+    return cleanupOrphanReimbursementAttachments({ db, attachmentIds: orphanIds, deleteAsset })
+  } catch (err) {
+    console.warn('[ai-actions] cleanupUserExpiredReimbursementAttachments failed:', err?.message || err)
+    return { deletedCount: 0 }
+  }
+}
 
 export const DEFAULT_PROPOSAL_TTL_MS = 15 * 60 * 1000
 export const EXECUTING_STALE_MS = 60 * 1000
@@ -181,6 +339,7 @@ export function createAiActionStore({
   nowMs = () => Date.now(),
   ttlMs = DEFAULT_PROPOSAL_TTL_MS,
   executingStaleMs = EXECUTING_STALE_MS,
+  deleteAsset = defaultDeleteAssetData,
 } = {}) {
   const assertReady = () => {
     if (typeof isDbReady === 'function' && !isDbReady()) {
@@ -259,7 +418,7 @@ export function createAiActionStore({
       if (!cleanUserId) return []
       const now = new Date(nowMs())
       // 惰性将已过期的 PENDING 提案标记为 EXPIRED
-      await db.aiActionProposal.updateMany({
+      const expiredRes = await db.aiActionProposal.updateMany({
         where: {
           userId: cleanUserId,
           status: 'PENDING',
@@ -272,6 +431,9 @@ export function createAiActionStore({
           updatedAt: now,
         },
       })
+      if (expiredRes?.count > 0) {
+        await cleanupUserExpiredReimbursementAttachments({ db, userId: cleanUserId, now, deleteAsset }).catch(() => {})
+      }
       return db.aiActionProposal.findMany({
         where: {
           userId: cleanUserId,
@@ -362,6 +524,13 @@ export function createAiActionStore({
           },
         })
         const updated = await db.aiActionProposal.findUnique({ where: { id: cleanId } })
+        if (updated?.actionType === ACTION_TYPES.REIMBURSEMENT_DRAFT) {
+          await cleanupOrphanReimbursementAttachments({
+            db,
+            attachmentIds: updated?.payloadJson?.attachmentIds || [],
+            deleteAsset,
+          }).catch(() => {})
+        }
         return { claimed: false, reason: 'EXPIRED', proposal: updated }
       }
 
@@ -448,6 +617,13 @@ export function createAiActionStore({
         return { cancelled: false, reason: 'NOT_FOUND', proposal: null }
       }
       if (updated.count === 1) {
+        if (row.actionType === ACTION_TYPES.REIMBURSEMENT_DRAFT) {
+          await cleanupOrphanReimbursementAttachments({
+            db,
+            attachmentIds: row?.payloadJson?.attachmentIds || [],
+            deleteAsset,
+          }).catch(() => {})
+        }
         return { cancelled: true, reason: 'CANCELLED', proposal: row }
       }
       return { cancelled: false, reason: row.status || 'UNKNOWN', proposal: row }
@@ -884,6 +1060,61 @@ export function createDefaultActionExecutors({
         itemCount: serialized.items.length,
         note: serialized.note,
         notificationSent: false,
+        source: 'youbai',
+      }
+    },
+
+    async [ACTION_TYPES.REIMBURSEMENT_DRAFT]({ tx, user, proposal }) {
+      if (!hasReimbursementDraftAccess(user)) {
+        throw makeHttpError('当前账号无费用报销创建权限', 403, 'APPROVAL_FORBIDDEN')
+      }
+      const payload = proposal.payloadJson || {}
+      const expenseType = String(payload.expenseType || '').trim()
+      if (!EXPENSE_TYPES.includes(expenseType)) {
+        throw makeHttpError('报销类型无效', 400, 'INVALID_EXPENSE_TYPE')
+      }
+      const amountYuan = Number(payload.amountYuan)
+      if (!Number.isFinite(amountYuan) || amountYuan <= 0 || amountYuan > 9999999) {
+        throw makeHttpError('报销金额无效', 400, 'INVALID_AMOUNT')
+      }
+      const occurredDate = String(payload.occurredDate || formatDailyDateOnly(proposal.businessDate)).trim()
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(occurredDate)) {
+        throw makeHttpError('发生日期格式无效', 400, 'INVALID_DATE')
+      }
+      const attachmentIds = Array.isArray(payload.attachmentIds)
+        ? [...new Set(payload.attachmentIds.map((v) => String(v || '').trim()).filter(Boolean))].slice(0, 10)
+        : []
+      const remark = String(payload.remark || `${YOUBAI_AUDIT_PREFIX}拍票存报销草稿`).slice(0, 500)
+      const invoiceNo = String(payload.invoiceNo || '').trim()
+
+      // 强制 submit=false，仅落 status='draft'，零审批节点、零站内/企微通知。
+      const created = await createApprovalDraftInTx(tx, {
+        user,
+        templateKey: 'expense',
+        formData: {
+          expenseType,
+          amount: amountYuan.toFixed(2),
+          occurredDate,
+          remark,
+        },
+        attachmentIds,
+        extraMeta: invoiceNo ? { _invoiceNo: invoiceNo } : null,
+        now: new Date(nowMs()),
+        enforceUnboundAttachments: true,
+      })
+
+      return {
+        action: 'reimbursement_draft',
+        requestId: created.id,
+        requestNo: created.requestNo,
+        title: created.title,
+        status: 'draft',
+        expenseType,
+        amountYuan: Number(amountYuan.toFixed(2)),
+        occurredDate,
+        attachmentCount: attachmentIds.length,
+        notificationSent: false,
+        nodeCount: 0,
         source: 'youbai',
       }
     },

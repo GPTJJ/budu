@@ -826,11 +826,12 @@ test('v1.2 小程序模块权限矩阵、archiveLatestImportedAt 与顾客隐私
       throw err
     },
   })
-  assert.equal(registry.definitions.length, 16)
+  assert.equal(registry.definitions.length, 17)
   assert.ok(registry.definitions.find((d) => d.function.name === 'propose_daily_inventory_count'))
   assert.ok(registry.definitions.find((d) => d.function.name === 'propose_daily_cash_count'))
   assert.ok(registry.definitions.find((d) => d.function.name === 'propose_store_waste'))
   assert.ok(registry.definitions.find((d) => d.function.name === 'propose_transfer_draft'))
+  assert.ok(registry.definitions.find((d) => d.function.name === 'propose_reimbursement_draft'))
 
   const pendingRaw = await registry.execute('get_miniprogram_overview_and_orders', '{"section":"pending_shipments"}', devUser)
   const pending = JSON.parse(pendingRaw)
@@ -974,11 +975,12 @@ test('v1.3 budu 档案馆权限矩阵、DB select 白名单与 search 禁搜证�
   }
 
   const registry = createAiToolRegistry({ db: mockDb })
-  assert.equal(registry.definitions.length, 16)
+  assert.equal(registry.definitions.length, 17)
   assert.ok(registry.definitions.find((d) => d.function.name === 'propose_daily_inventory_count'))
   assert.ok(registry.definitions.find((d) => d.function.name === 'propose_daily_cash_count'))
   assert.ok(registry.definitions.find((d) => d.function.name === 'propose_store_waste'))
   assert.ok(registry.definitions.find((d) => d.function.name === 'propose_transfer_draft'))
+  assert.ok(registry.definitions.find((d) => d.function.name === 'propose_reimbursement_draft'))
 
   // 无权限 admin 与 manager（即使带 asset-center 标记）一律 403 fail-closed
   const deniedAdminRes = JSON.parse(await registry.execute('get_archive_assets_summary', '{}', deniedAdmin))
@@ -3114,11 +3116,12 @@ test('Pro Max POS 下钻：定额减免（满100减6+折扣+赠品守恒）、�
       report: async () => ({ state: 'EXACT', totals: { revenueCents: '12400', cogsCents: '4000', laborCents: '2000', rentCents: '1000', utilityCents: '200', otherCents: '100' }, exactOperatingProfitCents: '5100', profitMarginBps: '4112', stores: [] }),
     },
   })
-  assert.equal(registry.definitions.length, 16)
+  assert.equal(registry.definitions.length, 17)
   assert.ok(registry.definitions.find((d) => d.function.name === 'propose_daily_inventory_count'))
   assert.ok(registry.definitions.find((d) => d.function.name === 'propose_daily_cash_count'))
   assert.ok(registry.definitions.find((d) => d.function.name === 'propose_store_waste'))
   assert.ok(registry.definitions.find((d) => d.function.name === 'propose_transfer_draft'))
+  assert.ok(registry.definitions.find((d) => d.function.name === 'propose_reimbursement_draft'))
   const ctx = { exportDatasets: new Map(), generatedFiles: [] }
   const deniedProfit = JSON.parse(await registry.execute('get_sales_summary', {
     from: '2026-12-27',
