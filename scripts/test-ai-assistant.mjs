@@ -3706,3 +3706,778 @@ test('C 类小程序下钻纵深防御（严禁 select/回显 pickupCode）与 P
   assert.equal(posRes.legacyUnclassifiedReductionOrderCount, 1)
   assert.equal(posRes.legacyUnclassifiedReductionCents, '600')
 })
+
+test('批次 2 SSE：UTF-8 多字节跨 chunk 分片、CRLF 分隔与心跳忽略', async () => {
+  const { createSseBlockParser, streamAiChat } = await import('../src/utils/aiSse.js')
+  const events = []
+  const parser = createSseBlockParser((event, data) => events.push({ event, data }))
+  // 混合 \r\n\r\n、\n\n 与 : ping 心跳注释
+  parser.push(': ping\r\n\r\nevent: status\r\ndata: {"stage":"thinking"}\r\n\r\n')
+  parser.push('event: delta\ndata: {"text":"你')
+  parser.push('好"}\n\n')
+  parser.flush()
+  assert.deepEqual(events, [
+    { event: 'status', data: { stage: 'thinking' } },
+    { event: 'delta', data: { text: '你好' } },
+  ])
+
+  // 硬切单个中文 UTF-8 3 字节字符（“柚”）跨两个 ReadableStream chunk
+  const enc = new TextEncoder()
+  const rawBytes = enc.encode('event: delta\r\ndata: {"text":"柚白营收"}\r\n\r\nevent: done\n\ndata: {"reply":"柚白营收"}\n\n')
+  const youIdx = rawBytes.indexOf(enc.encode('柚')[0])
+  const splitAt = youIdx + 1 // 在“柚”字节中间切断
+  const stream = new ReadableStream({
+    start(ctrl) {
+      ctrl.enqueue(rawBytes.slice(0, splitAt))
+      ctrl.enqueue(rawBytes.slice(splitAt))
+      ctrl.close()
+    },
+  })
+  const received = []
+  await streamAiChat({
+    payload: { message: '测试中文分片' },
+    fetchImpl: async () => new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream; charset=utf-8' } }),
+    onEvent: (event, data) => received.push({ event, data }),
+  })
+  assert.equal(received[0].event, 'delta')
+  assert.equal(received[0].data.text, '柚白营收')
+  assert.equal(received[0].data.text.includes('\uFFFD'), false)
+})
+
+test('批次 2 SSE：createStreamTagFilter 拦截跨片 DSML 与 internal_tool_context 并保留普通小于号', async () => {
+  const { createStreamTagFilter } = await import('../server/ai-assistant.js')
+
+  const f1 = createStreamTagFilter()
+  const out1 = [
+    f1.push('毛利 < 100 元。'),
+    f1.push('正常<inter'),
+    f1.push('nal_tool_context>[{"tool":"secret"}]</inter'),
+    f1.push('nal_tool_context>结尾'),
+    f1.flush(),
+  ].join('')
+  assert.equal(out1, '毛利 < 100 元。正常结尾')
+
+  const f2 = createStreamTagFilter()
+  const out2 = [
+    f2.push('好的'),
+    f2.push('<｜DS'),
+    f2.push('ML｜function_calls>{"name":"x"}</｜DSML｜function_calls>'),
+    f2.push('完成'),
+    f2.flush(),
+  ].join('')
+  assert.equal(out2, '好的完成')
+
+  // 未闭合截断残留不得泄露
+  const f3 = createStreamTagFilter()
+  const out3 = [f3.push('结果：<internal_tool_context>未闭合JSON'), f3.flush()].join('')
+  assert.equal(out3, '结果：')
+})
+
+test('批次 2 SSE：callDeepSeekStream 校验 stream_options.include_usage、按 index 乱序聚合 tool_calls 与 choices:[] 末帧 usage', async () => {
+  const { callDeepSeekStream } = await import('../server/ai-assistant.js')
+  const enc = new TextEncoder()
+  let capturedBody = null
+
+  const sseLines = [
+    { choices: [{ delta: { content: '我先查一下' } }] },
+    // 故意乱序分片 index=1 与 index=0
+    { choices: [{ delta: { tool_calls: [{ index: 1, id: 'call_b', type: 'function', function: { name: 'get_top', arguments: '{"lim' } }] } }] },
+    { choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_a', type: 'function', function: { name: 'get_sales', arguments: '{"store":"' } }] } }] },
+    { choices: [{ delta: { tool_calls: [{ index: 1, function: { name: '_selling_products', arguments: 'it":5}' } }] } }] },
+    { choices: [{ delta: { tool_calls: [{ index: 0, function: { name: '_summary', arguments: 'tongying"}' } }] } }] },
+    // choices: [] 末帧携带 usage
+    { choices: [], usage: { prompt_tokens: 123, completion_tokens: 45 } },
+  ]
+  const bodyStream = new ReadableStream({
+    start(ctrl) {
+      for (const obj of sseLines) ctrl.enqueue(enc.encode(`data: ${JSON.stringify(obj)}\n\n`))
+      ctrl.enqueue(enc.encode('data: [DONE]\n\n'))
+      ctrl.close()
+    },
+  })
+
+  const deltas = []
+  let toolDetected = 0
+  const result = await callDeepSeekStream({
+    fetchImpl: async (_url, init) => {
+      capturedBody = JSON.parse(init.body)
+      return new Response(bodyStream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+    },
+    config: { apiKey: FAKE_KEY, baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat', maxTokens: 4096 },
+    messages: [{ role: 'user', content: '查营收与热销' }],
+    tools: [{ type: 'function', function: { name: 'get_sales_summary' } }],
+    toolChoice: 'auto',
+    timeoutMs: 5000,
+    onContentDelta: (t) => deltas.push(t),
+    onToolCallDetected: () => { toolDetected += 1 },
+  })
+
+  assert.equal(capturedBody.stream, true)
+  assert.deepEqual(capturedBody.stream_options, { include_usage: true })
+  assert.equal(toolDetected, 1)
+  assert.equal(deltas.join(''), '我先查一下')
+  assert.equal(result.tool_calls.length, 2)
+  assert.equal(result.tool_calls[0].id, 'call_a')
+  assert.equal(result.tool_calls[0].function.name, 'get_sales_summary')
+  assert.equal(result.tool_calls[0].function.arguments, '{"store":"tongying"}')
+  assert.equal(result.tool_calls[1].id, 'call_b')
+  assert.equal(result.tool_calls[1].function.name, 'get_top_selling_products')
+  assert.equal(result.tool_calls[1].function.arguments, '{"limit":5}')
+  assert.deepEqual(result.usage, { prompt_tokens: 123, completion_tokens: 45 })
+})
+
+test('批次 2 SSE 路由端到端：meta/status/reset_draft/delta/side_channel/done、usage 落库与内部标签零泄露', async () => {
+  const { createAiConversationStore } = await import('../server/ai-conversations.js')
+  const { streamAiChat } = await import('../src/utils/aiSse.js')
+
+  const convMap = new Map()
+  const msgMap = new Map()
+  let txChain = Promise.resolve()
+  const client = {
+    aiConversation: {
+      async findFirst({ where }) {
+        const r = convMap.get(where.id)
+        return r && r.userId === where.userId && r.deletedAt === null ? { ...r } : null
+      },
+      async create({ data }) {
+        const r = { deletedAt: null, ...data }
+        convMap.set(r.id, r)
+        return { ...r }
+      },
+      async update({ where, data }) {
+        const r = convMap.get(where.id)
+        if (!r || r.userId !== where.userId || r.deletedAt !== null) {
+          const e = new Error('not found')
+          e.code = 'P2025'
+          throw e
+        }
+        if (data.messageCount?.increment) r.messageCount += data.messageCount.increment
+        if (data.lastMessageAt) r.lastMessageAt = data.lastMessageAt
+        if (data.updatedAt) r.updatedAt = data.updatedAt
+        return { ...r }
+      },
+    },
+    aiMessage: {
+      async create({ data }) {
+        msgMap.set(data.id, { ...data })
+        return { ...data }
+      },
+      async findMany({ where }) {
+        return [...msgMap.values()].filter((m) => m.conversationId === where.conversationId).sort((a, b) => a.seq - b.seq)
+      },
+    },
+  }
+  const convDb = {
+    async $transaction(fn) {
+      const p = txChain.then(() => fn(client), () => fn(client))
+      txChain = p.catch(() => {})
+      return p
+    },
+    ...client,
+  }
+  const conversationStore = createAiConversationStore({ db: convDb, isDbReady: () => true })
+  const enc = new TextEncoder()
+  let round = 0
+  const router = createAiAssistantRouter({
+    getConfig: () => ({
+      apiKey: FAKE_KEY,
+      configured: true,
+      enabled: true,
+      allowBoundManager: false,
+      baseUrl: 'https://api.deepseek.com',
+      model: 'deepseek-chat',
+      visionModel: 'deepseek-flash',
+      dailyLimit: 30,
+      singleTimeoutMs: 5000,
+      totalTimeoutMs: 10000,
+      streamSingleTimeoutMs: 5000,
+      streamTotalTimeoutMs: 15000,
+      maxTokens: 4096,
+    }),
+    conversationStore,
+    toolRegistry: {
+      definitions: [{ type: 'function', function: { name: 'get_sales_summary', parameters: { type: 'object', properties: {} } } }],
+      async execute(_name, _args, _user, ctx) {
+        ctx.archiveCards.push({ id: 'card-ok', name: '通盈营业执照' })
+        return JSON.stringify({ ok: true, storeName: '北京通盈中心店' })
+      },
+    },
+    heartbeatMs: 50,
+    fetchImpl: async () => {
+      round += 1
+      const chunks = round === 1
+        ? [
+            { choices: [{ delta: { content: '稍等我先帮你查一下' } }] },
+            { choices: [{ delta: { tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'get_sales_summary', arguments: '{}' } }] } }] },
+            { choices: [], usage: { prompt_tokens: 100, completion_tokens: 20 } },
+          ]
+        : [
+            { choices: [{ delta: { content: '今日营收 ¥8,888' } }] },
+            { choices: [{ delta: { content: '<inter' } }] },
+            { choices: [{ delta: { content: 'nal_tool_context>SECRET_JSON</internal_tool_context>！' } }] },
+            { choices: [], usage: { prompt_tokens: 200, completion_tokens: 30 } },
+          ]
+      const s = new ReadableStream({
+        start(ctrl) {
+          for (const c of chunks) ctrl.enqueue(enc.encode(`data: ${JSON.stringify(c)}\n\n`))
+          ctrl.enqueue(enc.encode('data: [DONE]\n\n'))
+          ctrl.close()
+        },
+      })
+      return new Response(s, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+    },
+  })
+
+  const dev = { id: 'dev-sse', username: 'dev', role: 'developer', status: 'active', assetCenter: true, permissions: { aiAssistant: true, modules: { 'asset-center': true } } }
+  await withServer(router, () => dev, async (baseUrl) => {
+    const events = []
+    await streamAiChat({
+      url: `${baseUrl}/api/v2/ai/chat/stream`,
+      fallbackUrl: `${baseUrl}/api/v2/ai/chat`,
+      payload: { message: '今日通盈营收如何' },
+      onEvent: (event, data) => events.push({ event, data }),
+    })
+
+    const eventNames = events.map((e) => e.event)
+    assert.ok(eventNames.includes('meta'))
+    assert.ok(eventNames.includes('reset_draft')) // 过渡文案后调用工具必发 reset_draft
+    assert.ok(events.some((e) => e.event === 'status' && e.data.stage === 'tool_start' && e.data.tool === 'get_sales_summary'))
+    assert.ok(events.some((e) => e.event === 'status' && e.data.stage === 'tool_done' && e.data.tool === 'get_sales_summary'))
+    assert.ok(eventNames.includes('side_channel'))
+    assert.ok(eventNames.includes('done'))
+
+    const allDeltaText = events.filter((e) => e.event === 'delta').map((e) => e.data.text).join('')
+    assert.equal(allDeltaText.includes('internal_tool_context'), false)
+    assert.equal(allDeltaText.includes('SECRET_JSON'), false)
+
+    const doneEv = events.find((e) => e.event === 'done')
+    assert.equal(doneEv.data.reply, '今日营收 ¥8,888！')
+    assert.equal(doneEv.data.reply.includes('稍等我先帮你查一下'), false)
+
+    const savedAssistant = [...msgMap.values()].find((m) => m.role === 'assistant')
+    assert.equal(savedAssistant.status, 'COMPLETE')
+    assert.equal(savedAssistant.content, doneEv.data.reply)
+    assert.equal(savedAssistant.promptTokens, 300) // 100 + 200
+    assert.equal(savedAssistant.completionTokens, 50) // 20 + 30
+  })
+})
+
+test('批次 2 SSE 断线清理与 ABORTED 落库：客户端提前断开中止上游、释锁且不丢已吐正文', async () => {
+  const { createAiConversationStore } = await import('../server/ai-conversations.js')
+  const convMap = new Map()
+  const msgMap = new Map()
+  let txChain = Promise.resolve()
+  const client = {
+    aiConversation: {
+      async findFirst({ where }) {
+        const r = convMap.get(where.id)
+        return r && r.userId === where.userId && r.deletedAt === null ? { ...r } : null
+      },
+      async create({ data }) {
+        const r = { deletedAt: null, ...data }
+        convMap.set(r.id, r)
+        return { ...r }
+      },
+      async update({ where, data }) {
+        const r = convMap.get(where.id)
+        if (data.messageCount?.increment) r.messageCount += data.messageCount.increment
+        if (data.lastMessageAt) r.lastMessageAt = data.lastMessageAt
+        if (data.updatedAt) r.updatedAt = data.updatedAt
+        return { ...r }
+      },
+    },
+    aiMessage: {
+      async create({ data }) {
+        msgMap.set(data.id, { ...data })
+        return { ...data }
+      },
+      async findMany({ where }) {
+        return [...msgMap.values()].filter((m) => m.conversationId === where.conversationId)
+      },
+    },
+  }
+  const convDb = {
+    async $transaction(fn) {
+      const p = txChain.then(() => fn(client), () => fn(client))
+      txChain = p.catch(() => {})
+      return p
+    },
+    ...client,
+  }
+  const conversationStore = createAiConversationStore({ db: convDb, isDbReady: () => true })
+  const enc = new TextEncoder()
+  let firstUpstreamAborted = false
+  let callNum = 0
+
+  const router = createAiAssistantRouter({
+    getConfig: () => ({
+      apiKey: FAKE_KEY,
+      configured: true,
+      enabled: true,
+      allowBoundManager: false,
+      baseUrl: 'https://api.deepseek.com',
+      model: 'deepseek-chat',
+      visionModel: 'deepseek-flash',
+      dailyLimit: 30,
+      singleTimeoutMs: 5000,
+      totalTimeoutMs: 10000,
+      streamSingleTimeoutMs: 10000,
+      streamTotalTimeoutMs: 20000,
+      maxTokens: 4096,
+    }),
+    conversationStore,
+    heartbeatMs: 30,
+    fetchImpl: async (_url, init) => {
+      callNum += 1
+      if (callNum === 1) {
+        const s = new ReadableStream({
+          start(ctrl) {
+            ctrl.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: '已输出前半段' } }] })}\n\n`))
+            init.signal.addEventListener('abort', () => {
+              firstUpstreamAborted = true
+              try { ctrl.close() } catch {}
+            })
+          },
+        })
+        return new Response(s, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+      }
+      // 第 2 次请求立即返回，验证 inFlightUsers 已释放
+      return {
+        ok: true,
+        json: async () => ({ choices: [{ message: { role: 'assistant', content: '锁已释放' } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }),
+      }
+    },
+  })
+
+  const dev = { id: 'dev-abort', username: 'dev', role: 'developer', status: 'active' }
+  await withServer(router, () => dev, async (baseUrl) => {
+    const abortCtrl = new AbortController()
+    const res = await fetch(`${baseUrl}/api/v2/ai/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: '长回答中途断开' }),
+      signal: abortCtrl.signal,
+    })
+    const reader = res.body.getReader()
+    const dec = new TextDecoder('utf-8')
+    let seen = ''
+    while (!seen.includes('已输出前半段')) {
+      const { value, done } = await reader.read()
+      if (done) break
+      seen += dec.decode(value, { stream: true })
+    }
+    abortCtrl.abort()
+    await reader.cancel().catch(() => {})
+    await new Promise((r) => setTimeout(r, 80))
+
+    assert.equal(firstUpstreamAborted, true)
+    const abortedMsg = [...msgMap.values()].find((m) => m.role === 'assistant' && m.status === 'ABORTED')
+    assert.ok(abortedMsg)
+    assert.equal(abortedMsg.content, '已输出前半段')
+
+    // 紧接着再发非流式请求，必须不再 429（并发锁已释放）
+    const r2 = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: '确认锁已释放' }),
+    })
+    assert.equal(r2.status, 200)
+  })
+})
+
+test('批次 2 SSE 受控自动降级边界：404/405/501/非SSE 回退；已收 meta 后断流与网络错误绝不重发', async () => {
+  const { shouldFallbackToNonStream, streamAiChat } = await import('../src/utils/aiSse.js')
+
+  assert.equal(shouldFallbackToNonStream({ status: 404, contentType: 'text/plain' }), true)
+  assert.equal(shouldFallbackToNonStream({ status: 405, contentType: 'application/json' }), true)
+  assert.equal(shouldFallbackToNonStream({ status: 501, contentType: 'application/json' }), true)
+  assert.equal(shouldFallbackToNonStream({ status: 200, contentType: 'application/json' }), true)
+  assert.equal(shouldFallbackToNonStream({ status: 200, contentType: 'text/event-stream' }), false)
+  assert.equal(shouldFallbackToNonStream({ status: 404, receivedMetaOrDelta: true }), false)
+  assert.equal(shouldFallbackToNonStream({ status: 502, contentType: 'application/json' }), false)
+  assert.equal(shouldFallbackToNonStream({ status: 429, contentType: 'application/json' }), false)
+  assert.equal(shouldFallbackToNonStream({ isNetworkError: true }), false)
+
+  // 1. 404 静默回退到非流式
+  const calls1 = []
+  let fallbackData = null
+  await streamAiChat({
+    payload: { message: '降级测试' },
+    fetchImpl: async (url) => {
+      calls1.push(url)
+      if (url.endsWith('/stream')) return new Response('not found', { status: 404 })
+      return new Response(JSON.stringify({ ok: true, reply: '来自非流式' }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    },
+    onFallbackResult: (d) => { fallbackData = d },
+  })
+  assert.deepEqual(calls1, ['/api/v2/ai/chat/stream', '/api/v2/ai/chat'])
+  assert.equal(fallbackData.reply, '来自非流式')
+
+  // 2. 200 JSON（非 text/event-stream）静默回退
+  const calls2 = []
+  await streamAiChat({
+    payload: { message: '非SSE降级' },
+    fetchImpl: async (url) => {
+      calls2.push(url)
+      return new Response(JSON.stringify({ ok: true, reply: 'fallback-json' }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    },
+  })
+  assert.equal(calls2.length, 2)
+
+  // 3. 网络异常绝不重发
+  let calls3 = 0
+  await assert.rejects(() => streamAiChat({
+    payload: { message: '网络失败' },
+    fetchImpl: async () => {
+      calls3 += 1
+      throw new TypeError('fetch failed')
+    },
+  }), /fetch failed/)
+  assert.equal(calls3, 1)
+
+  // 4. 已收到 meta 后断流绝不重发
+  let calls4 = 0
+  const brokenStream = new ReadableStream({
+    start(ctrl) {
+      ctrl.enqueue(new TextEncoder().encode('event: meta\ndata: {"conversationId":"c1"}\n\n'))
+      ctrl.error(new Error('stream broken'))
+    },
+  })
+  await assert.rejects(() => streamAiChat({
+    payload: { message: '中途断流' },
+    fetchImpl: async () => {
+      calls4 += 1
+      return new Response(brokenStream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+    },
+  }), /stream broken/)
+  assert.equal(calls4, 1)
+})
+
+test('批次 2 返修 P1：createStreamTagFilter 嵌套 DSML 深度计数、自闭合标签与孤立闭合标签跨分片零泄露', async () => {
+  const { createStreamTagFilter } = await import('../server/ai-assistant.js')
+
+  const nestedSample = [
+    '前置正文',
+    '<｜DSML｜function_calls>',
+    '<｜DSML｜invoke name="get_sales_summary">{"store":"tongying"}</｜DSML｜invoke>',
+    '中间脏文本不得外泄_1234567890_ABCDEFGHIJK',
+    '<｜DSML｜parameter name="note">SECRET_BODY_LONGER_THAN_24_CHARS_1234567890</｜DSML｜parameter>',
+    '</｜DSML｜function_calls>',
+    '后置正文',
+  ].join('')
+
+  // 按 2–3 字符碎片化推送
+  const fNested = createStreamTagFilter()
+  let outNested = ''
+  for (let i = 0; i < nestedSample.length; ) {
+    const step = (i % 2 === 0) ? 2 : 3
+    outNested += fNested.push(nestedSample.slice(i, i + step))
+    i += step
+  }
+  outNested += fNested.flush()
+  assert.equal(outNested, '前置正文后置正文')
+  assert.equal(outNested.includes('SECRET_BODY'), false)
+  assert.equal(outNested.includes('中间脏文本'), false)
+
+  // 自闭合标签跨 chunk 不应进入抑制态吞掉后续正常文本
+  const fSelf = createStreamTagFilter()
+  const outSelf = [
+    fSelf.push('开始'),
+    fSelf.push('<｜DSML｜pi'),
+    fSelf.push('ng /'),
+    fSelf.push('>结束'),
+    fSelf.flush(),
+  ].join('')
+  assert.equal(outSelf, '开始结束')
+
+  // 普通态孤立 DSML 闭合标签跨分片剥离
+  const fOrphan = createStreamTagFilter()
+  const outOrphan = [
+    fOrphan.push('正常'),
+    fOrphan.push('</｜DS'),
+    fOrphan.push('ML｜function_calls>'),
+    fOrphan.push('继续'),
+    fOrphan.flush(),
+  ].join('')
+  assert.equal(outOrphan, '正常继续')
+
+  // 未闭合嵌套 DSML 经 flush() 全部丢弃
+  const fUnclosed = createStreamTagFilter()
+  const unclosed = '摘要：<｜DSML｜function_calls><｜DSML｜invoke>内部</｜DSML｜invoke>残余超过二十四个字符的未闭合内容_XYZ_123456'
+  let outUnclosed = ''
+  for (let i = 0; i < unclosed.length; i += 4) {
+    outUnclosed += fUnclosed.push(unclosed.slice(i, i + 4))
+  }
+  outUnclosed += fUnclosed.flush()
+  assert.equal(outUnclosed, '摘要：')
+})
+
+test('批次 2 返修 P0：COMPLETE 落库后 res.write 抛错或后续异常不得双写 ABORTED 撞 P2002 且释放并发锁', async () => {
+  const { createAiConversationStore } = await import('../server/ai-conversations.js')
+  const enc = new TextEncoder()
+
+  const createMockConvStore = () => {
+    const convMap = new Map()
+    const msgMap = new Map()
+    const createCalls = []
+    let txChain = Promise.resolve()
+    const client = {
+      aiConversation: {
+        async findFirst({ where }) {
+          const r = convMap.get(where.id)
+          return r && r.userId === where.userId && r.deletedAt === null ? { ...r } : null
+        },
+        async create({ data }) {
+          const r = { deletedAt: null, ...data }
+          convMap.set(r.id, r)
+          return { ...r }
+        },
+        async update({ where, data }) {
+          const r = convMap.get(where.id)
+          if (data.messageCount?.increment) r.messageCount += data.messageCount.increment
+          if (data.lastMessageAt) r.lastMessageAt = data.lastMessageAt
+          if (data.updatedAt) r.updatedAt = data.updatedAt
+          return { ...r }
+        },
+      },
+      aiMessage: {
+        async create({ data }) {
+          createCalls.push({ id: data.id, role: data.role, status: data.status })
+          if (msgMap.has(data.id)) {
+            const err = new Error('Unique constraint failed')
+            err.code = 'P2002'
+            throw err
+          }
+          msgMap.set(data.id, { ...data })
+          return { ...data }
+        },
+        async findMany({ where }) {
+          return [...msgMap.values()].filter((m) => m.conversationId === where.conversationId)
+        },
+      },
+    }
+    const convDb = {
+      async $transaction(fn) {
+        const p = txChain.then(() => fn(client), () => fn(client))
+        txChain = p.catch(() => {})
+        return p
+      },
+      ...client,
+    }
+    return {
+      conversationStore: createAiConversationStore({ db: convDb, isDbReady: () => true }),
+      msgMap,
+      createCalls,
+    }
+  }
+
+  const baseConfig = () => ({
+    apiKey: FAKE_KEY,
+    configured: true,
+    enabled: true,
+    allowBoundManager: false,
+    baseUrl: 'https://api.deepseek.com',
+    model: 'deepseek-chat',
+    visionModel: 'deepseek-flash',
+    dailyLimit: 30,
+    singleTimeoutMs: 5000,
+    totalTimeoutMs: 10000,
+    streamSingleTimeoutMs: 5000,
+    streamTotalTimeoutMs: 15000,
+    maxTokens: 4096,
+  })
+
+  // 子用例 A：COMPLETE 落库后下一次 res.write 抛 EPIPE
+  {
+    const { conversationStore, msgMap, createCalls } = createMockConvStore()
+    let failNextWrite = false
+    let callIdx = 0
+    const router = createAiAssistantRouter({
+      getConfig: baseConfig,
+      conversationStore,
+      heartbeatMs: 500,
+      fetchImpl: async () => {
+        callIdx += 1
+        if (callIdx === 1) {
+          const s = new ReadableStream({
+            start(ctrl) {
+              ctrl.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: '完整回答正文' } }] })}\n\n`))
+              ctrl.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 5 } })}\n\n`))
+              ctrl.enqueue(enc.encode('data: [DONE]\n\n'))
+              ctrl.close()
+            },
+          })
+          return new Response(s, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+        }
+        return {
+          ok: true,
+          json: async () => ({ choices: [{ message: { role: 'assistant', content: '锁已释放' } }] }),
+        }
+      },
+    })
+
+    const app = express()
+    app.use(express.json())
+    const dev = { id: 'dev-write-err', username: 'dev', role: 'developer', status: 'active' }
+    app.use('/api/v2', (req, res, next) => {
+      req.user = dev
+      if (req.path === '/ai/chat/stream') {
+        const origWrite = res.write.bind(res)
+        res.write = (chunk, ...args) => {
+          const hasComplete = [...msgMap.values()].some((m) => m.role === 'assistant' && m.status === 'COMPLETE')
+          if (hasComplete && !failNextWrite) {
+            failNextWrite = true
+            throw new Error('EPIPE: broken pipe')
+          }
+          return origWrite(chunk, ...args)
+        }
+      }
+      next()
+    })
+    app.use('/api/v2', router)
+    const server = http.createServer(app)
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+    const baseUrl = `http://127.0.0.1:${port}`
+    try {
+      const r1 = await fetch(`${baseUrl}/api/v2/ai/chat/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: '触发写异常' }),
+      })
+      assert.equal(r1.status, 200)
+      await r1.text().catch(() => {})
+      assert.equal(failNextWrite, true)
+      const assistantCalls = createCalls.filter((c) => c.role === 'assistant')
+      assert.equal(assistantCalls.length, 1)
+      assert.equal(assistantCalls[0].status, 'COMPLETE')
+
+      // 并发锁必须已释放
+      const r2 = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: '确认锁释放' }),
+      })
+      assert.equal(r2.status, 200)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+  }
+
+  // 子用例 B：COMPLETE 落库后 sendEvent('side_channel') 序列化抛错强制进 catch，因 assistantMessagePersisted=true 绝不二次写 ABORTED
+  {
+    const { conversationStore, createCalls } = createMockConvStore()
+    let callIdx = 0
+    let jsonReads = 0
+    const router = createAiAssistantRouter({
+      getConfig: baseConfig,
+      conversationStore,
+      heartbeatMs: 500,
+      toolRegistry: {
+        definitions: [{ type: 'function', function: { name: 'gen_bad', parameters: { type: 'object', properties: {} } } }],
+        async execute(_name, _args, _user, ctx) {
+          ctx.generatedFiles.push({
+            id: 'f-boom',
+            format: 'xlsx',
+            toJSON() {
+              jsonReads += 1
+              // 第 1 次为 appendMessage 前持久化/工具摘要，之后在 sendEvent('side_channel') 抛出异常
+              if (createCalls.some((c) => c.role === 'assistant' && c.status === 'COMPLETE')) {
+                throw new Error('side_channel serialize boom')
+              }
+              return { id: 'f-boom', format: 'xlsx' }
+            },
+          })
+          return JSON.stringify({ ok: true })
+        },
+      },
+      fetchImpl: async () => {
+        callIdx += 1
+        if (callIdx === 1) {
+          const s = new ReadableStream({
+            start(ctrl) {
+              ctrl.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'tc-1', type: 'function', function: { name: 'gen_bad', arguments: '{}' } }] } }] })}\n\n`))
+              ctrl.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 5, completion_tokens: 3 } })}\n\n`))
+              ctrl.enqueue(enc.encode('data: [DONE]\n\n'))
+              ctrl.close()
+            },
+          })
+          return new Response(s, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+        }
+        if (callIdx === 2) {
+          const s = new ReadableStream({
+            start(ctrl) {
+              ctrl.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: '已完整落库正文' } }] })}\n\n`))
+              ctrl.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 5, completion_tokens: 3 } })}\n\n`))
+              ctrl.enqueue(enc.encode('data: [DONE]\n\n'))
+              ctrl.close()
+            },
+          })
+          return new Response(s, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+        }
+        return {
+          ok: true,
+          json: async () => ({ choices: [{ message: { role: 'assistant', content: '锁已释放' } }] }),
+        }
+      },
+    })
+
+    const dev = { id: 'dev-audit-err', username: 'dev', role: 'developer', status: 'active' }
+    await withServer(router, () => dev, async (baseUrl) => {
+      const r1 = await fetch(`${baseUrl}/api/v2/ai/chat/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: '触发 COMPLETE 后异常' }),
+      })
+      assert.equal(r1.status, 200)
+      const text = await r1.text()
+      assert.ok(jsonReads >= 1)
+      assert.ok(text.includes('event: error'))
+      const assistantCalls = createCalls.filter((c) => c.role === 'assistant')
+      assert.equal(assistantCalls.length, 1)
+      assert.equal(assistantCalls[0].status, 'COMPLETE')
+
+      const r2 = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: '确认锁释放' }),
+      })
+      assert.equal(r2.status, 200)
+    })
+  }
+})
+
+test('批次 2 返修 P1：callDeepSeekStream 非 2xx 与 streamAiChat 降级前主动 cancel 响应体', async () => {
+  const { callDeepSeekStream } = await import('../server/ai-assistant.js')
+  const { streamAiChat } = await import('../src/utils/aiSse.js')
+
+  let upstreamCancelled = false
+  await assert.rejects(() => callDeepSeekStream({
+    fetchImpl: async () => ({
+      ok: false,
+      status: 500,
+      body: { cancel: async () => { upstreamCancelled = true } },
+    }),
+    config: { apiKey: FAKE_KEY, baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat', maxTokens: 4096 },
+    messages: [{ role: 'user', content: '测试上游错误排空' }],
+    timeoutMs: 5000,
+  }), /AI 服务暂时不可用/)
+  assert.equal(upstreamCancelled, true)
+
+  let fallbackSourceCancelled = false
+  await streamAiChat({
+    payload: { message: '测试降级排空' },
+    fetchImpl: async (url) => {
+      if (url.endsWith('/stream')) {
+        return {
+          ok: false,
+          status: 404,
+          headers: new Headers({ 'content-type': 'text/plain' }),
+          body: { cancel: async () => { fallbackSourceCancelled = true } },
+        }
+      }
+      return new Response(JSON.stringify({ ok: true, reply: 'ok' }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    },
+  })
+  assert.equal(fallbackSourceCancelled, true)
+})

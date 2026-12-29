@@ -32,12 +32,13 @@ import {
   useOverlayPresence,
 } from '../overlay/OverlayPrimitives'
 import { api } from '../../utils/api'
+import { streamAiChat } from '../../utils/aiSse'
 import { compressImageToDataUrl, createWavRecorder, isAudioRecordingSupported } from '../../utils/aiMedia'
 import { downloadFile } from '../../utils/downloadFile'
 import { usePrivacyMode } from '../../visibility'
 import AiActionProposalCard from './AiActionProposalCard'
 
-const CLIENT_TIMEOUT_MS = 55000
+const CLIENT_TIMEOUT_MS = 105000
 const TRANSCRIBE_TIMEOUT_MS = 25000
 const MAX_INPUT_CHARS = 1000
 const MAX_HISTORY_ASSISTANT_CHARS = 4000
@@ -1025,6 +1026,7 @@ export default function AiAssistantDrawer({
   const [recordingSeconds, setRecordingSeconds] = useState(0)
   const [transcribing, setTranscribing] = useState(false)
   const abortRef = useRef(null)
+  const requestGenRef = useRef(0)
   const transcribeAbortRef = useRef(null)
   const recorderRef = useRef(null)
   const fileInputRef = useRef(null)
@@ -1059,9 +1061,16 @@ export default function AiAssistantDrawer({
     cancelActiveMedia()
   }
 
+  // 会话切换 / 新对话 / 关闭抽屉 / 卸载：先递增请求代次作废旧流回调，再中止底层连接以释放服务端并发锁。
+  const invalidateAndAbortInFlight = () => {
+    requestGenRef.current += 1
+    abortInFlight()
+    setLoading(false)
+  }
+
   useEffect(() => {
     if (!open && rendered) {
-      abortInFlight()
+      invalidateAndAbortInFlight()
     }
   }, [open, rendered])
 
@@ -1128,7 +1137,7 @@ export default function AiAssistantDrawer({
           setHistoryOpen(false)
           return
         }
-        abortInFlight()
+        invalidateAndAbortInFlight()
         onClose?.()
       }
     }
@@ -1156,7 +1165,10 @@ export default function AiAssistantDrawer({
     el.style.height = `${Math.min(Math.max(el.scrollHeight, 40), 112)}px`
   }, [input])
 
-  useEffect(() => () => abortInFlight(), [])
+  useEffect(() => () => {
+    requestGenRef.current += 1
+    abortInFlight()
+  }, [])
 
   // 跨刷新/重开抽屉自动恢复本人未过期的待确认提案卡，并按懒创建规则初始化会话列表
   const loadConversationsList = async () => {
@@ -1175,11 +1187,16 @@ export default function AiAssistantDrawer({
 
   const loadConversationMessages = async (convId, { beforeSeq = null, appendOlder = false } = {}) => {
     if (!convId) return
+    if (!appendOlder) {
+      invalidateAndAbortInFlight()
+    }
+    const myLoadGen = requestGenRef.current
     setMessagesLoading(true)
     setError('')
     try {
       const qs = beforeSeq ? `?limit=30&beforeSeq=${encodeURIComponent(String(beforeSeq))}` : '?limit=30'
       const res = await api(`/v2/ai/conversations/${encodeURIComponent(convId)}/messages${qs}`)
+      if (requestGenRef.current !== myLoadGen) return
       const loaded = Array.isArray(res?.messages) ? res.messages : []
       if (res?.conversation) {
         setActiveConversationId(res.conversation.id)
@@ -1194,13 +1211,16 @@ export default function AiAssistantDrawer({
         return [...older, ...prev]
       })
     } catch (err) {
+      if (requestGenRef.current !== myLoadGen) return
       if (!appendOlder) {
         setActiveConversationId(null)
         setActiveConversationTitle('')
       }
       setError(err?.message || '加载历史消息失败')
     } finally {
-      setMessagesLoading(false)
+      if (requestGenRef.current === myLoadGen) {
+        setMessagesLoading(false)
+      }
     }
   }
 
@@ -1488,14 +1508,53 @@ export default function AiAssistantDrawer({
       ...(imageUrls.length > 0 ? { images: imageUrls, attachments: { imageCount: imageUrls.length, files: fileMetas } } : {}),
       ...(imageUrls.length === 0 && fileMetas.length > 0 ? { files: fileMetas, attachments: { imageCount: 0, files: fileMetas } } : {}),
     }
+    const placeholderId = `a-stream-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    const placeholderMsg = {
+      id: placeholderId,
+      role: 'assistant',
+      content: '',
+      streaming: true,
+      statusStage: 'thinking',
+      statusText: '正在思考…',
+      toolsUsed: [],
+      archiveCards: [],
+      generatedFiles: [],
+      actionProposals: [],
+    }
     const nextHistory = [...messages, userMsg]
-    setMessages(nextHistory)
+    setMessages([...nextHistory, placeholderMsg])
     setResumeCandidate(null)
     setLoading(true)
 
     const controller = new AbortController()
     abortRef.current = controller
+    const myGen = ++requestGenRef.current
+    const isCurrentGen = () => requestGenRef.current === myGen
     const timeoutId = window.setTimeout(() => controller.abort(), CLIENT_TIMEOUT_MS)
+
+    let currentMsgId = placeholderId
+    let streamErrorMessage = ''
+    let gotDone = false
+
+    const syncConversationMeta = (conversationId, conversationTitle, messageDelta = 2) => {
+      if (!isCurrentGen() || !conversationId) return
+      setActiveConversationId(conversationId)
+      if (conversationTitle) setActiveConversationTitle(conversationTitle)
+      const nowIso = new Date().toISOString()
+      setConversations((prev) => {
+        const exists = prev.find((c) => c.id === conversationId)
+        const updatedItem = exists
+          ? { ...exists, title: conversationTitle || exists.title, lastMessageAt: nowIso, messageCount: (exists.messageCount || 0) + messageDelta }
+          : { id: conversationId, title: conversationTitle || content.slice(0, 24), pinned: false, messageCount: messageDelta, lastMessageAt: nowIso }
+        const rest = prev.filter((c) => c.id !== conversationId)
+        return [updatedItem, ...rest].sort((a, b) => (Number(b.pinned) - Number(a.pinned)) || (new Date(b.lastMessageAt || 0).getTime() - new Date(a.lastMessageAt || 0).getTime()))
+      })
+    }
+
+    const patchAssistantMsg = (updater) => {
+      if (!isCurrentGen()) return
+      setMessages((prev) => prev.map((m) => (m.id === currentMsgId ? updater(m) : m)))
+    }
 
     try {
       // 历史 messages 仅发送纯文本（后端有 conversationId 时以 DB 历史为权威），不重复回传旧图 base64 或原文件。
@@ -1511,61 +1570,172 @@ export default function AiAssistantDrawer({
         ...(imageUrls.length > 0 ? { images: imageUrls } : {}),
         ...(filePayload.length > 0 ? { files: filePayload } : {}),
       }
-      const data = await api('/v2/ai/chat', {
-        method: 'POST',
-        body: JSON.stringify(payload),
+
+      await streamAiChat({
+        url: '/api/v2/ai/chat/stream',
+        fallbackUrl: '/api/v2/ai/chat',
+        payload,
         signal: controller.signal,
-      })
-      if (typeof data?.remainingToday === 'number') {
-        onRemainingChange?.(data.remainingToday)
-      }
-      if (data?.conversationId) {
-        setActiveConversationId(data.conversationId)
-        if (data.conversationTitle) setActiveConversationTitle(data.conversationTitle)
-        const nowIso = new Date().toISOString()
-        setConversations((prev) => {
-          const exists = prev.find((c) => c.id === data.conversationId)
-          const updatedItem = exists
-            ? { ...exists, title: data.conversationTitle || exists.title, lastMessageAt: nowIso, messageCount: (exists.messageCount || 0) + 2 }
-            : { id: data.conversationId, title: data.conversationTitle || content.slice(0, 24), pinned: false, messageCount: 2, lastMessageAt: nowIso }
-          const rest = prev.filter((c) => c.id !== data.conversationId)
-          return [updatedItem, ...rest].sort((a, b) => (Number(b.pinned) - Number(a.pinned)) || (new Date(b.lastMessageAt || 0).getTime() - new Date(a.lastMessageAt || 0).getTime()))
-        })
-      }
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: data?.assistantMessageId || `a-${Date.now()}`,
-          role: 'assistant',
-          content: String(data?.reply || '暂无可展示的结果'),
-          toolsUsed: Array.isArray(data?.toolsUsed) ? data.toolsUsed : [],
-          archiveCards: Array.isArray(data?.archiveCards) ? data.archiveCards : [],
-          generatedFiles: Array.isArray(data?.generatedFiles) ? data.generatedFiles : [],
-          actionProposals: Array.isArray(data?.actionProposals) ? data.actionProposals : [],
+        onEvent: (eventName, data) => {
+          if (!isCurrentGen()) return
+          if (eventName === 'meta') {
+            if (typeof data?.remainingToday === 'number') onRemainingChange?.(data.remainingToday)
+            if (data?.conversationId) {
+              syncConversationMeta(data.conversationId, data.conversationTitle || '', 2)
+            }
+            return
+          }
+          if (eventName === 'status') {
+            patchAssistantMsg((m) => ({
+              ...m,
+              streaming: true,
+              statusStage: data?.stage || 'thinking',
+              statusText: String(data?.label || '正在处理…'),
+            }))
+            return
+          }
+          if (eventName === 'reset_draft') {
+            // 工具轮次过渡文案被撤回：仅清空草稿正文，保留进度态。
+            patchAssistantMsg((m) => ({
+              ...m,
+              content: '',
+              streaming: true,
+              statusStage: 'thinking',
+              statusText: '正在调用工具查询…',
+            }))
+            return
+          }
+          if (eventName === 'delta') {
+            const chunk = typeof data?.text === 'string' ? data.text : ''
+            if (!chunk) return
+            patchAssistantMsg((m) => ({
+              ...m,
+              content: `${m.content || ''}${chunk}`,
+              streaming: true,
+              statusStage: 'writing',
+              statusText: '正在生成回答…',
+            }))
+            return
+          }
+          if (eventName === 'side_channel') {
+            patchAssistantMsg((m) => ({
+              ...m,
+              toolsUsed: Array.isArray(data?.toolsUsed) ? data.toolsUsed : m.toolsUsed,
+              archiveCards: Array.isArray(data?.archiveCards) ? data.archiveCards : m.archiveCards,
+              generatedFiles: Array.isArray(data?.generatedFiles) ? data.generatedFiles : m.generatedFiles,
+              actionProposals: Array.isArray(data?.actionProposals) ? data.actionProposals : m.actionProposals,
+            }))
+            return
+          }
+          if (eventName === 'done') {
+            gotDone = true
+            if (typeof data?.remainingToday === 'number') onRemainingChange?.(data.remainingToday)
+            const finalId = data?.assistantMessageId || currentMsgId
+            setMessages((prev) => prev.map((m) => (m.id === currentMsgId
+              ? {
+                  ...m,
+                  id: finalId,
+                  content: String(data?.reply || m.content || '暂无可展示的结果'),
+                  toolsUsed: Array.isArray(data?.toolsUsed) ? data.toolsUsed : m.toolsUsed,
+                  streaming: false,
+                  statusStage: '',
+                  statusText: '',
+                  status: 'COMPLETE',
+                }
+              : m)))
+            currentMsgId = finalId
+            return
+          }
+          if (eventName === 'error') {
+            streamErrorMessage = String(data?.message || 'AI 助手请求失败，请稍后重试')
+            setMessages((prev) => prev.flatMap((m) => {
+              if (m.id !== currentMsgId) return [m]
+              const hasPayload = Boolean(String(m.content || '').trim())
+                || (Array.isArray(m.archiveCards) && m.archiveCards.length > 0)
+                || (Array.isArray(m.generatedFiles) && m.generatedFiles.length > 0)
+                || (Array.isArray(m.actionProposals) && m.actionProposals.length > 0)
+              if (!hasPayload) return []
+              return [{ ...m, streaming: false, statusStage: '', statusText: '', status: 'ABORTED' }]
+            }))
+          }
         },
-      ])
+        onFallbackResult: (data) => {
+          if (!isCurrentGen()) return
+          gotDone = true
+          if (typeof data?.remainingToday === 'number') onRemainingChange?.(data.remainingToday)
+          if (data?.conversationId) {
+            syncConversationMeta(data.conversationId, data.conversationTitle || '', 2)
+          }
+          const finalId = data?.assistantMessageId || currentMsgId
+          setMessages((prev) => prev.map((m) => (m.id === currentMsgId
+            ? {
+                ...m,
+                id: finalId,
+                content: String(data?.reply || '暂无可展示的结果'),
+                toolsUsed: Array.isArray(data?.toolsUsed) ? data.toolsUsed : [],
+                archiveCards: Array.isArray(data?.archiveCards) ? data.archiveCards : [],
+                generatedFiles: Array.isArray(data?.generatedFiles) ? data.generatedFiles : [],
+                actionProposals: Array.isArray(data?.actionProposals) ? data.actionProposals : [],
+                streaming: false,
+                statusStage: '',
+                statusText: '',
+                status: 'COMPLETE',
+              }
+            : m)))
+          currentMsgId = finalId
+        },
+      })
+
+      if (!isCurrentGen()) return
+      if (streamErrorMessage) {
+        setError(streamErrorMessage)
+      } else if (!gotDone) {
+        setMessages((prev) => prev.flatMap((m) => {
+          if (m.id !== currentMsgId) return [m]
+          const hasPayload = Boolean(String(m.content || '').trim())
+            || (Array.isArray(m.archiveCards) && m.archiveCards.length > 0)
+            || (Array.isArray(m.generatedFiles) && m.generatedFiles.length > 0)
+            || (Array.isArray(m.actionProposals) && m.actionProposals.length > 0)
+          if (!hasPayload) return []
+          return [{ ...m, streaming: false, statusStage: '', statusText: '', status: 'ABORTED' }]
+        }))
+        setError('连接提前中断，请稍后重试')
+      }
     } catch (err) {
+      if (!isCurrentGen()) return
+      setMessages((prev) => prev.flatMap((m) => {
+        if (m.id !== currentMsgId) return [m]
+        const hasPayload = Boolean(String(m.content || '').trim())
+          || (Array.isArray(m.archiveCards) && m.archiveCards.length > 0)
+          || (Array.isArray(m.generatedFiles) && m.generatedFiles.length > 0)
+          || (Array.isArray(m.actionProposals) && m.actionProposals.length > 0)
+        if (!hasPayload) return []
+        return [{ ...m, streaming: false, statusStage: '', statusText: '', status: 'ABORTED' }]
+      }))
       if (err?.name === 'AbortError') {
-        setError('已停止或请求超时，请重试')
+        setError('已停止或请求超时，已生成的内容已保留')
       } else {
         setError(err?.message || 'AI 助手请求失败，请稍后重试')
       }
     } finally {
       window.clearTimeout(timeoutId)
-      if (abortRef.current === controller) abortRef.current = null
-      setLoading(false)
+      if (isCurrentGen()) {
+        if (abortRef.current === controller) abortRef.current = null
+        setLoading(false)
+      }
     }
   }
 
   const handleClose = () => {
-    abortInFlight()
+    invalidateAndAbortInFlight()
     setHistoryOpen(false)
     onClose?.()
   }
 
   // 懒创建：新建对话仅置空 activeConversationId，不调 POST 创建空壳记录
   const handleNewConversation = () => {
-    abortInFlight()
+    invalidateAndAbortInFlight()
+    setMessagesLoading(false)
     setActiveConversationId(null)
     setActiveConversationTitle('')
     setMessages([])
@@ -2065,7 +2235,25 @@ export default function AiAssistantDrawer({
                       ))}
                     </div>
                   )}
-                  {msg.role === 'assistant' ? renderAssistantContent(msg.content) : msg.content}
+                  {msg.role === 'assistant' && msg.streaming && msg.statusText && (
+                    <div
+                      data-testid="ai-stream-status"
+                      data-stage={msg.statusStage || 'thinking'}
+                      className={`${msg.content ? 'mb-1.5 ' : ''}inline-flex items-center gap-1.5 rounded-full bg-budu-50/90 px-2.5 py-0.5 text-[11px] font-medium text-budu-700`}
+                    >
+                      <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-budu-500" />
+                      <span>{msg.statusText}</span>
+                    </div>
+                  )}
+                  {msg.role === 'assistant'
+                    ? (msg.content ? renderAssistantContent(msg.content) : null)
+                    : msg.content}
+                  {msg.role === 'assistant' && msg.streaming && msg.content && (
+                    <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse rounded-sm bg-budu-400 align-middle" aria-hidden="true" />
+                  )}
+                  {msg.role === 'assistant' && !msg.streaming && msg.status === 'ABORTED' && (
+                    <p className="mt-1.5 text-[10.5px] font-medium text-ink-tertiary">（已停止生成）</p>
+                  )}
                 </div>
                 {msg.role === 'assistant' && Array.isArray(msg.archiveCards) && msg.archiveCards.length > 0 && (
                   <div className="mt-2 flex w-[92%] max-w-full flex-col gap-2">
@@ -2110,7 +2298,7 @@ export default function AiAssistantDrawer({
             </>
           )}
 
-          {loading && (
+          {loading && !messages.some((m) => m.streaming) && (
             <div className="flex items-start">
               <div className="inline-flex items-center gap-2 rounded-2xl border border-slate-200/80 bg-slate-50/80 px-3.5 py-2.5 text-xs text-ink-secondary">
                 <span className="h-2 w-2 animate-pulse rounded-full bg-budu-500" />

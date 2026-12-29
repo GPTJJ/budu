@@ -22,7 +22,35 @@ const DEFAULT_VISION_MODEL = 'deepseek-flash'
 const DEFAULT_DAILY_LIMIT = 30
 const DEFAULT_SINGLE_TIMEOUT_MS = 20000
 const DEFAULT_TOTAL_TIMEOUT_MS = 48000
+const DEFAULT_STREAM_SINGLE_TIMEOUT_MS = 35000
+const DEFAULT_STREAM_TOTAL_TIMEOUT_MS = 90000
+const DEFAULT_SSE_HEARTBEAT_MS = 15000
+const STREAM_TAG_HOLDBACK_CHARS = 24
 const DEFAULT_MAX_TOKENS = 4096
+
+const TOOL_PROGRESS_META = Object.freeze({
+  get_sales_summary: { label: '门店营收汇总', verb: '正在查询' },
+  get_daily_inventory_status: { label: '每日盘点与糖果在途', verb: '正在查询' },
+  get_pending_approvals_and_alerts: { label: '待审批与库存预警', verb: '正在查询' },
+  get_top_selling_products: { label: '热销单品排行', verb: '正在查询' },
+  get_schedule_shifts: { label: '门店排班与值班', verb: '正在查询' },
+  get_staff_payroll_and_roi: { label: '员工薪酬与人效', verb: '正在查询' },
+  get_miniprogram_overview_and_orders: { label: '小程序成交与商品', verb: '正在查询' },
+  get_mp_coupons: { label: '小程序优惠券', verb: '正在查询' },
+  get_sweet_card_and_service_queue: { label: '甜意卡与邮寄开票', verb: '正在查询' },
+  get_archive_assets_summary: { label: 'budu 档案馆摘要', verb: '正在查询' },
+  get_store_transfers: { label: '门店调拨记录', verb: '正在查询' },
+  generate_export_file: { label: '导出文件', verb: '正在生成' },
+  propose_daily_inventory_count: { label: '盘点确认卡', verb: '正在生成' },
+  propose_daily_cash_count: { label: '现金盘点确认卡', verb: '正在生成' },
+})
+
+function formatToolProgressLabel(toolName, stage = 'tool_start') {
+  const meta = TOOL_PROGRESS_META[toolName]
+  const name = meta?.label || toolName || '业务数据'
+  if (stage === 'tool_done') return `已完成：${name}`
+  return `${meta?.verb || '正在查询'}${name}…`
+}
 const ASR_TIMEOUT_MS = 20000
 const MAX_AUDIO_BYTES = 8 * 1024 * 1024
 const MAX_CHAT_IMAGES = 2
@@ -57,6 +85,8 @@ export function readAiAssistantConfig(env = process.env) {
   const dailyLimit = parsePositiveInt(env.AI_ASSISTANT_DAILY_LIMIT, DEFAULT_DAILY_LIMIT, 1, 500)
   const singleTimeoutMs = parsePositiveInt(env.AI_ASSISTANT_SINGLE_TIMEOUT_MS, DEFAULT_SINGLE_TIMEOUT_MS, 1000, 50000)
   const totalTimeoutMs = parsePositiveInt(env.AI_ASSISTANT_TOTAL_TIMEOUT_MS, DEFAULT_TOTAL_TIMEOUT_MS, 2000, 55000)
+  const streamSingleTimeoutMs = parsePositiveInt(env.AI_ASSISTANT_STREAM_SINGLE_TIMEOUT_MS, DEFAULT_STREAM_SINGLE_TIMEOUT_MS, 1000, 90000)
+  const streamTotalTimeoutMs = parsePositiveInt(env.AI_ASSISTANT_STREAM_TOTAL_TIMEOUT_MS, DEFAULT_STREAM_TOTAL_TIMEOUT_MS, 2000, 115000)
   const maxTokens = parsePositiveInt(env.DEEPSEEK_MAX_TOKENS, DEFAULT_MAX_TOKENS, 512, 8192)
   return {
     apiKey,
@@ -69,6 +99,8 @@ export function readAiAssistantConfig(env = process.env) {
     dailyLimit,
     singleTimeoutMs,
     totalTimeoutMs,
+    streamSingleTimeoutMs,
+    streamTotalTimeoutMs,
     maxTokens,
   }
 }
@@ -86,6 +118,194 @@ export function stripLeakedDsmlTags(rawText) {
 }
 
 export const stripLeakedInternalTags = stripLeakedDsmlTags
+
+const INTERNAL_CONTEXT_OPEN = '<internal_tool_context>'
+const INTERNAL_CONTEXT_CLOSE = '</internal_tool_context>'
+const DSML_OPEN_PREFIX_RE = /^<\s*(?:[|｜]\s*)+DSML\s*(?:[|｜]\s*)+/i
+const DSML_OPEN_TAG_FULL_RE = /^<\s*(?:[|｜]\s*)+DSML\s*(?:[|｜]\s*)+[^>]*>/i
+const DSML_CLOSE_PREFIX_RE = /^<\s*\/\s*(?:[|｜]\s*)+DSML\s*(?:[|｜]\s*)+/i
+const DSML_CLOSE_TAG_FULL_RE = /^<\s*\/\s*(?:[|｜]\s*)+DSML\s*(?:[|｜]\s*)+[^>]*>/i
+const DSML_ANY_TAG_RE = /<\s*(\/?)\s*(?:[|｜]\s*)+DSML\s*(?:[|｜]\s*)+[^>]*>/i
+const DSML_PARTIAL_PREFIX_RE = /^<\s*(?:\/?\s*(?:[|｜]\s*)*(?:D(?:S(?:M(?:L(?:\s*(?:[|｜]\s*)*)?)?)?)?)?)?$/i
+
+function isPossibleInternalTagPrefix(rawTail) {
+  const s = String(rawTail || '')
+  if (!s || s[0] !== '<') return false
+  const lower = s.toLowerCase()
+  if (INTERNAL_CONTEXT_OPEN.startsWith(lower) || INTERNAL_CONTEXT_CLOSE.startsWith(lower)) return true
+  if (DSML_PARTIAL_PREFIX_RE.test(s)) return true
+  return false
+}
+
+/**
+ * 流式内部标签尾缓冲过滤器（默认 24 字符 holdback）：
+ * - 普通文本零延迟透传（遇到首个 `<` 前立即 emit）。
+ * - 同时拦截跨 chunk 拆分的 `<｜DSML｜...>`（支持嵌套深度计数与孤立闭合标签剥离）与 `<internal_tool_context>...</internal_tool_context>`（含未闭合截断残留），防止标签闪屏泄露。
+ */
+export function createStreamTagFilter({ holdbackChars = STREAM_TAG_HOLDBACK_CHARS } = {}) {
+  let pending = ''
+  let suppressMode = null // null | 'internal_tool_context' | 'dsml' | 'dsml_tag_head'
+  let dsmlDepth = 0
+  let pendingHeadKind = null // null | 'open' | 'close'
+  let headTailChar = ''
+
+  return {
+    push(chunk) {
+      if (chunk) pending += String(chunk)
+      let out = ''
+      while (pending.length > 0) {
+        if (suppressMode === 'internal_tool_context') {
+          const closeIdx = pending.toLowerCase().indexOf(INTERNAL_CONTEXT_CLOSE)
+          if (closeIdx >= 0) {
+            pending = pending.slice(closeIdx + INTERNAL_CONTEXT_CLOSE.length)
+            suppressMode = null
+            continue
+          }
+          const keepLen = Math.max(holdbackChars, INTERNAL_CONTEXT_CLOSE.length)
+          if (pending.length > keepLen) pending = pending.slice(-keepLen)
+          break
+        }
+        if (suppressMode === 'dsml_tag_head') {
+          const gtIdx = pending.indexOf('>')
+          if (gtIdx < 0) {
+            const trimmed = pending.trimEnd()
+            if (trimmed) headTailChar = trimmed[trimmed.length - 1]
+            pending = ''
+            break
+          }
+          const beforeGt = pending.slice(0, gtIdx).trimEnd()
+          const lastNonWs = beforeGt ? beforeGt[beforeGt.length - 1] : headTailChar
+          pending = pending.slice(gtIdx + 1)
+          headTailChar = ''
+          if (pendingHeadKind === 'open' && lastNonWs !== '/') {
+            dsmlDepth += 1
+          } else if (pendingHeadKind === 'close') {
+            dsmlDepth = Math.max(0, dsmlDepth - 1)
+          }
+          pendingHeadKind = null
+          suppressMode = dsmlDepth > 0 ? 'dsml' : null
+          continue
+        }
+        if (suppressMode === 'dsml') {
+          const match = DSML_ANY_TAG_RE.exec(pending)
+          if (match) {
+            pending = pending.slice(match.index + match[0].length)
+            if (match[1] === '/') {
+              dsmlDepth = Math.max(0, dsmlDepth - 1)
+            } else if (!/\/\s*>$/.test(match[0])) {
+              dsmlDepth += 1
+            }
+            if (dsmlDepth === 0) {
+              suppressMode = null
+            }
+            continue
+          }
+          const lastLt = pending.lastIndexOf('<')
+          if (lastLt < 0) {
+            pending = ''
+            break
+          }
+          const tail = pending.slice(lastLt)
+          if (DSML_OPEN_PREFIX_RE.test(tail)) {
+            suppressMode = 'dsml_tag_head'
+            pendingHeadKind = 'open'
+            const trimmed = tail.trimEnd()
+            headTailChar = trimmed ? trimmed[trimmed.length - 1] : ''
+            pending = ''
+            break
+          }
+          if (DSML_CLOSE_PREFIX_RE.test(tail)) {
+            suppressMode = 'dsml_tag_head'
+            pendingHeadKind = 'close'
+            headTailChar = ''
+            pending = ''
+            break
+          }
+          const keepLen = Math.max(32, holdbackChars)
+          if (tail.length < keepLen && DSML_PARTIAL_PREFIX_RE.test(tail)) {
+            pending = tail
+            break
+          }
+          pending = ''
+          break
+        }
+
+        const ltIdx = pending.indexOf('<')
+        if (ltIdx < 0) {
+          out += pending
+          pending = ''
+          break
+        }
+        if (ltIdx > 0) {
+          out += pending.slice(0, ltIdx)
+          pending = pending.slice(ltIdx)
+        }
+
+        const lowerTail = pending.toLowerCase()
+        if (lowerTail.startsWith(INTERNAL_CONTEXT_OPEN)) {
+          pending = pending.slice(INTERNAL_CONTEXT_OPEN.length)
+          suppressMode = 'internal_tool_context'
+          continue
+        }
+        if (lowerTail.startsWith(INTERNAL_CONTEXT_CLOSE)) {
+          pending = pending.slice(INTERNAL_CONTEXT_CLOSE.length)
+          continue
+        }
+        const openMatch = DSML_OPEN_TAG_FULL_RE.exec(pending)
+        if (openMatch) {
+          pending = pending.slice(openMatch[0].length)
+          if (!/\/\s*>$/.test(openMatch[0])) {
+            dsmlDepth = 1
+            suppressMode = 'dsml'
+          }
+          continue
+        }
+        const closeMatch = DSML_CLOSE_TAG_FULL_RE.exec(pending)
+        if (closeMatch) {
+          pending = pending.slice(closeMatch[0].length)
+          continue
+        }
+        if (DSML_OPEN_PREFIX_RE.test(pending)) {
+          suppressMode = 'dsml_tag_head'
+          pendingHeadKind = 'open'
+          const trimmed = pending.trimEnd()
+          headTailChar = trimmed ? trimmed[trimmed.length - 1] : ''
+          pending = ''
+          break
+        }
+        if (DSML_CLOSE_PREFIX_RE.test(pending)) {
+          suppressMode = 'dsml_tag_head'
+          pendingHeadKind = 'close'
+          headTailChar = ''
+          pending = ''
+          break
+        }
+        if (pending.length < holdbackChars && isPossibleInternalTagPrefix(pending)) {
+          break
+        }
+        // 已确认非内部标签（如 `< 100`），立即放出 `<`
+        out += '<'
+        pending = pending.slice(1)
+      }
+      return out
+    },
+
+    flush() {
+      if (suppressMode) {
+        pending = ''
+        suppressMode = null
+        dsmlDepth = 0
+        pendingHeadKind = null
+        headTailChar = ''
+        return ''
+      }
+      const rest = pending
+      pending = ''
+      if (!rest) return ''
+      return stripLeakedDsmlTags(rest)
+    },
+  }
+}
 
 export function sanitizeChatImages(rawImages) {
   if (rawImages === undefined || rawImages === null) return { images: [] }
@@ -266,6 +486,209 @@ async function callDeepSeek({
   }
 }
 
+function mapUpstreamStreamError(err, { controller, externalSignal }) {
+  if (externalSignal?.aborted) {
+    const abortErr = new Error('客户端已断开')
+    abortErr.name = 'AbortError'
+    abortErr.clientAborted = true
+    return abortErr
+  }
+  if (err?.name === 'AbortError' || controller.signal.aborted) {
+    const timeoutErr = new Error('AI 分析超时，请缩小查询范围后重试')
+    timeoutErr.status = 504
+    return timeoutErr
+  }
+  if (err?.upstreamStatus === 429) {
+    const rateErr = new Error('AI 服务当前繁忙，请稍后再试')
+    rateErr.status = 429
+    return rateErr
+  }
+  const badGw = new Error('AI 服务暂时不可用，请稍后重试')
+  badGw.status = 502
+  return badGw
+}
+
+/**
+ * DeepSeek SSE 流式请求封装：
+ * - 显式启用 `stream: true` 与 `stream_options: { include_usage: true }`，从 `choices: []` 末帧读取 usage。
+ * - 严格按 `delta.tool_calls[i].index` 聚合 id / type / function.name / function.arguments 分片。
+ * - 使用 UTF-8 流式 Decoder（`{ stream: true }`），兼容 Web ReadableStream 与 Node AsyncIterable。
+ */
+export async function callDeepSeekStream({
+  fetchImpl,
+  config,
+  messages,
+  tools,
+  toolChoice,
+  timeoutMs,
+  signal: externalSignal = null,
+  onContentDelta = null,
+  onToolCallDetected = null,
+}) {
+  const controller = new AbortController()
+  const onExternalAbort = () => controller.abort(externalSignal?.reason || createAbortError('客户端已断开'))
+  if (externalSignal) {
+    if (externalSignal.aborted) onExternalAbort()
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+  }
+  const timer = setTimeout(() => controller.abort(createAbortError()), timeoutMs)
+  try {
+    const body = {
+      model: config.model,
+      messages,
+      temperature: 0.2,
+      max_tokens: Number.isInteger(config.maxTokens) ? config.maxTokens : DEFAULT_MAX_TOKENS,
+      stream: true,
+      stream_options: { include_usage: true },
+    }
+    if (tools && tools.length > 0 && toolChoice !== 'none') {
+      body.tools = tools
+      body.tool_choice = toolChoice || 'auto'
+    } else if (toolChoice === 'none') {
+      body.tool_choice = 'none'
+    }
+    const res = await fetchImpl(`${config.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        Authorization: `Bearer ${config.apiKey}`,
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    })
+    if (!res.ok) {
+      res.body?.cancel?.().catch?.(() => {})
+      const upstreamErr = new Error('AI 上游请求失败')
+      upstreamErr.upstreamStatus = res.status
+      throw upstreamErr
+    }
+    if (!res.body) {
+      const badResp = new Error('AI 服务返回格式异常，请稍后重试')
+      badResp.status = 502
+      throw badResp
+    }
+
+    const decoder = new TextDecoder('utf-8')
+    let lineBuffer = ''
+    let fullContent = ''
+    let finishReason = ''
+    let promptTokens = 0
+    let completionTokens = 0
+    let sawToolCall = false
+    const toolCallsByIndex = new Map()
+
+    const handleLine = (rawLine) => {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+      if (!line || line.startsWith(':')) return false
+      if (!line.startsWith('data:')) return false
+      const payload = line.slice(5).trim()
+      if (!payload) return false
+      if (payload === '[DONE]') return true
+
+      let chunk
+      try {
+        chunk = JSON.parse(payload)
+      } catch {
+        return false
+      }
+      if (chunk?.usage && typeof chunk.usage === 'object') {
+        if (Number.isFinite(Number(chunk.usage.prompt_tokens))) promptTokens = Number(chunk.usage.prompt_tokens)
+        if (Number.isFinite(Number(chunk.usage.completion_tokens))) completionTokens = Number(chunk.usage.completion_tokens)
+      }
+      const choices = Array.isArray(chunk?.choices) ? chunk.choices : []
+      if (choices.length === 0) return false
+      const choice = choices[0]
+      if (choice?.finish_reason) finishReason = String(choice.finish_reason)
+      const delta = choice?.delta
+      if (!delta || typeof delta !== 'object') return false
+
+      if (typeof delta.content === 'string' && delta.content.length > 0) {
+        fullContent += delta.content
+        onContentDelta?.(delta.content)
+      }
+      if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
+        if (!sawToolCall) {
+          sawToolCall = true
+          onToolCallDetected?.()
+        }
+        for (const tc of delta.tool_calls) {
+          if (!tc || typeof tc !== 'object') continue
+          const idx = Number.isInteger(tc.index) ? tc.index : 0
+          let entry = toolCallsByIndex.get(idx)
+          if (!entry) {
+            entry = { id: '', type: 'function', function: { name: '', arguments: '' } }
+            toolCallsByIndex.set(idx, entry)
+          }
+          if (tc.id) entry.id = String(tc.id)
+          if (tc.type) entry.type = String(tc.type)
+          if (tc.function && typeof tc.function === 'object') {
+            if (typeof tc.function.name === 'string') entry.function.name += tc.function.name
+            if (typeof tc.function.arguments === 'string') entry.function.arguments += tc.function.arguments
+          }
+        }
+      }
+      return false
+    }
+
+    const processText = (text) => {
+      lineBuffer += text
+      let nlIdx
+      let done = false
+      while ((nlIdx = lineBuffer.indexOf('\n')) >= 0) {
+        const line = lineBuffer.slice(0, nlIdx)
+        lineBuffer = lineBuffer.slice(nlIdx + 1)
+        if (handleLine(line)) {
+          done = true
+          break
+        }
+      }
+      return done
+    }
+
+    if (typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader()
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          const chunkText = typeof value === 'string' ? value : decoder.decode(value, { stream: true })
+          if (processText(chunkText)) {
+            await reader.cancel().catch(() => {})
+            break
+          }
+        }
+      } finally {
+        reader.releaseLock?.()
+      }
+    } else if (res.body && typeof res.body[Symbol.asyncIterator] === 'function') {
+      for await (const chunk of res.body) {
+        const chunkText = typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true })
+        if (processText(chunkText)) break
+      }
+    }
+    const tailText = decoder.decode()
+    if (tailText) processText(tailText)
+    if (lineBuffer.trim()) handleLine(lineBuffer)
+
+    const toolCalls = [...toolCallsByIndex.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, entry]) => entry)
+
+    return {
+      content: fullContent,
+      tool_calls: toolCalls,
+      usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens },
+      finishReason,
+    }
+  } catch (err) {
+    throw mapUpstreamStreamError(err, { controller, externalSignal })
+  } finally {
+    clearTimeout(timer)
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort)
+  }
+}
+
 export function createAiAssistantRouter({
   env = process.env,
   getConfig = () => readAiAssistantConfig(env),
@@ -276,6 +699,7 @@ export function createAiAssistantRouter({
   actionStore = null,
   actionExecutors = null,
   conversationStore = null,
+  heartbeatMs = DEFAULT_SSE_HEARTBEAT_MS,
   getShanghaiNow = defaultGetShanghaiNow,
   emitAudit = defaultEmitAudit,
   nowMs = () => Date.now(),
@@ -554,6 +978,569 @@ export function createAiAssistantRouter({
     res.setHeader('X-Content-Type-Options', 'nosniff')
     res.setHeader('Cache-Control', 'private, no-store')
     return res.send(entry.buffer)
+  })
+
+  router.post('/ai/chat/stream', async (req, res) => {
+    const startedAt = nowMs()
+    const requestId = crypto.randomUUID().slice(0, 8)
+    const config = getConfig()
+    const toolNames = []
+    let toolRounds = 0
+    let promptTokens = 0
+    let completionTokens = 0
+    let imageCount = 0
+    let fileCount = 0
+    let fileExts = []
+
+    if (!canUseAiAssistant(req.user, { allowBoundManager: config.allowBoundManager })) {
+      writeAudit({ requestId, user: req.user, model: '', toolNames, toolRounds, status: 'forbidden', startedAt, imageCount, fileCount, fileExts })
+      return res.status(403).json({ error: '暂未开通柚白使用权限' })
+    }
+    if (!config.enabled || !config.configured) {
+      writeAudit({ requestId, user: req.user, model: config.model, toolNames, toolRounds, status: 'disabled', startedAt, imageCount, fileCount, fileExts })
+      return res.status(503).json({ error: 'AI 助手尚未启用或未完成服务端配置' })
+    }
+
+    const sanitizedImages = sanitizeChatImages(req.body?.images)
+    if (sanitizedImages.error) {
+      writeAudit({ requestId, user: req.user, model: config.model, toolNames, toolRounds, status: 'invalid_input', startedAt, imageCount, fileCount, fileExts })
+      return res.status(400).json({ error: sanitizedImages.error })
+    }
+    const images = sanitizedImages.images
+    imageCount = images.length
+
+    const parsedFiles = sanitizeAndParseChatFiles(req.body?.files)
+    if (parsedFiles.error) {
+      writeAudit({ requestId, user: req.user, model: config.model, toolNames, toolRounds, status: 'invalid_input', startedAt, imageCount, fileCount, fileExts })
+      return res.status(400).json({ error: parsedFiles.error })
+    }
+    const files = parsedFiles.files
+    fileCount = files.length
+    fileExts = files.map((f) => f.ext)
+
+    const activeModel = imageCount > 0 ? config.visionModel : config.model
+    const activeConfig = activeModel === config.model ? config : { ...config, model: activeModel }
+    const requestedConversationId = req.body?.conversationId ? String(req.body.conversationId).trim() : ''
+    const persistenceEnabled = typeof activeConversationStore?.isAvailable === 'function'
+      ? activeConversationStore.isAvailable()
+      : false
+    if (!persistenceEnabled && requestedConversationId) {
+      return res.status(503).json({ error: '数据库未配置，暂无法加载或保存历史对话' })
+    }
+
+    const rawMessagesInput = typeof req.body?.message === 'string'
+      ? [{ role: 'user', content: req.body.message }]
+      : req.body?.messages
+    const sanitized = sanitizeChatMessages(rawMessagesInput, { hasImages: imageCount > 0, hasFiles: fileCount > 0 })
+    if (sanitized.error) {
+      writeAudit({ requestId, user: req.user, model: activeModel, toolNames, toolRounds, status: 'invalid_input', startedAt, imageCount, fileCount, fileExts })
+      return res.status(400).json({ error: sanitized.error })
+    }
+
+    const userId = String(req.user.id || req.user.username || '')
+    const todayStr = getShanghaiNow().dateStr
+    if (inFlightUsers.has(userId)) {
+      writeAudit({ requestId, user: req.user, model: activeModel, toolNames, toolRounds, status: 'concurrent_limit', startedAt, imageCount, fileCount, fileExts })
+      return res.status(429).json({ error: '上一条提问仍在处理中，请稍候' })
+    }
+
+    let existingConversation = null
+    if (persistenceEnabled && requestedConversationId) {
+      existingConversation = await activeConversationStore.getConversation(requestedConversationId, userId)
+      if (!existingConversation) {
+        return res.status(404).json({ error: '会话不存在或无权访问', code: 'CONVERSATION_NOT_FOUND' })
+      }
+    }
+
+    const usedBefore = getUsedToday(userId, todayStr)
+    if (usedBefore >= config.dailyLimit) {
+      res.setHeader('X-RateLimit-Limit', String(config.dailyLimit))
+      res.setHeader('X-RateLimit-Remaining', '0')
+      writeAudit({ requestId, user: req.user, model: activeModel, toolNames, toolRounds, status: 'rate_limited', startedAt, imageCount, fileCount, fileExts })
+      return res.status(429).json({ error: '今日 AI 提问次数已达上限，请明天再试' })
+    }
+
+    const usedAfter = incrementUsedToday(userId, todayStr)
+    const remainingToday = Math.max(0, config.dailyLimit - usedAfter)
+
+    inFlightUsers.add(userId)
+    let activeConversationId = existingConversation?.id || ''
+    let activeConversationTitle = existingConversation?.title || ''
+    let userMessageId = ''
+    const assistantMessageId = persistenceEnabled ? `msg_${crypto.randomUUID()}` : ''
+    const sideChannel = {
+      archiveCards: [],
+      generatedFiles: [],
+      actionProposals: [],
+      exportDatasets: new Map(),
+      toolExecutions: [],
+      conversationId: activeConversationId || null,
+      messageId: assistantMessageId || null,
+    }
+
+    let clientAborted = false
+    const streamAbortController = new AbortController()
+    let heartbeatTimer = null
+    let latestDraftText = ''
+    let headersSent = false
+    let assistantMessagePersisted = false
+
+    const onResClose = () => {
+      // Express 5 / Node 22：严禁使用 req.on('close')（POST body 读完即触发）；仅以 res.on('close') && !res.writableEnded 判中断。
+      if (!res.writableEnded) {
+        clientAborted = true
+        streamAbortController.abort(createAbortError('客户端已断开'))
+      }
+    }
+
+    const safeWriteSse = (chunk) => {
+      if (clientAborted || res.writableEnded || res.destroyed) return false
+      try {
+        res.write(chunk)
+        return true
+      } catch {
+        clientAborted = true
+        streamAbortController.abort(createAbortError('客户端已断开'))
+        try {
+          if (!res.writableEnded && !res.destroyed) res.destroy?.()
+        } catch {
+          /* 连接已销毁 */
+        }
+        return false
+      }
+    }
+
+    const sendEvent = (type, data) => {
+      safeWriteSse(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`)
+    }
+
+    try {
+      const latestUserContent = sanitized.messages[sanitized.messages.length - 1].content
+      const attachmentsMeta = (imageCount > 0 || fileCount > 0)
+        ? {
+            imageCount,
+            files: files.map((f) => ({ name: f.name, ext: f.ext, sizeBytes: Number(f.sizeBytes) || 0 })),
+          }
+        : null
+
+      let modelHistoryMessages = sanitized.messages
+      if (persistenceEnabled) {
+        if (existingConversation) {
+          const recentRows = await activeConversationStore.listRecentMessagesForContext(existingConversation.id, userId, { limit: 24 })
+          const pairedHistory = buildModelHistoryFromDbMessages(recentRows)
+          modelHistoryMessages = [...pairedHistory, { role: 'user', content: latestUserContent }]
+          const savedUser = await activeConversationStore.appendMessage({
+            conversationId: existingConversation.id,
+            userId,
+            role: 'user',
+            content: latestUserContent,
+            attachmentsJson: attachmentsMeta,
+          })
+          userMessageId = savedUser.message.id
+          activeConversationId = savedUser.conversation.id
+          activeConversationTitle = savedUser.conversation.title
+        } else {
+          const created = await activeConversationStore.createConversationWithUserMessage({
+            userId,
+            content: latestUserContent,
+            attachmentsJson: attachmentsMeta,
+          })
+          userMessageId = created.message.id
+          activeConversationId = created.conversation.id
+          activeConversationTitle = created.conversation.title
+          modelHistoryMessages = [{ role: 'user', content: latestUserContent }]
+        }
+        sideChannel.conversationId = activeConversationId
+        sideChannel.messageId = assistantMessageId
+      }
+
+      res.status(200)
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
+      res.setHeader('Cache-Control', 'no-cache, no-transform')
+      res.setHeader('Connection', 'keep-alive')
+      res.setHeader('X-Accel-Buffering', 'no')
+      res.setHeader('X-RateLimit-Limit', String(config.dailyLimit))
+      res.setHeader('X-RateLimit-Remaining', String(remainingToday))
+      res.flushHeaders?.()
+      headersSent = true
+      res.on('close', onResClose)
+
+      const safeHeartbeatMs = Math.max(20, Number(heartbeatMs) || DEFAULT_SSE_HEARTBEAT_MS)
+      heartbeatTimer = setInterval(() => {
+        safeWriteSse(': ping\n\n')
+      }, safeHeartbeatMs)
+      heartbeatTimer.unref?.()
+
+      sendEvent('meta', {
+        requestId,
+        conversationId: activeConversationId || null,
+        conversationTitle: activeConversationTitle || '',
+        userMessageId: userMessageId || null,
+        model: activeModel,
+        remainingToday,
+      })
+
+      const streamSingleTimeoutMs = Number.isInteger(config.streamSingleTimeoutMs)
+        ? config.streamSingleTimeoutMs
+        : DEFAULT_STREAM_SINGLE_TIMEOUT_MS
+      const streamTotalTimeoutMs = Number.isInteger(config.streamTotalTimeoutMs)
+        ? config.streamTotalTimeoutMs
+        : DEFAULT_STREAM_TOTAL_TIMEOUT_MS
+      const deadline = nowMs() + streamTotalTimeoutMs
+
+      const outboundMessages = modelHistoryMessages.map((msg, idx) => {
+        if (idx === modelHistoryMessages.length - 1 && msg.role === 'user') {
+          const textWithFiles = parsedFiles.promptBlock
+            ? `${msg.content}\n\n${parsedFiles.promptBlock}`
+            : msg.content
+          if (imageCount > 0) {
+            return {
+              role: 'user',
+              content: [
+                { type: 'text', text: textWithFiles },
+                ...images.map((url) => ({ type: 'image_url', image_url: { url } })),
+              ],
+            }
+          }
+          return { role: 'user', content: textWithFiles }
+        }
+        return msg
+      })
+      const conversation = [
+        { role: 'system', content: buildSystemPrompt(req.user, todayStr) },
+        ...outboundMessages,
+      ]
+
+      let totalToolCalls = 0
+      let finalReply = ''
+
+      for (let round = 0; round <= MAX_TOOL_ROUNDS; round += 1) {
+        if (clientAborted) {
+          const abortErr = new Error('客户端已断开')
+          abortErr.name = 'AbortError'
+          abortErr.clientAborted = true
+          throw abortErr
+        }
+        const remainingMs = deadline - nowMs()
+        if (remainingMs < MIN_ROUND_BUDGET_MS) {
+          const timeoutErr = new Error('AI 分析超时，请缩小查询范围后重试')
+          timeoutErr.status = 504
+          throw timeoutErr
+        }
+        const canCallTools = round < MAX_TOOL_ROUNDS && totalToolCalls < MAX_TOTAL_TOOL_CALLS
+        sendEvent('status', {
+          stage: 'thinking',
+          label: round === 0 ? '正在理解问题…' : '正在整理分析结果…',
+          round,
+        })
+
+        const tagFilter = createStreamTagFilter()
+        let roundEmittedDelta = false
+        let roundResetSent = false
+        let roundDraftText = ''
+
+        const streamResult = await callDeepSeekStream({
+          fetchImpl,
+          config: activeConfig,
+          messages: conversation,
+          tools: canCallTools ? tools.definitions : [],
+          toolChoice: canCallTools ? 'auto' : 'none',
+          timeoutMs: Math.min(streamSingleTimeoutMs, remainingMs),
+          signal: streamAbortController.signal,
+          onContentDelta: (rawChunk) => {
+            if (clientAborted || roundResetSent) return
+            const safe = tagFilter.push(rawChunk)
+            if (!safe) return
+            if (!roundEmittedDelta) {
+              sendEvent('status', { stage: 'writing', label: '正在生成回答…', round })
+              roundEmittedDelta = true
+            }
+            roundDraftText += safe
+            latestDraftText = roundDraftText
+            sendEvent('delta', { text: safe })
+          },
+          onToolCallDetected: () => {
+            if (canCallTools && roundEmittedDelta && !roundResetSent) {
+              roundResetSent = true
+              roundDraftText = ''
+              latestDraftText = ''
+              sendEvent('reset_draft', { reason: 'tool_call_started' })
+            }
+          },
+        })
+
+        promptTokens += Number(streamResult?.usage?.prompt_tokens || 0)
+        completionTokens += Number(streamResult?.usage?.completion_tokens || 0)
+
+        const requestedCalls = Array.isArray(streamResult?.tool_calls) ? streamResult.tool_calls : []
+        if (requestedCalls.length === 0 || !canCallTools) {
+          const tail = tagFilter.flush()
+          if (tail && !clientAborted && !roundResetSent) {
+            if (!roundEmittedDelta) {
+              sendEvent('status', { stage: 'writing', label: '正在生成回答…', round })
+              roundEmittedDelta = true
+            }
+            roundDraftText += tail
+            latestDraftText = roundDraftText
+            sendEvent('delta', { text: tail })
+          }
+          finalReply = stripLeakedDsmlTags(roundDraftText || streamResult?.content || '')
+          break
+        }
+
+        // 本轮若因 tool_call 结束且未触发 reset_draft（例如极端场景仅留在 holdback 中），清理尾缓冲确保不泄露
+        tagFilter.flush()
+        const remainingCallSlots = MAX_TOTAL_TOOL_CALLS - totalToolCalls
+        const callsToRun = requestedCalls.slice(0, remainingCallSlots)
+        toolRounds += 1
+        conversation.push({
+          role: 'assistant',
+          content: streamResult.content || '',
+          tool_calls: callsToRun,
+        })
+
+        const toolResults = await Promise.all(callsToRun.map(async (call) => {
+          const name = String(call?.function?.name || '')
+          const rawArgs = call?.function?.arguments
+          toolNames.push(name)
+          sendEvent('status', {
+            stage: 'tool_start',
+            tool: name,
+            label: formatToolProgressLabel(name, 'tool_start'),
+            round,
+          })
+          const content = await tools.execute(name, rawArgs, req.user, sideChannel)
+          sendEvent('status', {
+            stage: 'tool_done',
+            tool: name,
+            label: formatToolProgressLabel(name, 'tool_done'),
+            round,
+          })
+          let parsedArgs = null
+          let parsedResult = null
+          try {
+            parsedArgs = typeof rawArgs === 'string' && rawArgs.trim() ? JSON.parse(rawArgs) : (rawArgs || null)
+          } catch {
+            parsedArgs = null
+          }
+          try {
+            parsedResult = typeof content === 'string' ? JSON.parse(content) : content
+          } catch {
+            parsedResult = null
+          }
+          sideChannel.toolExecutions.push({ tool: name, args: parsedArgs, result: parsedResult })
+          return {
+            role: 'tool',
+            tool_call_id: String(call?.id || ''),
+            content,
+          }
+        }))
+        totalToolCalls += callsToRun.length
+        conversation.push(...toolResults)
+      }
+
+      if (clientAborted) {
+        const abortErr = new Error('客户端已断开')
+        abortErr.name = 'AbortError'
+        abortErr.clientAborted = true
+        throw abortErr
+      }
+
+      const actionProposals = Array.isArray(sideChannel.actionProposals)
+        ? Array.from(
+            new Map(
+              sideChannel.actionProposals
+                .filter((p) => p && typeof p === 'object' && p.id)
+                .map((p) => [String(p.id), p]),
+            ).values(),
+          ).slice(0, 3)
+        : []
+
+      finalReply = stripLeakedDsmlTags(finalReply)
+      if (!finalReply) {
+        if (actionProposals.length > 0) {
+          finalReply = '已为你生成待确认录入卡，请核对无误后点击下方「确认录入」。'
+        } else if (sideChannel.generatedFiles.length > 0) {
+          finalReply = '已为你生成所需文件，请点击下方卡片预览或下载。'
+        } else {
+          finalReply = '已完成相关数据查询，但暂时未能生成总结，请尝试更具体地提问。'
+        }
+      }
+
+      const archiveCards = canUseAiAssetCenterTool(req.user)
+        ? Array.from(
+            new Map(
+              sideChannel.archiveCards
+                .filter((card) => card && typeof card === 'object' && card.id)
+                .map((card) => [String(card.id), card]),
+            ).values(),
+          ).slice(0, 6)
+        : []
+
+      const generatedFiles = Array.isArray(sideChannel.generatedFiles)
+        ? sideChannel.generatedFiles.slice(0, 3)
+        : []
+
+      const dedupToolsUsed = [...new Set(toolNames)]
+      if (persistenceEnabled && activeConversationId) {
+        await activeConversationStore.appendMessage({
+          conversationId: activeConversationId,
+          userId,
+          messageId: assistantMessageId,
+          role: 'assistant',
+          content: finalReply,
+          status: 'COMPLETE',
+          model: activeModel,
+          toolsUsed: dedupToolsUsed,
+          metaJson: {
+            archiveCards,
+            generatedFiles,
+            proposalIds: actionProposals.map((p) => p.id),
+          },
+          toolSummaryJson: buildToolSummaryForStorage(sideChannel.toolExecutions),
+          promptTokens,
+          completionTokens,
+        })
+        assistantMessagePersisted = true
+      }
+
+      if (archiveCards.length > 0 || generatedFiles.length > 0 || actionProposals.length > 0 || dedupToolsUsed.length > 0) {
+        sendEvent('side_channel', {
+          archiveCards,
+          generatedFiles,
+          actionProposals,
+          toolsUsed: dedupToolsUsed,
+        })
+      }
+
+      writeAudit({
+        requestId,
+        user: req.user,
+        model: activeModel,
+        toolNames,
+        toolRounds,
+        status: 'ok',
+        startedAt,
+        promptTokens,
+        completionTokens,
+        imageCount,
+        fileCount,
+        fileExts,
+        exportCount: generatedFiles.length,
+        exportFormats: generatedFiles.map((f) => f.format),
+        proposalCount: actionProposals.length,
+      })
+
+      sendEvent('done', {
+        assistantMessageId: assistantMessageId || null,
+        reply: finalReply,
+        toolsUsed: dedupToolsUsed,
+        remainingToday,
+        truncated: false,
+      })
+      if (!clientAborted && !res.writableEnded && !res.destroyed) {
+        try {
+          res.end()
+        } catch {
+          /* 连接已关闭 */
+        }
+      }
+    } catch (err) {
+      const partialReply = stripLeakedDsmlTags(latestDraftText)
+      const hasProposals = Array.isArray(sideChannel.actionProposals) && sideChannel.actionProposals.length > 0
+      let partialSaved = false
+
+      if (!assistantMessagePersisted && persistenceEnabled && activeConversationId && (partialReply.length > 0 || hasProposals)) {
+        try {
+          const orphanProposals = Array.from(
+            new Map(
+              sideChannel.actionProposals
+                .filter((p) => p && typeof p === 'object' && p.id)
+                .map((p) => [String(p.id), p]),
+            ).values(),
+          ).slice(0, 3)
+          const orphanArchiveCards = canUseAiAssetCenterTool(req.user)
+            ? Array.from(
+                new Map(
+                  sideChannel.archiveCards
+                    .filter((card) => card && typeof card === 'object' && card.id)
+                    .map((card) => [String(card.id), card]),
+                ).values(),
+              ).slice(0, 6)
+            : []
+          await activeConversationStore.appendMessage({
+            conversationId: activeConversationId,
+            userId,
+            messageId: assistantMessageId,
+            role: 'assistant',
+            content: partialReply || '本轮分析已中止，已生成的待确认提案卡保留在下方，请核对后操作。',
+            status: 'ABORTED',
+            model: activeModel,
+            toolsUsed: [...new Set(toolNames)],
+            metaJson: {
+              archiveCards: orphanArchiveCards,
+              generatedFiles: Array.isArray(sideChannel.generatedFiles) ? sideChannel.generatedFiles.slice(0, 3) : [],
+              proposalIds: orphanProposals.map((p) => p.id),
+            },
+            toolSummaryJson: buildToolSummaryForStorage(sideChannel.toolExecutions),
+            promptTokens,
+            completionTokens,
+          })
+          assistantMessagePersisted = true
+          partialSaved = true
+        } catch {
+          /* 中止兜底落库异常不得吞掉原响应 */
+        }
+      }
+
+      const isAbort = Boolean(clientAborted || err?.clientAborted)
+      const status = Number(err?.status) || (isAbort ? 499 : 502)
+      const code = isAbort
+        ? 'CLIENT_ABORTED'
+        : status === 504
+          ? 'TIMEOUT'
+          : status === 429
+            ? 'UPSTREAM_RATE_LIMITED'
+            : 'UPSTREAM_ERROR'
+      const safeMessage = status === 504
+        ? 'AI 分析超时，请缩小查询范围后重试'
+        : status === 429
+          ? 'AI 服务当前繁忙，请稍后再试'
+          : 'AI 服务暂时不可用，请稍后重试'
+
+      writeAudit({
+        requestId,
+        user: req.user,
+        model: activeModel,
+        toolNames,
+        toolRounds,
+        status: isAbort ? 'aborted' : (status === 504 ? 'timeout' : status === 429 ? 'upstream_rate_limited' : 'error'),
+        startedAt,
+        promptTokens,
+        completionTokens,
+        imageCount,
+        fileCount,
+        fileExts,
+      })
+
+      if (!headersSent && !res.writableEnded && !res.destroyed) {
+        return res.status(status === 499 ? 500 : status).json({ error: safeMessage, code })
+      }
+      if (!clientAborted && !res.writableEnded && !res.destroyed) {
+        sendEvent('error', { code, message: safeMessage, partialSaved })
+        if (!clientAborted && !res.writableEnded && !res.destroyed) {
+          try {
+            res.end()
+          } catch {
+            /* 连接已关闭 */
+          }
+        }
+      }
+    } finally {
+      if (heartbeatTimer) clearInterval(heartbeatTimer)
+      res.off('close', onResClose)
+      inFlightUsers.delete(userId)
+    }
   })
 
   router.post('/ai/chat', async (req, res) => {
