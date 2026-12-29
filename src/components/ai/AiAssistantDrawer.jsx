@@ -42,6 +42,7 @@ import { compressImageToDataUrl, createWavRecorder, isAudioRecordingSupported } 
 import { downloadFile } from '../../utils/downloadFile'
 import { usePrivacyMode } from '../../visibility'
 import AiActionProposalCard from './AiActionProposalCard'
+import AiBriefingCard from './AiBriefingCard'
 import AiChartCard from './AiChartCard'
 
 const CLIENT_TIMEOUT_MS = 105000
@@ -1039,7 +1040,13 @@ export default function AiAssistantDrawer({
   const [recording, setRecording] = useState(false)
   const [recordingSeconds, setRecordingSeconds] = useState(0)
   const [transcribing, setTranscribing] = useState(false)
+  const [briefingMode, setBriefingMode] = useState('t1')
+  const [briefing, setBriefing] = useState(null)
+  const [briefingLoading, setBriefingLoading] = useState(false)
+  const [briefingError, setBriefingError] = useState('')
   const abortRef = useRef(null)
+  const briefingAbortRef = useRef(null)
+  const briefingReqIdRef = useRef(0)
   const requestGenRef = useRef(0)
   const transcribeAbortRef = useRef(null)
   const recorderRef = useRef(null)
@@ -1180,9 +1187,61 @@ export default function AiAssistantDrawer({
     el.style.height = `${Math.min(Math.max(el.scrollHeight, 40), 112)}px`
   }, [input])
 
+  const cancelBriefingRequest = () => {
+    briefingReqIdRef.current += 1
+    if (briefingAbortRef.current) {
+      briefingAbortRef.current.abort()
+      briefingAbortRef.current = null
+    }
+    setBriefingLoading(false)
+  }
+
+  const fetchBriefing = async (targetMode = briefingMode, { refresh = false } = {}) => {
+    if (!open || !allowed || !serviceEnabled) return
+    cancelBriefingRequest()
+    const myReqId = briefingReqIdRef.current
+    const controller = new AbortController()
+    briefingAbortRef.current = controller
+    setBriefingLoading(true)
+    setBriefingError('')
+    try {
+      const qs = new URLSearchParams({ mode: targetMode })
+      if (refresh) qs.set('refresh', '1')
+      const res = await api(`/v2/ai/briefing?${qs.toString()}`, { signal: controller.signal })
+      if (briefingReqIdRef.current !== myReqId) return
+      if (res?.ok) {
+        setBriefing(res)
+      } else {
+        setBriefingError(res?.error || '经营晨报暂时不可用')
+      }
+    } catch (err) {
+      if (briefingReqIdRef.current !== myReqId || err?.name === 'AbortError') return
+      setBriefingError(err?.message || '经营晨报加载失败，请稍后重试')
+    } finally {
+      if (briefingReqIdRef.current === myReqId) {
+        if (briefingAbortRef.current === controller) briefingAbortRef.current = null
+        setBriefingLoading(false)
+      }
+    }
+  }
+
+  const isWelcomeEmpty = messages.length === 0 && !messagesLoading
+
+  useEffect(() => {
+    if (!open || !allowed || !serviceEnabled || !isWelcomeEmpty) {
+      cancelBriefingRequest()
+      return undefined
+    }
+    void fetchBriefing(briefingMode, { refresh: false })
+    return () => {
+      cancelBriefingRequest()
+    }
+  }, [open, allowed, serviceEnabled, isWelcomeEmpty, briefingMode]) // eslint-disable-line react-hooks/exhaustive-deps
+
   useEffect(() => () => {
     requestGenRef.current += 1
     abortInFlight()
+    cancelBriefingRequest()
   }, [])
 
   // 跨刷新/重开抽屉自动恢复本人未过期的待确认提案卡，并按懒创建规则初始化会话列表
@@ -2090,7 +2149,7 @@ export default function AiAssistantDrawer({
               {messagesLoading && messages.length === 0 ? (
                 <p className="py-12 text-center text-xs text-ink-tertiary">正在恢复对话…</p>
               ) : messages.length === 0 ? (
-            <div className="flex flex-1 flex-col justify-center gap-4 py-4">
+            <div className="flex flex-1 flex-col gap-3 py-2">
               {resumeCandidate?.id && (
                 <button
                   type="button"
@@ -2104,6 +2163,20 @@ export default function AiAssistantDrawer({
                 >
                   继续上次对话：《{resumeCandidate.title || '新对话'}》
                 </button>
+              )}
+              {allowed && serviceEnabled && (
+                <AiBriefingCard
+                  briefing={briefing}
+                  loading={briefingLoading}
+                  error={briefingError}
+                  mode={briefingMode}
+                  onModeChange={(nextMode) => {
+                    if (nextMode === 't0' || nextMode === 't1') setBriefingMode(nextMode)
+                  }}
+                  onRefresh={() => void fetchBriefing(briefingMode, { refresh: true })}
+                  onDeepDive={(prompt) => void sendMessage(prompt)}
+                  privacyMode={false}
+                />
               )}
               <div className="text-center">
                 <p className="text-sm font-semibold text-ink">想先看哪项经营数据？</p>

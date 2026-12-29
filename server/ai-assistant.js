@@ -11,6 +11,7 @@ import { createAiExportStore } from './ai-export.js'
 import { createAiActionStore, createAiActionsRouter, createDefaultActionExecutors } from './ai-actions.js'
 import { filterChartCardsForUser } from './ai-charts.js'
 import { buildInitialQuickPrompts, buildSuggestedFollowUps } from './ai-suggestions.js'
+import { createAiBriefingService } from './ai-briefing.js'
 import {
   buildModelHistoryFromDbMessages,
   buildToolSummaryForStorage,
@@ -701,6 +702,7 @@ export function createAiAssistantRouter({
   actionStore = null,
   actionExecutors = null,
   conversationStore = null,
+  briefingService = null,
   heartbeatMs = DEFAULT_SSE_HEARTBEAT_MS,
   getShanghaiNow = defaultGetShanghaiNow,
   emitAudit = defaultEmitAudit,
@@ -710,6 +712,12 @@ export function createAiAssistantRouter({
   const activeExportStore = exportStore || createAiExportStore({ nowMs })
   const activeActionStore = actionStore || createAiActionStore({ nowMs })
   const activeConversationStore = conversationStore || createAiConversationStore({ nowMs })
+  const activeBriefingService = briefingService || createAiBriefingService({
+    ...(toolDeps || {}),
+    db: toolDeps?.db || activeActionStore.getDb(),
+    getShanghaiNow,
+    nowMs,
+  })
   const activeActionExecutors = actionExecutors || createDefaultActionExecutors({ db: activeActionStore.getDb(), getShanghaiNow })
   const tools = toolRegistry || createAiToolRegistry({ ...toolDeps, exportStore: activeExportStore, actionStore: activeActionStore, getShanghaiNow })
   router.use(createAiActionsRouter({
@@ -840,6 +848,30 @@ export function createAiAssistantRouter({
       canViewAllStores: allowed ? hasReportAllStores(req.user) : false,
       quickPrompts: allowed ? buildInitialQuickPrompts(req.user) : [],
     })
+  })
+
+  // 零幻觉经营晨报：纯只读权威服务聚合，零 LLM 调用、零每日配额扣减、不占用 inFlightUsers 并发锁。
+  router.get('/ai/briefing', async (req, res) => {
+    const config = getConfig()
+    if (!canUseAiAssistant(req.user, { allowBoundManager: config.allowBoundManager })) {
+      return res.status(403).json({ error: '暂未开通柚白使用权限' })
+    }
+    if (!config.enabled) {
+      return res.status(503).json({ error: 'AI 助手尚未启用' })
+    }
+    const mode = req.query?.mode ? String(req.query.mode).trim() : 't1'
+    const date = req.query?.date ? String(req.query.date).trim() : ''
+    const rawRefresh = String(req.query?.refresh || '').trim().toLowerCase()
+    const refresh = rawRefresh === '1' || rawRefresh === 'true'
+    try {
+      const result = await activeBriefingService.getDailyBriefing(req.user, { mode, date, refresh })
+      if (!result?.ok) {
+        return res.status(result?.status || 400).json({ error: result?.error || '晨报参数无效' })
+      }
+      return res.json(result)
+    } catch {
+      return res.status(502).json({ error: '经营晨报生成失败，请稍后重试' })
+    }
   })
 
   const rawAudioParser = express.raw({
