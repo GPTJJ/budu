@@ -2168,7 +2168,380 @@ export function createAiAssistantRouter({
     }
   })
 
+  /**
+   * 无头单轮执行入口（供企业微信 1 对 1 机器人等非 HTTP 通道复用）：
+   * 共用鉴权、限流、inFlightUsers 并发锁、AiConversation 持久化、双模型路由与降级、工具链与脱敏审计。
+   */
+  async function runAiChatTurn({
+    user,
+    message,
+    conversationId = '',
+    conversationTitle = '',
+    images: rawImages = [],
+    files: rawFiles = [],
+  } = {}) {
+    const startedAt = nowMs()
+    const requestId = crypto.randomUUID().slice(0, 8)
+    const config = getConfig()
+    const toolNames = []
+    let toolRounds = 0
+    let promptTokens = 0
+    let completionTokens = 0
+    let imageCount = 0
+    let fileCount = 0
+    let fileExts = []
+
+    const makeErr = (msg, status = 400, code = '') => {
+      const e = new Error(msg)
+      e.status = status
+      if (code) e.code = code
+      return e
+    }
+
+    if (!canUseAiAssistant(user, { allowBoundManager: config.allowBoundManager })) {
+      writeAudit({ requestId, user, model: '', toolNames, toolRounds, status: 'forbidden', startedAt, imageCount, fileCount, fileExts })
+      throw makeErr('暂未开通柚白使用权限', 403, 'AI_FORBIDDEN')
+    }
+    if (!config.enabled || !config.configured) {
+      writeAudit({ requestId, user, model: config.model, toolNames, toolRounds, status: 'disabled', startedAt, imageCount, fileCount, fileExts })
+      throw makeErr('AI 助手尚未启用或未完成服务端配置', 503, 'AI_DISABLED')
+    }
+
+    const sanitizedImages = sanitizeChatImages(rawImages)
+    if (sanitizedImages.error) throw makeErr(sanitizedImages.error, 400, 'INVALID_INPUT')
+    const images = sanitizedImages.images
+    imageCount = images.length
+
+    const parsedFiles = sanitizeAndParseChatFiles(rawFiles)
+    if (parsedFiles.error) throw makeErr(parsedFiles.error, 400, 'INVALID_INPUT')
+    const files = parsedFiles.files
+    fileCount = files.length
+    fileExts = files.map((f) => f.ext)
+
+    const sanitized = sanitizeChatMessages([{ role: 'user', content: String(message ?? '') }], {
+      hasImages: imageCount > 0,
+      hasFiles: fileCount > 0,
+    })
+    if (sanitized.error) throw makeErr(sanitized.error, 400, 'INVALID_INPUT')
+
+    const userId = String(user?.id || user?.username || '')
+    const todayStr = getShanghaiNow().dateStr
+    if (inFlightUsers.has(userId)) {
+      writeAudit({ requestId, user, model: config.model, toolNames, toolRounds, status: 'concurrent_limit', startedAt, imageCount, fileCount, fileExts })
+      throw makeErr('上一条提问仍在处理中，请稍候', 429, 'CONCURRENT_LIMIT')
+    }
+
+    const requestedConversationId = String(conversationId || '').trim()
+    const persistenceEnabled = typeof activeConversationStore?.isAvailable === 'function'
+      ? activeConversationStore.isAvailable()
+      : false
+    let existingConversation = null
+    if (persistenceEnabled && requestedConversationId) {
+      existingConversation = await activeConversationStore.getConversation(requestedConversationId, userId)
+    }
+
+    const usedBefore = getUsedToday(userId, todayStr)
+    if (usedBefore >= config.dailyLimit) {
+      writeAudit({ requestId, user, model: config.model, toolNames, toolRounds, status: 'rate_limited', startedAt, imageCount, fileCount, fileExts })
+      throw makeErr('今日 AI 提问次数已达上限，请明天再试', 429, 'RATE_LIMITED')
+    }
+    const usedAfter = incrementUsedToday(userId, todayStr)
+    const remainingToday = Math.max(0, config.dailyLimit - usedAfter)
+
+    inFlightUsers.add(userId)
+    let activeConversationId = existingConversation?.id || ''
+    let activeConversationTitle = existingConversation?.title || String(conversationTitle || '').trim()
+    let userMessageId = ''
+    const assistantMessageId = persistenceEnabled ? `msg_${crypto.randomUUID()}` : ''
+    let routeInfo = resolveModelRoute({
+      config,
+      latestUserContent: sanitized.messages[sanitized.messages.length - 1].content,
+      imageCount,
+      fileCount,
+      historyTurnCount: 0,
+    })
+    let activeModel = routeInfo.model
+    let activeConfig = activeModel === config.model ? config : { ...config, model: activeModel }
+    let routeFallback = false
+
+    const sideChannel = {
+      archiveCards: [],
+      generatedFiles: [],
+      actionProposals: [],
+      chartCards: [],
+      exportDatasets: new Map(),
+      toolExecutions: [],
+      conversationId: activeConversationId || null,
+      messageId: assistantMessageId || null,
+      uploadedImages: images,
+      latestUserContent: '',
+    }
+
+    try {
+      const deadline = nowMs() + config.totalTimeoutMs
+      const latestUserContent = sanitized.messages[sanitized.messages.length - 1].content
+      sideChannel.latestUserContent = latestUserContent
+      const attachmentsMeta = (imageCount > 0 || fileCount > 0)
+        ? {
+            imageCount,
+            files: files.map((f) => ({ name: f.name, ext: f.ext, sizeBytes: Number(f.sizeBytes) || 0 })),
+          }
+        : null
+
+      let modelHistoryMessages = sanitized.messages
+      if (persistenceEnabled) {
+        if (existingConversation) {
+          const recentRows = await activeConversationStore.listRecentMessagesForContext(existingConversation.id, userId, { limit: 24 })
+          const pairedHistory = buildModelHistoryFromDbMessages(recentRows)
+          modelHistoryMessages = [...pairedHistory, { role: 'user', content: latestUserContent }]
+          const savedUser = await activeConversationStore.appendMessage({
+            conversationId: existingConversation.id,
+            userId,
+            role: 'user',
+            content: latestUserContent,
+            attachmentsJson: attachmentsMeta,
+          })
+          userMessageId = savedUser.message.id
+          activeConversationId = savedUser.conversation.id
+          activeConversationTitle = savedUser.conversation.title
+        } else {
+          const created = await activeConversationStore.createConversationWithUserMessage({
+            userId,
+            title: String(conversationTitle || '').trim(),
+            content: latestUserContent,
+            attachmentsJson: attachmentsMeta,
+          })
+          userMessageId = created.message.id
+          activeConversationId = created.conversation.id
+          activeConversationTitle = created.conversation.title
+          modelHistoryMessages = [{ role: 'user', content: latestUserContent }]
+        }
+        sideChannel.conversationId = activeConversationId
+        sideChannel.messageId = assistantMessageId
+      }
+
+      routeInfo = resolveModelRoute({
+        config,
+        latestUserContent,
+        imageCount,
+        fileCount,
+        historyTurnCount: Math.floor((modelHistoryMessages.length - 1) / 2),
+      })
+      activeModel = routeInfo.model
+      activeConfig = activeModel === config.model ? config : { ...config, model: activeModel }
+
+      const outboundMessages = modelHistoryMessages.map((msg, idx) => {
+        if (idx === modelHistoryMessages.length - 1 && msg.role === 'user') {
+          const textWithFiles = parsedFiles.promptBlock ? `${msg.content}\n\n${parsedFiles.promptBlock}` : msg.content
+          if (imageCount > 0) {
+            return {
+              role: 'user',
+              content: [{ type: 'text', text: textWithFiles }, ...images.map((url) => ({ type: 'image_url', image_url: { url } }))],
+            }
+          }
+          return { role: 'user', content: textWithFiles }
+        }
+        return msg
+      })
+      const conversation = [{ role: 'system', content: buildSystemPrompt(user, todayStr) }, ...outboundMessages]
+      let totalToolCalls = 0
+      let finalReply = ''
+
+      for (let round = 0; round <= MAX_TOOL_ROUNDS; round += 1) {
+        const remainingMs = deadline - nowMs()
+        if (remainingMs < MIN_ROUND_BUDGET_MS) {
+          throw makeErr('AI 分析超时，请缩小查询范围后重试', 504, 'TIMEOUT')
+        }
+        const canCallTools = round < MAX_TOOL_ROUNDS && totalToolCalls < MAX_TOTAL_TOOL_CALLS
+        let responseData
+        try {
+          responseData = await callDeepSeek({
+            fetchImpl,
+            config: activeConfig,
+            messages: conversation,
+            tools: canCallTools ? tools.definitions : [],
+            toolChoice: canCallTools ? 'auto' : 'none',
+            timeoutMs: Math.min(config.singleTimeoutMs, remainingMs),
+          })
+        } catch (callErr) {
+          const retryRemainingMs = deadline - nowMs()
+          if (
+            round === 0
+            && routeInfo.canFallback
+            && retryRemainingMs >= MIN_ROUND_BUDGET_MS
+            && shouldFallbackModelError(callErr)
+          ) {
+            routeFallback = true
+            activeModel = config.model
+            activeConfig = config
+            routeInfo = { ...routeInfo, model: config.model, canFallback: false, reason: `${routeInfo.reason}_fallback` }
+            responseData = await callDeepSeek({
+              fetchImpl,
+              config: activeConfig,
+              messages: conversation,
+              tools: canCallTools ? tools.definitions : [],
+              toolChoice: canCallTools ? 'auto' : 'none',
+              timeoutMs: Math.min(config.singleTimeoutMs, retryRemainingMs),
+            })
+          } else {
+            throw callErr
+          }
+        }
+
+        promptTokens += Number(responseData?.usage?.prompt_tokens || 0)
+        completionTokens += Number(responseData?.usage?.completion_tokens || 0)
+        const assistantMessage = responseData?.choices?.[0]?.message
+        if (!assistantMessage || typeof assistantMessage !== 'object') {
+          throw makeErr('AI 服务返回格式异常，请稍后重试', 502, 'UPSTREAM_ERROR')
+        }
+        const requestedCalls = Array.isArray(assistantMessage.tool_calls) ? assistantMessage.tool_calls : []
+        if (requestedCalls.length === 0 || !canCallTools) {
+          finalReply = String(assistantMessage.content || '').trim()
+          break
+        }
+        const callsToRun = requestedCalls.slice(0, MAX_TOTAL_TOOL_CALLS - totalToolCalls)
+        toolRounds += 1
+        conversation.push({ role: 'assistant', content: assistantMessage.content || '', tool_calls: callsToRun })
+        const toolResults = await Promise.all(callsToRun.map(async (call) => {
+          const name = String(call?.function?.name || '')
+          const rawArgs = call?.function?.arguments
+          toolNames.push(name)
+          const content = await tools.execute(name, rawArgs, user, sideChannel)
+          let parsedArgs = null
+          let parsedResult = null
+          try { parsedArgs = typeof rawArgs === 'string' && rawArgs.trim() ? JSON.parse(rawArgs) : (rawArgs || null) } catch { parsedArgs = null }
+          try { parsedResult = typeof content === 'string' ? JSON.parse(content) : content } catch { parsedResult = null }
+          sideChannel.toolExecutions.push({ tool: name, args: parsedArgs, result: parsedResult })
+          return { role: 'tool', tool_call_id: String(call?.id || ''), content }
+        }))
+        totalToolCalls += callsToRun.length
+        conversation.push(...toolResults)
+      }
+
+      finalReply = stripLeakedDsmlTags(finalReply)
+      if (!finalReply) finalReply = '已完成查询，但未生成有效回答，请换一种问法重试。'
+
+      const archiveCards = canUseAiAssetCenterTool(user)
+        ? Array.from(new Map(sideChannel.archiveCards.filter((c) => c && c.id).map((c) => [String(c.id), c])).values()).slice(0, 6)
+        : []
+      const generatedFiles = Array.from(new Map(sideChannel.generatedFiles.filter((f) => f && f.id).map((f) => [String(f.id), f])).values()).slice(0, 3)
+      const actionProposals = Array.from(new Map(sideChannel.actionProposals.filter((p) => p && p.id).map((p) => [String(p.id), p])).values()).slice(0, 3)
+      const persistedChartCards = filterChartCardsForUser(sideChannel.chartCards, user, { stripAcl: false })
+      const chartCards = filterChartCardsForUser(sideChannel.chartCards, user, { stripAcl: true })
+      const dedupToolsUsed = [...new Set(toolNames)]
+
+      if (persistenceEnabled && activeConversationId) {
+        await activeConversationStore.appendMessage({
+          conversationId: activeConversationId,
+          userId,
+          messageId: assistantMessageId,
+          role: 'assistant',
+          content: finalReply,
+          status: 'COMPLETE',
+          model: activeModel,
+          toolsUsed: dedupToolsUsed,
+          metaJson: {
+            archiveCards,
+            generatedFiles,
+            proposalIds: actionProposals.map((p) => p.id),
+            ...(persistedChartCards.length > 0 ? { chartCards: persistedChartCards } : {}),
+          },
+          toolSummaryJson: buildToolSummaryForStorage(sideChannel.toolExecutions),
+          promptTokens,
+          completionTokens,
+        })
+      }
+
+      writeAudit({
+        requestId,
+        user,
+        model: activeModel,
+        routeTier: routeInfo.tier,
+        routeReason: routeInfo.reason,
+        routeFallback,
+        toolNames,
+        toolRounds,
+        status: 'ok',
+        startedAt,
+        promptTokens,
+        completionTokens,
+        imageCount,
+        fileCount,
+        fileExts,
+        exportCount: generatedFiles.length,
+        exportFormats: generatedFiles.map((f) => f.format),
+        proposalCount: actionProposals.length,
+      })
+
+      return {
+        ok: true,
+        reply: finalReply,
+        toolsUsed: dedupToolsUsed,
+        archiveCards,
+        generatedFiles,
+        actionProposals,
+        chartCards,
+        model: activeModel,
+        routeTier: routeInfo.tier,
+        routeReason: routeInfo.reason,
+        routeFallback,
+        remainingToday,
+        conversationId: activeConversationId || null,
+        conversationTitle: activeConversationTitle || '',
+        userMessageId: userMessageId || null,
+        assistantMessageId: assistantMessageId || null,
+      }
+    } catch (err) {
+      if (persistenceEnabled && activeConversationId && Array.isArray(sideChannel.actionProposals) && sideChannel.actionProposals.length > 0) {
+        try {
+          const orphanProposals = Array.from(new Map(sideChannel.actionProposals.filter((p) => p && p.id).map((p) => [String(p.id), p])).values()).slice(0, 3)
+          await activeConversationStore.appendMessage({
+            conversationId: activeConversationId,
+            userId,
+            messageId: assistantMessageId,
+            role: 'assistant',
+            content: '本轮分析异常中断，已生成的待确认提案卡保留在下方，请核对后操作。',
+            status: 'ABORTED',
+            model: activeModel,
+            toolsUsed: [...new Set(toolNames)],
+            metaJson: { archiveCards: [], generatedFiles: [], proposalIds: orphanProposals.map((p) => p.id) },
+            toolSummaryJson: buildToolSummaryForStorage(sideChannel.toolExecutions),
+            promptTokens,
+            completionTokens,
+          })
+        } catch {
+          /* 兜底落库异常不得吞掉原错误 */
+        }
+      }
+      const status = Number(err?.status) || 502
+      writeAudit({
+        requestId,
+        user,
+        model: activeModel,
+        routeTier: routeInfo.tier,
+        routeReason: routeInfo.reason,
+        routeFallback,
+        toolNames,
+        toolRounds,
+        status: status === 504 ? 'timeout' : status === 429 ? 'upstream_rate_limited' : 'error',
+        startedAt,
+        promptTokens,
+        completionTokens,
+        imageCount,
+        fileCount,
+        fileExts,
+      })
+      throw err
+    } finally {
+      inFlightUsers.delete(userId)
+    }
+  }
+
+  router.runAiChatTurn = runAiChatTurn
+  router.conversationStore = activeConversationStore
   return router
 }
 
 export const aiAssistantRouter = createAiAssistantRouter()
+export const runDefaultAiChatTurn = (...args) => aiAssistantRouter.runAiChatTurn(...args)
+export const defaultAiConversationStore = aiAssistantRouter.conversationStore

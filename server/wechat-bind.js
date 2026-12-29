@@ -1,19 +1,20 @@
 // 微信绑定（通知中心微信个人提醒的绑定管理）：
 // 扫码授权一次建立绑定 → 通知中心生成站内消息后自动检测绑定并推送微信提醒
 // 通道：企业微信（qrConnect 扫码） / 公众号（网页授权）；未配置资质时接口返回未开通
-import { Router } from 'express'
+import express, { Router } from 'express'
 import crypto from 'node:crypto'
 import { prisma, dbReady } from './pg.js'
 import { getUserByUsername } from './user-store.js'
 import { httpError } from './pos-core.js'
 import { canManageAccounts } from '../shared/accountPermissions.js'
 import { publicBaseUrl, wechatPersonalConfig, wecomAccessToken } from './notification-center.js'
+import { defaultWecomBotHandler, parseWecomXml } from './ai-wecom-bot.js'
 
 export const wechatBindRouter = Router()
 /** OAuth 回调是公开端点；安全性由数据库一次性 state 保证，不依赖登录 Cookie。 */
 export const wechatBindCallbackRouter = Router()
-/** 企业微信接收消息服务器验证（公开，无需登录）：GET 校验签名并解密 echostr 应答 */
-export const wechatRecvRouter = Router()
+/** 企业微信接收消息服务器验证与单聊回调（公开，无需登录）：GET 验证 URL，POST 加密 XML 异步交由机器人处理 */
+export const wechatRecvRouter = createWecomRecvRouter()
 
 const BIND_STATE_TTL_MS = 10 * 60 * 1000
 const sha256 = (value) => crypto.createHash('sha256').update(String(value)).digest('hex')
@@ -296,8 +297,27 @@ export function wecomSign(token, timestamp, nonce, echostr) {
   return crypto.createHash('sha1').update(str).digest('hex')
 }
 
-/** AES-256-CBC 解密（EncodingAESKey → key，IV = key 前 16 字节；PKCS7） */
-export function decryptWecomMsg(encodingAESKey, encryptedBase64) {
+/** 常量时间签名校验（长度一致前提下使用 crypto.timingSafeEqual） */
+export function verifyWecomSignature(token, timestamp, nonce, encryptedOrEchostr, expectedSignature) {
+  const expected = String(expectedSignature || '').trim().toLowerCase()
+  const actual = wecomSign(String(token || ''), String(timestamp || ''), String(nonce || ''), String(encryptedOrEchostr || '')).toLowerCase()
+  const bufExpected = Buffer.from(expected, 'utf8')
+  const bufActual = Buffer.from(actual, 'utf8')
+  if (bufExpected.length !== bufActual.length || bufExpected.length === 0) return false
+  return crypto.timingSafeEqual(bufExpected, bufActual)
+}
+
+/** 校验企微回调 timestamp 是否在允许的重放窗口内（默认 ±300 秒） */
+export function isWecomTimestampFresh(timestamp, nowMs = Date.now(), toleranceSec = 300) {
+  const raw = String(timestamp ?? '').trim()
+  if (!/^\d{9,12}$/.test(raw)) return false
+  const tsSec = Number(raw)
+  const nowSec = Math.floor(nowMs / 1000)
+  return Math.abs(nowSec - tsSec) <= toleranceSec
+}
+
+/** AES-256-CBC 解密（EncodingAESKey → key，IV = key 前 16 字节；PKCS7 + 可选 receiveId 强校验） */
+export function decryptWecomMsg(encodingAESKey, encryptedBase64, { expectedReceiveId = '' } = {}) {
   const aesKey = Buffer.from(`${encodingAESKey}=`, 'base64')
   if (aesKey.length !== 32) throw new Error('invalid aes key')
   const iv = aesKey.subarray(0, 16)
@@ -305,35 +325,111 @@ export function decryptWecomMsg(encodingAESKey, encryptedBase64) {
   decipher.setAutoPadding(false)
   const decrypted = Buffer.concat([decipher.update(Buffer.from(encryptedBase64, 'base64')), decipher.final()])
   if (decrypted.length < 20) throw new Error('invalid encrypted message')
+  const pad = decrypted[decrypted.length - 1]
+  let unpadded = decrypted
+  if (pad >= 1 && pad <= 32 && pad <= decrypted.length) {
+    let validPad = true
+    for (let i = decrypted.length - pad; i < decrypted.length; i += 1) {
+      if (decrypted[i] !== pad) { validPad = false; break }
+    }
+    if (validPad) unpadded = decrypted.subarray(0, decrypted.length - pad)
+  }
   // 格式：16 字节 random + 4 字节网络序 msgLen + msg + receiveId
-  const content = decrypted.subarray(16)
+  const content = unpadded.subarray(16)
   const msgLen = content.readUInt32BE(0)
   if (msgLen < 0 || msgLen > content.length - 4) throw new Error('invalid message length')
-  return content.subarray(4, 4 + msgLen).toString('utf8')
+  const msg = content.subarray(4, 4 + msgLen).toString('utf8')
+  const receiveId = content.subarray(4 + msgLen).toString('utf8')
+  const expected = String(expectedReceiveId || '').trim()
+  if (expected && receiveId !== expected) {
+    throw new Error('receiveId mismatch')
+  }
+  return msg
 }
 
-/** 验证 URL：GET ?msg_signature&timestamp&nonce&echostr → 返回解密后的 echostr 明文 */
-wechatRecvRouter.get('/', (req, res) => {
-  const recv = wecomReceiveConfig()
-  if (!recv) return res.status(503).send('callback disabled')
-  const { msg_signature, timestamp, nonce, echostr } = req.query
-  if (!msg_signature || !timestamp || !nonce || !echostr) {
-    return res.status(400).send('invalid params')
-  }
-  const sign = wecomSign(recv.token, String(timestamp), String(nonce), String(echostr))
-  if (sign !== String(msg_signature)) {
-    return res.status(403).send('sign mismatch')
-  }
-  try {
-    const plain = decryptWecomMsg(recv.aesKey, String(echostr))
-    res.send(plain)
-  } catch (e) {
-    res.status(500).send('decrypt error')
-  }
-})
+export function createWecomRecvRouter({
+  getRecvConfig = wecomReceiveConfig,
+  getCorpId = () => String(process.env.WXWORK_CORP_ID || '').trim(),
+  botHandler = defaultWecomBotHandler,
+  nowMs = () => Date.now(),
+  timestampToleranceSec = 300,
+} = {}) {
+  const router = Router()
 
-/** 消息推送（POST 加密 JSON）——通知中心二期可接收企微事件；先应答 success 保证验证通过 */
-wechatRecvRouter.post('/', (req, res) => {
-  if (!wecomReceiveConfig()) return res.status(503).send('callback disabled')
-  res.send('success')
-})
+  /** 局部 XML Body 解析，绝不影响其他路由 JSON 解析 */
+  const xmlTextParser = express.text({
+    type: ['text/xml', 'application/xml', '+xml'],
+    limit: '1mb',
+  })
+
+  /** 验证 URL：GET ?msg_signature&timestamp&nonce&echostr → 返回解密后的 echostr 明文 */
+  router.get('/', (req, res) => {
+    const recv = getRecvConfig()
+    if (!recv) return res.status(503).send('callback disabled')
+    const { msg_signature, timestamp, nonce, echostr } = req.query
+    if (!msg_signature || !timestamp || !nonce || !echostr) {
+      return res.status(400).send('invalid params')
+    }
+    if (!verifyWecomSignature(recv.token, timestamp, nonce, echostr, msg_signature)) {
+      return res.status(403).send('sign mismatch')
+    }
+    try {
+      const expectedCorpId = getCorpId()
+      const plain = decryptWecomMsg(recv.aesKey, String(echostr), { expectedReceiveId: expectedCorpId })
+      res.send(plain)
+    } catch (e) {
+      if (e?.message === 'receiveId mismatch') return res.status(403).send('receiveId mismatch')
+      res.status(500).send('decrypt error')
+    }
+  })
+
+  /** 消息推送（POST 加密 XML）：验签 + timestamp 防重放 + receiveId 强校验 -> 立即回 200 success，异步交给企微机器人 */
+  router.post('/', xmlTextParser, (req, res) => {
+    const recv = getRecvConfig()
+    if (!recv) return res.status(503).send('callback disabled')
+    const corpId = getCorpId()
+    if (!corpId) return res.status(503).send('corpId missing')
+
+    const { msg_signature, timestamp, nonce } = req.query
+    if (!msg_signature || !timestamp || !nonce) {
+      return res.status(400).send('invalid params')
+    }
+    if (!isWecomTimestampFresh(timestamp, nowMs(), timestampToleranceSec)) {
+      return res.status(403).send('timestamp expired')
+    }
+
+    const rawBody = typeof req.body === 'string' ? req.body : ''
+    let encrypt = ''
+    if (rawBody.trim().startsWith('<')) {
+      encrypt = String(parseWecomXml(rawBody).Encrypt || '').trim()
+    } else if (req.body && typeof req.body === 'object') {
+      encrypt = String(req.body.Encrypt || req.body.encrypt || '').trim()
+    }
+    if (!encrypt) {
+      return res.status(400).send('missing encrypt')
+    }
+    if (!verifyWecomSignature(recv.token, timestamp, nonce, encrypt, msg_signature)) {
+      return res.status(403).send('sign mismatch')
+    }
+
+    let plainXml = ''
+    try {
+      plainXml = decryptWecomMsg(recv.aesKey, encrypt, { expectedReceiveId: corpId })
+    } catch {
+      return res.status(403).send('decrypt rejected')
+    }
+
+    // 同步完成白名单/群聊/MsgId 幂等判断后立即返回 200 success，异步执行柚白防止企微 5 秒超时重试
+    try {
+      const outcome = botHandler?.handleIncomingDecryptedXml?.(plainXml)
+      if (outcome?.taskPromise && typeof outcome.taskPromise.catch === 'function') {
+        outcome.taskPromise.catch(() => {})
+      }
+    } catch {
+      /* 异步派发异常不得影响 success 应答 */
+    }
+    return res.status(200).send('success')
+  })
+
+  return router
+}

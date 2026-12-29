@@ -364,6 +364,181 @@ async function sendWecomTextcard(cfg, binding, title, content, jumpUrl) {
   return first
 }
 
+/** 将超长文本按行边界与 UTF-8 字节长度安全切分（默认 1900 字节，留足企微 2048 字节上限余量，绝不截断多字节字符） */
+export function splitWecomTextChunks(rawText, maxBytes = 1900) {
+  const text = String(rawText ?? '').replace(/\r\n/g, '\n').trim()
+  if (!text) return []
+  const limit = Math.max(128, Math.min(2000, Number(maxBytes) || 1900))
+  const byteLen = (s) => Buffer.byteLength(s, 'utf8')
+  if (byteLen(text) <= limit) return [text]
+
+  const chunks = []
+  let current = ''
+
+  const pushOversizedLine = (line) => {
+    let part = ''
+    for (const ch of line) {
+      if (part && byteLen(part + ch) > limit) {
+        chunks.push(part)
+        part = ch
+      } else {
+        part += ch
+      }
+    }
+    if (part) current = part
+  }
+
+  for (const line of text.split('\n')) {
+    const candidate = current ? `${current}\n${line}` : line
+    if (byteLen(candidate) <= limit) {
+      current = candidate
+      continue
+    }
+    if (current) {
+      chunks.push(current)
+      current = ''
+    }
+    if (byteLen(line) <= limit) {
+      current = line
+    } else {
+      pushOversizedLine(line)
+    }
+  }
+  if (current) chunks.push(current)
+  return chunks
+}
+
+function validateSingleWecomRecipient(touser, { allowAnySingleUser = false } = {}) {
+  const target = String(touser || '').trim()
+  if (!target) return { ok: false, errcode: 'RECIPIENT_EMPTY', errmsg: '接收人不能为空' }
+  if (target.includes('|') || target === '@all' || /\s/.test(target)) {
+    return { ok: false, errcode: 'RECIPIENT_MULTI_FORBIDDEN', errmsg: '禁止群发或广播，仅允许单人发送' }
+  }
+  if (!allowAnySingleUser) {
+    const binding = developerWecomRecipientBinding()
+    if (!binding || target !== binding.userId) {
+      return { ok: false, errcode: 'RECIPIENT_FORBIDDEN', errmsg: '仅允许向已验证的开发者企微账号单聊发送' }
+    }
+  }
+  return { ok: true, touser: target }
+}
+
+async function sendWecomSingleMessage({
+  touser,
+  bodyBuilder,
+  cfg = wechatPersonalConfig(),
+  fetchImpl = globalThis.fetch,
+  allowAnySingleUser = false,
+}) {
+  const rec = validateSingleWecomRecipient(touser, { allowAnySingleUser })
+  if (!rec.ok) return rec
+  if (!cfg || cfg.channel !== 'wecom') {
+    return { ok: false, errcode: 'CONFIG_MISSING', errmsg: '企业微信自建应用通道未配置' }
+  }
+  // 严禁调用群 webhook (WECHAT_WORK_WEBHOOK_URL) 或 appchat/send，仅允许单人应用消息。
+  const doSend = async (token) => {
+    const res = await fetchImpl(`https://qyapi.weixin.qq.com/cgi-bin/message/send?access_token=${token}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(8000),
+      body: JSON.stringify({
+        touser: rec.touser,
+        agentid: Number(cfg.agentId),
+        ...bodyBuilder(rec.touser),
+      }),
+    })
+    const j = await res.json().catch(() => ({}))
+    return { ok: res.ok && j.errcode === 0, errcode: j.errcode, errmsg: String(j.errmsg || '').slice(0, 200) }
+  }
+  const token = await wecomAccessToken(cfg.corpId, cfg.secret)
+  if (!token) return { ok: false, errcode: 'TOKEN_FETCH_FAILED', errmsg: '获取企业微信 access_token 失败' }
+  const first = await doSend(token)
+  if (first.ok) return first
+  if ([40001, 40014, 42001].includes(first.errcode)) {
+    wecomTokenCache = { token: '', at: 0 }
+    const retryToken = await wecomAccessToken(cfg.corpId, cfg.secret)
+    if (retryToken) {
+      const second = await doSend(retryToken)
+      return { ...second, retried: true }
+    }
+  }
+  return first
+}
+
+/**
+ * 企微自建应用单人文本发送（超 1900 UTF-8 字节自动安全分段）。
+ * 默认强锁仅允许发送给 developerWecomRecipientBinding().userId（dh）。
+ */
+export async function sendWecomAppText({
+  touser,
+  content,
+  cfg = wechatPersonalConfig(),
+  fetchImpl = globalThis.fetch,
+  maxBytes = 1900,
+  allowAnySingleUser = false,
+}) {
+  const chunks = splitWecomTextChunks(content, maxBytes)
+  if (chunks.length === 0) return { ok: false, errcode: 'EMPTY_CONTENT', errmsg: '消息内容为空' }
+  let sentCount = 0
+  for (const chunk of chunks) {
+    const res = await sendWecomSingleMessage({
+      touser,
+      cfg,
+      fetchImpl,
+      allowAnySingleUser,
+      bodyBuilder: () => ({
+        msgtype: 'text',
+        text: { content: chunk },
+      }),
+    })
+    if (!res.ok) return { ...res, sentCount, totalChunks: chunks.length }
+    sentCount += 1
+  }
+  return { ok: true, sentCount, totalChunks: chunks.length }
+}
+
+/**
+ * 企微自建应用单人文本卡片发送（强锁仅限单人已验证开发者账号 + 同源跳转链接）。
+ */
+export async function sendWecomAppTextcard({
+  touser,
+  title,
+  description,
+  url,
+  btntxt = '前往确认',
+  cfg = wechatPersonalConfig(),
+  fetchImpl = globalThis.fetch,
+  allowAnySingleUser = false,
+}) {
+  const baseUrl = publicBaseUrl()
+  if (!baseUrl) return { ok: false, errcode: 'CONFIG_ERROR', errmsg: 'PUBLIC_BASE_URL 未配置或不安全' }
+  let jumpUrl = ''
+  try {
+    const supplied = new URL(String(url || `${baseUrl}/`))
+    if (supplied.origin !== baseUrl) {
+      return { ok: false, errcode: 'CONFIG_ERROR', errmsg: '跳转地址必须使用 BUDU public origin' }
+    }
+    jumpUrl = supplied.toString()
+  } catch {
+    return { ok: false, errcode: 'CONFIG_ERROR', errmsg: '跳转地址格式无效' }
+  }
+  return sendWecomSingleMessage({
+    touser,
+    cfg,
+    fetchImpl,
+    allowAnySingleUser,
+    bodyBuilder: () => ({
+      msgtype: 'textcard',
+      textcard: {
+        title: String(title || '').slice(0, 120),
+        description: String(description || '').slice(0, 500),
+        url: jumpUrl,
+        btntxt: String(btntxt || '查看详情').slice(0, 16),
+      },
+    }),
+  })
+}
+
 /** 公众号模板消息 */
 async function sendMpTemplate(cfg, binding, title, content, jumpUrl) {
   const doSend = async (token) => {
