@@ -13,6 +13,12 @@ import { filterChartCardsForUser } from './ai-charts.js'
 import { buildInitialQuickPrompts, buildSuggestedFollowUps } from './ai-suggestions.js'
 import { createAiBriefingService } from './ai-briefing.js'
 import {
+  buildOutboundModelParams,
+  readModelRoutingConfig,
+  resolveModelRoute,
+  shouldFallbackModelError,
+} from './ai-model-router.js'
+import {
   buildModelHistoryFromDbMessages,
   buildToolSummaryForStorage,
   createAiConversationsRouter,
@@ -94,6 +100,7 @@ export function readAiAssistantConfig(env = process.env) {
   const streamSingleTimeoutMs = parsePositiveInt(env.AI_ASSISTANT_STREAM_SINGLE_TIMEOUT_MS, DEFAULT_STREAM_SINGLE_TIMEOUT_MS, 1000, 90000)
   const streamTotalTimeoutMs = parsePositiveInt(env.AI_ASSISTANT_STREAM_TOTAL_TIMEOUT_MS, DEFAULT_STREAM_TOTAL_TIMEOUT_MS, 2000, 115000)
   const maxTokens = parsePositiveInt(env.DEEPSEEK_MAX_TOKENS, DEFAULT_MAX_TOKENS, 512, 8192)
+  const routing = readModelRoutingConfig(env, model)
   return {
     apiKey,
     configured: Boolean(apiKey),
@@ -102,6 +109,7 @@ export function readAiAssistantConfig(env = process.env) {
     baseUrl,
     model,
     visionModel,
+    ...routing,
     dailyLimit,
     singleTimeoutMs,
     totalTimeoutMs,
@@ -441,18 +449,14 @@ async function callDeepSeek({
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(createAbortError()), timeoutMs)
   try {
-    const body = {
+    const body = buildOutboundModelParams({
       model: config.model,
       messages,
-      temperature: 0.2,
-      max_tokens: Number.isInteger(config.maxTokens) ? config.maxTokens : DEFAULT_MAX_TOKENS,
-    }
-    if (tools && tools.length > 0 && toolChoice !== 'none') {
-      body.tools = tools
-      body.tool_choice = toolChoice || 'auto'
-    } else if (toolChoice === 'none') {
-      body.tool_choice = 'none'
-    }
+      tools,
+      toolChoice,
+      maxTokens: Number.isInteger(config.maxTokens) ? config.maxTokens : DEFAULT_MAX_TOKENS,
+      stream: false,
+    })
     const res = await fetchImpl(`${config.baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
@@ -477,11 +481,13 @@ async function callDeepSeek({
     if (err?.upstreamStatus === 429) {
       const rateErr = new Error('AI 服务当前繁忙，请稍后再试')
       rateErr.status = 429
+      rateErr.upstreamStatus = 429
       throw rateErr
     }
     if (err?.upstreamStatus) {
       const badGw = new Error('AI 服务暂时不可用，请稍后重试')
       badGw.status = 502
+      badGw.upstreamStatus = err.upstreamStatus
       throw badGw
     }
     const netErr = new Error('AI 服务暂时不可用，请稍后重试')
@@ -507,10 +513,12 @@ function mapUpstreamStreamError(err, { controller, externalSignal }) {
   if (err?.upstreamStatus === 429) {
     const rateErr = new Error('AI 服务当前繁忙，请稍后再试')
     rateErr.status = 429
+    rateErr.upstreamStatus = 429
     return rateErr
   }
   const badGw = new Error('AI 服务暂时不可用，请稍后重试')
   badGw.status = 502
+  if (err?.upstreamStatus) badGw.upstreamStatus = err.upstreamStatus
   return badGw
 }
 
@@ -539,20 +547,14 @@ export async function callDeepSeekStream({
   }
   const timer = setTimeout(() => controller.abort(createAbortError()), timeoutMs)
   try {
-    const body = {
+    const body = buildOutboundModelParams({
       model: config.model,
       messages,
-      temperature: 0.2,
-      max_tokens: Number.isInteger(config.maxTokens) ? config.maxTokens : DEFAULT_MAX_TOKENS,
+      tools,
+      toolChoice,
+      maxTokens: Number.isInteger(config.maxTokens) ? config.maxTokens : DEFAULT_MAX_TOKENS,
       stream: true,
-      stream_options: { include_usage: true },
-    }
-    if (tools && tools.length > 0 && toolChoice !== 'none') {
-      body.tools = tools
-      body.tool_choice = toolChoice || 'auto'
-    } else if (toolChoice === 'none') {
-      body.tool_choice = 'none'
-    }
+    })
     const res = await fetchImpl(`${config.baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
@@ -777,7 +779,7 @@ export function createAiAssistantRouter({
     return next
   }
 
-  function writeAudit({ requestId, user, model, toolNames, toolRounds, status, startedAt, promptTokens = 0, completionTokens = 0, imageCount = 0, fileCount = 0, fileExts = [], exportCount = 0, exportFormats = [], proposalCount = 0 }) {
+  function writeAudit({ requestId, user, model, routeTier = '', routeReason = '', routeFallback = false, toolNames, toolRounds, status, startedAt, promptTokens = 0, completionTokens = 0, imageCount = 0, fileCount = 0, fileExts = [], exportCount = 0, exportFormats = [], proposalCount = 0 }) {
     try {
       // 白名单审计字段：严禁记录提问原文、回答原文、工具参数/结果、图片 base64、文件内容、表头业务数据、转写正文与任何密钥。
       emitAudit({
@@ -786,6 +788,9 @@ export function createAiAssistantRouter({
         username: String(user?.username || ''),
         role: String(user?.role || ''),
         model: String(model || ''),
+        routeTier: String(routeTier || ''),
+        routeReason: String(routeReason || ''),
+        routeFallback: Boolean(routeFallback),
         toolNames: Array.isArray(toolNames) ? toolNames.slice(0, 20) : [],
         toolRounds: Number(toolRounds) || 0,
         imageCount: Number(imageCount) || 0,
@@ -1060,8 +1065,10 @@ export function createAiAssistantRouter({
     fileCount = files.length
     fileExts = files.map((f) => f.ext)
 
-    const activeModel = imageCount > 0 ? config.visionModel : config.model
-    const activeConfig = activeModel === config.model ? config : { ...config, model: activeModel }
+    let routeInfo = resolveModelRoute({ config, imageCount, fileCount })
+    let activeModel = routeInfo.model
+    let activeConfig = activeModel === config.model ? config : { ...config, model: activeModel }
+    let routeFallback = false
     const requestedConversationId = req.body?.conversationId ? String(req.body.conversationId).trim() : ''
     const persistenceEnabled = typeof activeConversationStore?.isAvailable === 'function'
       ? activeConversationStore.isAvailable()
@@ -1075,14 +1082,23 @@ export function createAiAssistantRouter({
       : req.body?.messages
     const sanitized = sanitizeChatMessages(rawMessagesInput, { hasImages: imageCount > 0, hasFiles: fileCount > 0 })
     if (sanitized.error) {
-      writeAudit({ requestId, user: req.user, model: activeModel, toolNames, toolRounds, status: 'invalid_input', startedAt, imageCount, fileCount, fileExts })
+      writeAudit({ requestId, user: req.user, model: activeModel, routeTier: routeInfo.tier, routeReason: routeInfo.reason, routeFallback, toolNames, toolRounds, status: 'invalid_input', startedAt, imageCount, fileCount, fileExts })
       return res.status(400).json({ error: sanitized.error })
     }
+    routeInfo = resolveModelRoute({
+      config,
+      latestUserContent: sanitized.messages[sanitized.messages.length - 1].content,
+      imageCount,
+      fileCount,
+      historyTurnCount: Math.floor((sanitized.messages.length - 1) / 2),
+    })
+    activeModel = routeInfo.model
+    activeConfig = activeModel === config.model ? config : { ...config, model: activeModel }
 
     const userId = String(req.user.id || req.user.username || '')
     const todayStr = getShanghaiNow().dateStr
     if (inFlightUsers.has(userId)) {
-      writeAudit({ requestId, user: req.user, model: activeModel, toolNames, toolRounds, status: 'concurrent_limit', startedAt, imageCount, fileCount, fileExts })
+      writeAudit({ requestId, user: req.user, model: activeModel, routeTier: routeInfo.tier, routeReason: routeInfo.reason, routeFallback, toolNames, toolRounds, status: 'concurrent_limit', startedAt, imageCount, fileCount, fileExts })
       return res.status(429).json({ error: '上一条提问仍在处理中，请稍候' })
     }
 
@@ -1201,6 +1217,16 @@ export function createAiAssistantRouter({
         sideChannel.messageId = assistantMessageId
       }
 
+      routeInfo = resolveModelRoute({
+        config,
+        latestUserContent,
+        imageCount,
+        fileCount,
+        historyTurnCount: Math.floor((modelHistoryMessages.length - 1) / 2),
+      })
+      activeModel = routeInfo.model
+      activeConfig = activeModel === config.model ? config : { ...config, model: activeModel }
+
       res.status(200)
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
       res.setHeader('Cache-Control', 'no-cache, no-transform')
@@ -1286,35 +1312,89 @@ export function createAiAssistantRouter({
         let roundResetSent = false
         let roundDraftText = ''
 
-        const streamResult = await callDeepSeekStream({
-          fetchImpl,
-          config: activeConfig,
-          messages: conversation,
-          tools: canCallTools ? tools.definitions : [],
-          toolChoice: canCallTools ? 'auto' : 'none',
-          timeoutMs: Math.min(streamSingleTimeoutMs, remainingMs),
-          signal: streamAbortController.signal,
-          onContentDelta: (rawChunk) => {
-            if (clientAborted || roundResetSent) return
-            const safe = tagFilter.push(rawChunk)
-            if (!safe) return
-            if (!roundEmittedDelta) {
-              sendEvent('status', { stage: 'writing', label: '正在生成回答…', round })
-              roundEmittedDelta = true
+        let streamResult
+        try {
+          streamResult = await callDeepSeekStream({
+            fetchImpl,
+            config: activeConfig,
+            messages: conversation,
+            tools: canCallTools ? tools.definitions : [],
+            toolChoice: canCallTools ? 'auto' : 'none',
+            timeoutMs: Math.min(streamSingleTimeoutMs, remainingMs),
+            signal: streamAbortController.signal,
+            onContentDelta: (rawChunk) => {
+              if (clientAborted || roundResetSent) return
+              const safe = tagFilter.push(rawChunk)
+              if (!safe) return
+              if (!roundEmittedDelta) {
+                sendEvent('status', { stage: 'writing', label: '正在生成回答…', round })
+                roundEmittedDelta = true
+              }
+              roundDraftText += safe
+              latestDraftText = roundDraftText
+              sendEvent('delta', { text: safe })
+            },
+            onToolCallDetected: () => {
+              if (canCallTools && roundEmittedDelta && !roundResetSent) {
+                roundResetSent = true
+                roundDraftText = ''
+                latestDraftText = ''
+                sendEvent('reset_draft', { reason: 'tool_call_started' })
+              }
+            },
+          })
+        } catch (callErr) {
+          const retryRemainingMs = deadline - nowMs()
+          if (
+            round === 0
+            && routeInfo.canFallback
+            && !roundEmittedDelta
+            && !clientAborted
+            && retryRemainingMs >= MIN_ROUND_BUDGET_MS
+            && shouldFallbackModelError(callErr)
+          ) {
+            routeFallback = true
+            activeModel = config.model
+            activeConfig = config
+            routeInfo = {
+              ...routeInfo,
+              model: config.model,
+              canFallback: false,
+              reason: `${routeInfo.reason}_fallback`,
             }
-            roundDraftText += safe
-            latestDraftText = roundDraftText
-            sendEvent('delta', { text: safe })
-          },
-          onToolCallDetected: () => {
-            if (canCallTools && roundEmittedDelta && !roundResetSent) {
-              roundResetSent = true
-              roundDraftText = ''
-              latestDraftText = ''
-              sendEvent('reset_draft', { reason: 'tool_call_started' })
-            }
-          },
-        })
+            streamResult = await callDeepSeekStream({
+              fetchImpl,
+              config: activeConfig,
+              messages: conversation,
+              tools: canCallTools ? tools.definitions : [],
+              toolChoice: canCallTools ? 'auto' : 'none',
+              timeoutMs: Math.min(streamSingleTimeoutMs, retryRemainingMs),
+              signal: streamAbortController.signal,
+              onContentDelta: (rawChunk) => {
+                if (clientAborted || roundResetSent) return
+                const safe = tagFilter.push(rawChunk)
+                if (!safe) return
+                if (!roundEmittedDelta) {
+                  sendEvent('status', { stage: 'writing', label: '正在生成回答…', round })
+                  roundEmittedDelta = true
+                }
+                roundDraftText += safe
+                latestDraftText = roundDraftText
+                sendEvent('delta', { text: safe })
+              },
+              onToolCallDetected: () => {
+                if (canCallTools && roundEmittedDelta && !roundResetSent) {
+                  roundResetSent = true
+                  roundDraftText = ''
+                  latestDraftText = ''
+                  sendEvent('reset_draft', { reason: 'tool_call_started' })
+                }
+              },
+            })
+          } else {
+            throw callErr
+          }
+        }
 
         promptTokens += Number(streamResult?.usage?.prompt_tokens || 0)
         completionTokens += Number(streamResult?.usage?.completion_tokens || 0)
@@ -1482,6 +1562,9 @@ export function createAiAssistantRouter({
         requestId,
         user: req.user,
         model: activeModel,
+        routeTier: routeInfo.tier,
+        routeReason: routeInfo.reason,
+        routeFallback,
         toolNames,
         toolRounds,
         status: 'ok',
@@ -1579,6 +1662,9 @@ export function createAiAssistantRouter({
         requestId,
         user: req.user,
         model: activeModel,
+        routeTier: routeInfo.tier,
+        routeReason: routeInfo.reason,
+        routeFallback,
         toolNames,
         toolRounds,
         status: isAbort ? 'aborted' : (status === 504 ? 'timeout' : status === 429 ? 'upstream_rate_limited' : 'error'),
@@ -1649,8 +1735,10 @@ export function createAiAssistantRouter({
     fileCount = files.length
     fileExts = files.map((f) => f.ext)
 
-    const activeModel = imageCount > 0 ? config.visionModel : config.model
-    const activeConfig = activeModel === config.model ? config : { ...config, model: activeModel }
+    let routeInfo = resolveModelRoute({ config, imageCount, fileCount })
+    let activeModel = routeInfo.model
+    let activeConfig = activeModel === config.model ? config : { ...config, model: activeModel }
+    let routeFallback = false
 
     const requestedConversationId = req.body?.conversationId ? String(req.body.conversationId).trim() : ''
     const persistenceEnabled = typeof activeConversationStore?.isAvailable === 'function'
@@ -1665,14 +1753,23 @@ export function createAiAssistantRouter({
       : req.body?.messages
     const sanitized = sanitizeChatMessages(rawMessagesInput, { hasImages: imageCount > 0, hasFiles: fileCount > 0 })
     if (sanitized.error) {
-      writeAudit({ requestId, user: req.user, model: activeModel, toolNames, toolRounds, status: 'invalid_input', startedAt, imageCount, fileCount, fileExts })
+      writeAudit({ requestId, user: req.user, model: activeModel, routeTier: routeInfo.tier, routeReason: routeInfo.reason, routeFallback, toolNames, toolRounds, status: 'invalid_input', startedAt, imageCount, fileCount, fileExts })
       return res.status(400).json({ error: sanitized.error })
     }
+    routeInfo = resolveModelRoute({
+      config,
+      latestUserContent: sanitized.messages[sanitized.messages.length - 1].content,
+      imageCount,
+      fileCount,
+      historyTurnCount: Math.floor((sanitized.messages.length - 1) / 2),
+    })
+    activeModel = routeInfo.model
+    activeConfig = activeModel === config.model ? config : { ...config, model: activeModel }
 
     const userId = String(req.user.id || req.user.username || '')
     const todayStr = getShanghaiNow().dateStr
     if (inFlightUsers.has(userId)) {
-      writeAudit({ requestId, user: req.user, model: activeModel, toolNames, toolRounds, status: 'concurrent_limit', startedAt, imageCount, fileCount, fileExts })
+      writeAudit({ requestId, user: req.user, model: activeModel, routeTier: routeInfo.tier, routeReason: routeInfo.reason, routeFallback, toolNames, toolRounds, status: 'concurrent_limit', startedAt, imageCount, fileCount, fileExts })
       return res.status(429).json({ error: '上一条提问仍在处理中，请稍候' })
     }
 
@@ -1758,6 +1855,16 @@ export function createAiAssistantRouter({
         sideChannel.messageId = assistantMessageId
       }
 
+      routeInfo = resolveModelRoute({
+        config,
+        latestUserContent,
+        imageCount,
+        fileCount,
+        historyTurnCount: Math.floor((modelHistoryMessages.length - 1) / 2),
+      })
+      activeModel = routeInfo.model
+      activeConfig = activeModel === config.model ? config : { ...config, model: activeModel }
+
       const outboundMessages = modelHistoryMessages.map((msg, idx) => {
         if (idx === modelHistoryMessages.length - 1 && msg.role === 'user') {
           const textWithFiles = parsedFiles.promptBlock
@@ -1791,14 +1898,45 @@ export function createAiAssistantRouter({
           throw timeoutErr
         }
         const canCallTools = round < MAX_TOOL_ROUNDS && totalToolCalls < MAX_TOTAL_TOOL_CALLS
-        const responseData = await callDeepSeek({
-          fetchImpl,
-          config: activeConfig,
-          messages: conversation,
-          tools: canCallTools ? tools.definitions : [],
-          toolChoice: canCallTools ? 'auto' : 'none',
-          timeoutMs: Math.min(config.singleTimeoutMs, remainingMs),
-        })
+        let responseData
+        try {
+          responseData = await callDeepSeek({
+            fetchImpl,
+            config: activeConfig,
+            messages: conversation,
+            tools: canCallTools ? tools.definitions : [],
+            toolChoice: canCallTools ? 'auto' : 'none',
+            timeoutMs: Math.min(config.singleTimeoutMs, remainingMs),
+          })
+        } catch (callErr) {
+          const retryRemainingMs = deadline - nowMs()
+          if (
+            round === 0
+            && routeInfo.canFallback
+            && retryRemainingMs >= MIN_ROUND_BUDGET_MS
+            && shouldFallbackModelError(callErr)
+          ) {
+            routeFallback = true
+            activeModel = config.model
+            activeConfig = config
+            routeInfo = {
+              ...routeInfo,
+              model: config.model,
+              canFallback: false,
+              reason: `${routeInfo.reason}_fallback`,
+            }
+            responseData = await callDeepSeek({
+              fetchImpl,
+              config: activeConfig,
+              messages: conversation,
+              tools: canCallTools ? tools.definitions : [],
+              toolChoice: canCallTools ? 'auto' : 'none',
+              timeoutMs: Math.min(config.singleTimeoutMs, retryRemainingMs),
+            })
+          } else {
+            throw callErr
+          }
+        }
 
         promptTokens += Number(responseData?.usage?.prompt_tokens || 0)
         completionTokens += Number(responseData?.usage?.completion_tokens || 0)
@@ -1922,6 +2060,9 @@ export function createAiAssistantRouter({
         requestId,
         user: req.user,
         model: activeModel,
+        routeTier: routeInfo.tier,
+        routeReason: routeInfo.reason,
+        routeFallback,
         toolNames,
         toolRounds,
         status: 'ok',
@@ -2008,6 +2149,9 @@ export function createAiAssistantRouter({
         requestId,
         user: req.user,
         model: activeModel,
+        routeTier: routeInfo.tier,
+        routeReason: routeInfo.reason,
+        routeFallback,
         toolNames,
         toolRounds,
         status: status === 504 ? 'timeout' : status === 429 ? 'upstream_rate_limited' : 'error',
