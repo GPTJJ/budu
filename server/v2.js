@@ -155,8 +155,8 @@ export function itemRows(items) {
   return rows
 }
 
-async function findActiveTransferItem(row) {
-  const existing = await prisma.inventoryItem.findUnique({
+export async function findActiveTransferItem(row, db = prisma) {
+  const existing = await db.inventoryItem.findUnique({
     where: row.itemId ? { id: row.itemId } : { name: row.name },
     include: { productCategory: true },
   })
@@ -181,7 +181,7 @@ function transferItemBase(row, item) {
   }
 }
 
-function transferItemCreates(row, item) {
+export function transferItemCreates(row, item) {
   const packagingConfigured = item.transferBoxEnabled || item.transferPieceEnabled
   if (!row.usesUnitQuantities) {
     if (packagingConfigured) throw bad(`「${item.name}」请按箱/颗填写调拨数量`, 409)
@@ -251,7 +251,7 @@ function serializeTransferItems(items) {
   return result
 }
 
-function serializeTransfer(r) {
+export function serializeTransfer(r) {
   const items = serializeTransferItems(r.items)
   return {
     id: r.id,
@@ -1049,13 +1049,86 @@ async function createTransferRequest(req, res, testMode = false) {
 v2Router.post('/transfer-requests', wrap((req,res) => createTransferRequest(req,res)))
 v2Router.post('/order-purpose/test-transfer', wrap((req,res) => createTransferRequest(req,res,true)))
 
+export function buildTransferListWhere(user, statusParam = '') {
+  const transferAll = hasInventoryTransferAll(user)
+  const sf = transferAll ? null : storeFilter(user)
+  const status = String(statusParam || '').trim()
+  const where = { deletedAt: null }
+  if (status) {
+    where.status = status
+    if (!transferAll) {
+      if (status === 'draft') {
+        where.OR = [
+          { createdBy: user.username },
+          ...(user?.role === 'manager' && sf ? [{ toStoreKey: sf }] : []),
+        ]
+      } else {
+        where.OR = [{ fromStoreKey: sf }, { toStoreKey: sf }, { createdBy: user.username }]
+      }
+    }
+    return where
+  }
+  if (transferAll) return where
+  where.OR = [
+    { status: { not: 'draft' }, OR: [{ fromStoreKey: sf }, { toStoreKey: sf }, { createdBy: user.username }] },
+    { status: 'draft', createdBy: user.username },
+    ...(user?.role === 'manager' && sf ? [{ status: 'draft', toStoreKey: sf }] : []),
+  ]
+  return where
+}
+
+export async function submitTransferDraft({
+  id,
+  user,
+  db = prisma,
+  notifyGroup = deliverTransferRequestNotification,
+  assertOperatingStoresFn = assertOperatingStores,
+}) {
+  if (!user || user.role === 'public' || !hasModuleAccess(user, MODULE_KEYS.INVENTORY_TRANSFER)) {
+    throw bad('无权限', 403)
+  }
+  const t = await db.transferRequest.findUnique({ where: { id } })
+  if (!t) throw bad('调拨不存在', 404)
+  if (t.deletedAt) throw bad('已删除调拨不可继续操作', 409)
+  const transferAdmin = hasInventoryTransferAll(user)
+  const canSubmitDraft = transferAdmin
+    || t.createdBy === user.username
+    || canManageTransferStore(user, t.toStoreKey)
+  if (!canSubmitDraft) throw bad('无权限提交该调拨草稿', 403)
+  if (t.status !== 'draft') throw bad('仅草稿状态的调拨单可正式提交', 409)
+
+  const submitted = await db.$transaction(async (tx) => {
+    await assertOperatingStoresFn(tx, [t.fromStoreKey, t.toStoreKey], { lock: true })
+    const claimed = await tx.transferRequest.updateMany({
+      where: { id: t.id, status: 'draft', deletedAt: null },
+      data: { status: 'pending', updatedAt: new Date() },
+    })
+    if (claimed.count !== 1) throw bad('该草稿已提交或状态已变化', 409)
+    return tx.transferRequest.findUnique({
+      where: { id: t.id },
+      include: { items: { include: { item: true } }, fromStore: true, toStore: true },
+    })
+  })
+
+  const serialized = serializeTransfer(submitted)
+  if (isTestOrderPurpose(submitted.purpose)) {
+    return { request: serialized, notificationResult: { ok: true, status: 'skipped', reason: 'TEST_ORDER_NO_EXTERNAL_NOTIFICATION' } }
+  }
+  const notificationResult = await notifyGroup({ transfer: serialized }).catch((error) => ({
+    ok: false,
+    status: 'failed',
+    reason: String(error?.message || 'transfer notification failed').slice(0, 200),
+  }))
+  if (!notificationResult.ok) {
+    console.error('[transfer-notification]', submitted.id, notificationResult.status, notificationResult.reason || '')
+  }
+  return { request: serialized, notificationResult }
+}
+
 v2Router.get('/transfer-requests', wrap(async (req, res) => {
   if (!dbReady()) throw bad('数据库未配置', 503)
   if (req.user?.role === 'public') throw bad('无权限', 403)
-  const sf = hasInventoryTransferAll(req.user) ? null : storeFilter(req.user)
-  const where = { deletedAt: null }
-  if (sf) where.OR = [{ fromStoreKey: sf }, { toStoreKey: sf }, { createdBy: req.user.username }]
-  if (req.query.status) where.status = String(req.query.status)
+  const where = buildTransferListWhere(req.user, req.query.status)
   const rows = await prisma.transferRequest.findMany({
     where,
     include: { items: { include: { item: true } }, fromStore: true, toStore: true },
@@ -1070,14 +1143,39 @@ v2Router.get('/transfer-requests', wrap(async (req, res) => {
   })
 }))
 
+v2Router.post('/transfer-requests/:id/submit', wrap(async (req, res) => {
+  if (!dbReady()) throw bad('数据库未配置', 503)
+  const { request } = await submitTransferDraft({ id: req.params.id, user: req.user })
+  res.json({ ok: true, request })
+}))
+
 v2Router.delete('/transfer-requests/:id', wrap(async (req, res) => {
   if (!dbReady()) throw bad('数据库未配置', 503)
   const t = await prisma.transferRequest.findUnique({ where: { id: req.params.id } })
   if (!t) throw bad('调拨不存在', 404)
   if (t.deletedAt) throw bad('已删除调拨不可继续操作', 409)
   const transferAdmin = hasInventoryTransferAll(req.user)
+  if (t.status === 'draft') {
+    const canDeleteDraft = transferAdmin
+      || t.createdBy === req.user.username
+      || canManageTransferStore(req.user, t.toStoreKey)
+    if (!canDeleteDraft) throw bad('无权限删除该调拨草稿', 403)
+    const deleted = await prisma.$transaction(async (tx) => {
+      const now = new Date()
+      const claimed = await tx.transferRequest.updateMany({
+        where: { id: t.id, status: 'draft', deletedAt: null },
+        data: { deletedAt: now, deletedBy: req.user.username, deleteReason: '删除调拨草稿', updatedAt: now },
+      })
+      if (claimed.count !== 1) throw bad('当前状态不可删除草稿', 409)
+      return tx.transferRequest.findUnique({
+        where: { id: t.id },
+        include: { items: { include: { item: true } }, fromStore: true, toStore: true },
+      })
+    })
+    return res.json({ ok: true, request: serializeTransfer(deleted), deleted: true })
+  }
   if (!transferAdmin && t.createdBy !== req.user.username) throw bad('无权限', 403)
-  if (t.status !== 'pending') throw bad('仅待备货调拨可撤回', 409)
+  if (t.status !== 'pending') throw bad('仅草稿或待备货调拨可撤回', 409)
   const updated = await prisma.$transaction(async (tx) => {
     await assertClosedStoreMaintenance(tx, [t.fromStoreKey, t.toStoreKey], req.user)
     const claimed = await tx.transferRequest.updateMany({

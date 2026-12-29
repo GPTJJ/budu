@@ -9,6 +9,7 @@ import {
   Clock,
   Loader2,
   Trash2,
+  Truck,
   XCircle,
 } from 'lucide-react'
 import { api } from '../../utils/api'
@@ -51,6 +52,7 @@ export default function AiActionProposalCard({ proposal, onStatusChange }) {
   const isCash = proposal?.actionType === 'daily_cash_count'
   const isInventory = proposal?.actionType === 'daily_inventory_count'
   const isWaste = proposal?.actionType === 'store_waste'
+  const isTransferDraft = proposal?.actionType === 'transfer_draft'
   const status = String(proposal?.status || 'PENDING').toUpperCase()
 
   const [nowMs, setNowMs] = useState(() => Date.now())
@@ -98,6 +100,8 @@ export default function AiActionProposalCard({ proposal, onStatusChange }) {
   const visibleInventoryItems = expandedItems ? inventoryItems : inventoryItems.slice(0, 6)
   const wasteItems = isWaste && Array.isArray(preview.items) ? preview.items : []
   const visibleWasteItems = expandedItems ? wasteItems : wasteItems.slice(0, 6)
+  const transferItems = isTransferDraft && Array.isArray(preview.items) ? preview.items : []
+  const visibleTransferItems = expandedItems ? transferItems : transferItems.slice(0, 6)
   const cashDenominations = Array.isArray(preview.denominations) ? preview.denominations : []
   const warnings = Array.isArray(preview.warnings) ? preview.warnings : []
 
@@ -189,7 +193,7 @@ export default function AiActionProposalCard({ proposal, onStatusChange }) {
   const statusBadge = (() => {
     if (effectiveStatus === 'CONFIRMED') {
       return {
-        label: isWaste ? '已报损' : '已录入',
+        label: isWaste ? '已报损' : isTransferDraft ? '已存草稿' : '已录入',
         cls: 'border-emerald-200 bg-emerald-50 text-emerald-700',
       }
     }
@@ -219,8 +223,12 @@ export default function AiActionProposalCard({ proposal, onStatusChange }) {
     }
     if (effectiveStatus === 'EXECUTING') {
       return {
-        label: isWaste ? '报损中…' : '录入中…',
-        cls: isWaste ? 'border-rose-200 bg-rose-50 text-rose-700' : 'border-budu-200 bg-budu-50 text-budu-700',
+        label: isWaste ? '报损中…' : isTransferDraft ? '保存中…' : '录入中…',
+        cls: isWaste
+          ? 'border-rose-200 bg-rose-50 text-rose-700'
+          : isTransferDraft
+            ? 'border-sky-200 bg-sky-50 text-sky-700'
+            : 'border-budu-200 bg-budu-50 text-budu-700',
       }
     }
     const cd = formatCountdown(proposal?.expiresAt, nowMs)
@@ -233,6 +241,9 @@ export default function AiActionProposalCard({ proposal, onStatusChange }) {
   const confirmResult = proposal?.result || null
   const resultActionLabel = (() => {
     if (!confirmResult) return ''
+    if (confirmResult.action === 'transfer_draft') {
+      return '已存调拨草稿（未发企微群）'
+    }
     if (confirmResult.action === 'store_waste') {
       return confirmResult.totalQuantity ? `已报损扣减（共 ${confirmResult.totalQuantity} 件）` : '已报损并扣减库存'
     }
@@ -251,7 +262,7 @@ export default function AiActionProposalCard({ proposal, onStatusChange }) {
   const cardBorderCls = effectiveStatus === 'CONFIRMED'
     ? 'border-emerald-200/90 bg-emerald-50/95'
     : effectiveStatus === 'PENDING'
-      ? (isWaste ? 'border-rose-200/90 bg-white' : 'border-budu-200/90 bg-white')
+      ? (isWaste ? 'border-rose-200/90 bg-white' : isTransferDraft ? 'border-sky-200/90 bg-white' : 'border-budu-200/90 bg-white')
       : 'border-slate-200/90 bg-slate-50/95'
 
   return (
@@ -268,19 +279,23 @@ export default function AiActionProposalCard({ proposal, onStatusChange }) {
             className={`mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-lg ${
               isWaste
                 ? 'bg-rose-50 text-rose-600'
-                : isCash
-                  ? 'bg-amber-50 text-amber-700'
-                  : 'bg-budu-50 text-budu-600'
+                : isTransferDraft
+                  ? 'bg-sky-50 text-sky-600'
+                  : isCash
+                    ? 'bg-amber-50 text-amber-700'
+                    : 'bg-budu-50 text-budu-600'
             }`}
           >
-            {isWaste ? <Trash2 className="h-4 w-4" /> : isCash ? <Banknote className="h-4 w-4" /> : <ClipboardCheck className="h-4 w-4" />}
+            {isWaste ? <Trash2 className="h-4 w-4" /> : isTransferDraft ? <Truck className="h-4 w-4" /> : isCash ? <Banknote className="h-4 w-4" /> : <ClipboardCheck className="h-4 w-4" />}
           </span>
           <div className="min-w-0">
             <p className="text-[12.5px] font-bold leading-snug text-ink">
-              {preview.title || (isWaste ? '门店报损确认' : isCash ? '现金盘点录入' : '每日盘点录入')}
+              {preview.title || (isWaste ? '门店报损确认' : isTransferDraft ? '调拨草稿确认' : isCash ? '现金盘点录入' : '每日盘点录入')}
             </p>
             <p className="mt-0.5 break-words text-[10.5px] leading-snug text-ink-tertiary">
-              {proposal?.storeName || proposal?.storeKey} · {proposal?.businessDate}
+              {isTransferDraft && preview.fromStoreName && preview.toStoreName
+                ? `${preview.fromStoreName} → ${preview.toStoreName} · ${proposal?.businessDate}`
+                : `${proposal?.storeName || proposal?.storeKey} · ${proposal?.businessDate}`}
             </p>
           </div>
         </div>
@@ -344,7 +359,18 @@ export default function AiActionProposalCard({ proposal, onStatusChange }) {
           </span>
         </div>
       )}
-      {!isWaste && warnings.length > 0 && isPending && (
+      {isTransferDraft && isPending && (
+        <div
+          data-testid="proposal-transfer-draft-notice"
+          className="mt-2.5 flex items-start gap-1.5 rounded-xl border border-sky-200 bg-sky-50/90 px-2.5 py-2 text-[11px] font-medium leading-snug text-sky-900"
+        >
+          <Truck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-600" />
+          <span className="min-w-0 break-words">
+            {warnings[0] || '仅保存为草稿，不会发送企微备货群提醒。确认后可前往「门店调拨 → 草稿」核对并正式提交。'}
+          </span>
+        </div>
+      )}
+      {!isWaste && !isTransferDraft && warnings.length > 0 && isPending && (
         <div className="mt-2.5 space-y-1 rounded-xl border border-amber-200/80 bg-amber-50/75 px-2.5 py-2 text-[11px] leading-snug text-amber-900">
           {warnings.map((w, idx) => (
             <p key={idx} className="flex items-start gap-1.5">
@@ -408,6 +434,55 @@ export default function AiActionProposalCard({ proposal, onStatusChange }) {
                 </>
               )}
             </button>
+          )}
+        </div>
+      )}
+
+      {/* 调拨草稿明细 */}
+      {isTransferDraft && transferItems.length > 0 && (
+        <div className="mt-2.5 overflow-hidden rounded-xl border border-sky-200/70 bg-sky-50/25">
+          <div className="flex items-center justify-between border-b border-sky-200/60 bg-white/85 px-2.5 py-1.5 text-[10.5px] font-semibold text-ink-tertiary">
+            <span>{preview.fromStoreName} → {preview.toStoreName}</span>
+            <span className="tabular-nums text-sky-700">共 {preview.itemCount || transferItems.length} 种</span>
+          </div>
+          <div className="divide-y divide-sky-100/80">
+            {visibleTransferItems.map((it) => (
+              <div key={it.itemId || it.itemName} className="flex items-center justify-between gap-2 px-2.5 py-2 text-[11.5px]">
+                <div className="min-w-0 flex-1">
+                  <p className="truncate font-semibold text-ink">
+                    <span className="text-[10.5px] font-normal text-ink-tertiary">{it.categoryLabel || (it.category === 'material' ? '物料' : '产品')} · </span>
+                    {it.itemName}
+                  </p>
+                  {it.note && <p className="mt-0.5 break-words text-[10.5px] text-ink-secondary">备注：{it.note}</p>}
+                </div>
+                <div className="flex shrink-0 flex-col items-end gap-0.5 tabular-nums">
+                  <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[10.5px] font-bold text-sky-800">{it.quantityLabel}</span>
+                  {it.estWeightLabel && <span className="text-[9.5px] text-ink-tertiary">{it.estWeightLabel}</span>}
+                </div>
+              </div>
+            ))}
+          </div>
+          {transferItems.length > 6 && (
+            <button
+              type="button"
+              onClick={() => setExpandedItems((prev) => !prev)}
+              className="flex w-full items-center justify-center gap-1 border-t border-sky-200/60 bg-white/85 py-1.5 text-[11px] font-medium text-ink-secondary hover:text-ink"
+            >
+              {expandedItems ? (
+                <>
+                  收起明细 <ChevronUp className="h-3.5 w-3.5" />
+                </>
+              ) : (
+                <>
+                  展开其余 {transferItems.length - 6} 项 <ChevronDown className="h-3.5 w-3.5" />
+                </>
+              )}
+            </button>
+          )}
+          {preview.note && (
+            <div className="border-t border-sky-100/80 bg-white/80 px-2.5 py-1.5 text-[10.5px] text-ink-secondary">
+              整单备注：{preview.note}
+            </div>
           )}
         </div>
       )}
@@ -650,16 +725,18 @@ export default function AiActionProposalCard({ proposal, onStatusChange }) {
             className={`inline-flex min-h-[38px] flex-[1.7] items-center justify-center gap-1.5 rounded-xl px-3 text-[12px] font-bold text-white shadow-sm transition active:scale-[0.99] disabled:opacity-55 ${
               isWaste
                 ? 'bg-rose-600 hover:bg-rose-700'
-                : 'bg-budu-500 hover:bg-budu-600'
+                : isTransferDraft
+                  ? 'bg-sky-600 hover:bg-sky-700'
+                  : 'bg-budu-500 hover:bg-budu-600'
             }`}
           >
             {busy === 'confirm' ? (
               <>
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                {isWaste ? '报损中…' : '录入中…'}
+                {isWaste ? '报损中…' : isTransferDraft ? '保存中…' : '录入中…'}
               </>
             ) : (
-              isWaste ? '确认报损' : '确认录入'
+              isWaste ? '确认报损' : isTransferDraft ? '保存调拨草稿' : '确认录入'
             )}
           </button>
         </div>

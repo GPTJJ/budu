@@ -23,12 +23,16 @@ import {
 import { STORE_EARLIEST_TIMES } from './daily-inventory-seed.js'
 import {
   ACTION_TYPES,
+  canCreateTransferDraftForStore,
   canStoreWasteAccessStore,
   formatStoreWasteAuditReason,
+  formatTransferDraftNote,
   hasStoreWasteModuleAccess,
+  hasTransferDraftModuleAccess,
   isStoreWasteManager,
   serializeActionProposalForClient,
 } from './ai-actions.js'
+import { transferItemCreates } from './v2.js'
 import { listApprovalRequests as defaultListApprovalRequests } from './approvals.js'
 import { listStockAlerts as defaultListStockAlerts, summarizePendingStoreServices as defaultSummarizePendingStoreServices } from './v2.js'
 import { listScheduleShifts as defaultListScheduleShifts } from './schedule.js'
@@ -770,6 +774,76 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
           },
         },
         required: ['items'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'propose_transfer_draft',
+      description: '为「门店调拨」生成保存为草稿（status="draft"）的待确认提案卡（绝不直接创建调拨单，且确认后也仅存草稿、绝不推送企业微信备货群！）。权限按调入门店校验（INVENTORY_TRANSFER 模块 + hasInventoryTransferAll 或绑定调入门店）。调出门店与调入门店不能相同且均须营业中。严格校验货品已在调拨清单启用且遵守箱/颗包装规格（已开启整箱/散颗包装的货品严禁按普通件数 quantity 填写）；模糊/重名/未启用/规格错误必须返回 needsClarification=true 并向用户反问，严禁猜测。生成提案卡后，必须提醒用户核对方向、货品单位与备注，点击「保存调拨草稿」仅落草稿，后续需前往调拨页人工正式提交才会发企微备货群。',
+      parameters: {
+        type: 'object',
+        properties: {
+          fromStoreName: {
+            type: 'string',
+            description: '调出门店名称或 key（必填，须为营业中门店且不能与调入门店相同）。',
+          },
+          toStoreName: {
+            type: 'string',
+            description: '调入门店名称或 key（可选：若当前账号仅绑定 1 家可调入门店可省略；有多家或具全店调拨权限且未指定时会反问）。',
+          },
+          note: {
+            type: 'string',
+            description: '可选，整单备注（写入时自动加 [柚白] 审计前缀）。',
+          },
+          items: {
+            type: 'array',
+            description: '调拨货品明细（1–50 项）。普通货品传 quantity；开启整箱/散颗包装规格的货品必须传 boxQuantity 和/或 pieceQuantity。',
+            minItems: 1,
+            maxItems: 50,
+            items: {
+              type: 'object',
+              properties: {
+                itemName: {
+                  type: 'string',
+                  description: '货品名称（必须匹配已启用调拨的货品）。',
+                },
+                category: {
+                  type: 'string',
+                  enum: ['product', 'material'],
+                  description: '可选，货品类别（用于消歧同名产品/物料）。',
+                },
+                quantity: {
+                  type: 'integer',
+                  minimum: 1,
+                  maximum: 999999,
+                  description: '仅适用于未开启箱/颗包装规格的普通货品/物料（正整数件数）。',
+                },
+                boxQuantity: {
+                  type: 'integer',
+                  minimum: 0,
+                  maximum: 999999,
+                  description: '整箱数量（仅适用于已启用整箱调拨的包装货品）。',
+                },
+                pieceQuantity: {
+                  type: 'integer',
+                  minimum: 0,
+                  maximum: 999999,
+                  description: '散颗数量（仅适用于已启用散颗调拨的包装货品）。',
+                },
+                note: {
+                  type: 'string',
+                  description: '可选，单行备注（最多 100 字）。',
+                },
+              },
+              required: ['itemName'],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ['fromStoreName', 'items'],
         additionalProperties: false,
       },
     },
@@ -2821,6 +2895,7 @@ export function createAiToolRegistry({
         },
       }
       if (statusFilter) where.status = statusFilter
+      else where.status = { not: 'draft' }
       if (requestedStore) {
         if (direction === 'in') where.toStoreKey = requestedStore
         else if (direction === 'out') where.fromStoreKey = requestedStore
@@ -4280,6 +4355,352 @@ export function createAiToolRegistry({
         itemCount: resolvedItems.length,
         totalQuantity,
         hint: '仅已生成门店报损待确认卡，尚未扣减库存。报损不可撤销，请提醒用户核对下方卡片的「当前库存 → 扣减后库存」与原因并点击「确认报损」才会扣库，严禁声称已报损或已扣库。',
+      }
+    },
+
+    async propose_transfer_draft(user, args = {}, context = null) {
+      if (!hasTransferDraftModuleAccess(user)) {
+        return { ok: false, status: 403, code: 'MODULE_FORBIDDEN', error: '当前账号无门店调拨权限' }
+      }
+      if (!actionStore) {
+        return { ok: false, status: 503, error: '提案服务尚未就绪' }
+      }
+
+      const rawItems = Array.isArray(args.items) ? args.items : []
+      if (rawItems.length === 0 || rawItems.length > 50) {
+        return { ok: false, status: 400, error: '请提供 1–50 项调拨货品明细' }
+      }
+
+      const operatingStores = await listDailyInventoryOperatingStores(db)
+      if (!Array.isArray(operatingStores) || operatingStores.length === 0) {
+        return { ok: false, status: 400, error: '当前暂无营业中门店' }
+      }
+
+      const accessibleToStores = operatingStores.filter((s) => canCreateTransferDraftForStore(user, s.key))
+      if (accessibleToStores.length === 0) {
+        return { ok: false, status: 403, code: 'STORE_FORBIDDEN', error: '当前账号无权为任何营业中门店创建调拨草稿' }
+      }
+
+      const matchStoreFromPool = (pool, rawName) => {
+        const token = normalizeInventoryMatchToken(rawName)
+        const exact = pool.filter((s) => (
+          normalizeInventoryMatchToken(s.key) === token
+          || normalizeInventoryMatchToken(s.name) === token
+        ))
+        if (exact.length === 1) return { store: exact[0], candidates: [] }
+        const fuzzy = pool.filter((s) => (
+          normalizeInventoryMatchToken(s.name).includes(token)
+          || normalizeInventoryMatchToken(s.key).includes(token)
+          || (token.length >= 2 && token.includes(normalizeInventoryMatchToken(s.name)))
+        ))
+        if (fuzzy.length === 1) return { store: fuzzy[0], candidates: [] }
+        return { store: null, candidates: fuzzy }
+      }
+
+      const rawToStoreName = String(args.toStoreName || '').trim()
+      let toStore = null
+      if (!rawToStoreName) {
+        if (accessibleToStores.length === 1) {
+          toStore = accessibleToStores[0]
+        } else {
+          return {
+            ok: false,
+            proposalCreated: false,
+            needsClarification: true,
+            error: '请先说明要调入哪家门店',
+            storeCandidates: accessibleToStores.map((s) => ({ key: s.key, name: s.name })),
+          }
+        }
+      } else {
+        const res = matchStoreFromPool(accessibleToStores, rawToStoreName)
+        if (res.store) {
+          toStore = res.store
+        } else if (res.candidates.length > 1) {
+          return {
+            ok: false,
+            proposalCreated: false,
+            needsClarification: true,
+            error: `调入门店「${rawToStoreName}」匹配到多家门店，请确认具体门店`,
+            storeCandidates: res.candidates.map((s) => ({ key: s.key, name: s.name })),
+          }
+        } else {
+          const matchedOther = matchStoreFromPool(operatingStores, rawToStoreName)
+          if (matchedOther.store) {
+            return { ok: false, status: 403, code: 'STORE_FORBIDDEN', error: `无权为「${matchedOther.store.name}」创建调拨草稿` }
+          }
+          return {
+            ok: false,
+            proposalCreated: false,
+            needsClarification: true,
+            error: `未找到调入门店「${rawToStoreName}」，请从以下可调入门店选择`,
+            storeCandidates: accessibleToStores.map((s) => ({ key: s.key, name: s.name })),
+          }
+        }
+      }
+
+      const rawFromStoreName = String(args.fromStoreName || '').trim()
+      if (!rawFromStoreName) {
+        return {
+          ok: false,
+          proposalCreated: false,
+          needsClarification: true,
+          error: '请先说明从哪家门店调出',
+          storeCandidates: operatingStores.filter((s) => s.key !== toStore.key).map((s) => ({ key: s.key, name: s.name })),
+        }
+      }
+      const fromRes = matchStoreFromPool(operatingStores, rawFromStoreName)
+      if (!fromRes.store) {
+        return {
+          ok: false,
+          proposalCreated: false,
+          needsClarification: true,
+          error: fromRes.candidates.length > 1
+            ? `调出门店「${rawFromStoreName}」匹配到多家门店，请确认具体门店`
+            : `未找到营业中的调出门店「${rawFromStoreName}」，请确认门店名称`,
+          storeCandidates: (fromRes.candidates.length > 1 ? fromRes.candidates : operatingStores.filter((s) => s.key !== toStore.key))
+            .map((s) => ({ key: s.key, name: s.name })),
+        }
+      }
+      const fromStore = fromRes.store
+
+      if (fromStore.key === toStore.key) {
+        return {
+          ok: false,
+          proposalCreated: false,
+          status: 400,
+          code: 'SAME_STORE_FORBIDDEN',
+          error: '调出门店不能与调入门店相同，请确认调拨方向',
+        }
+      }
+
+      const activeItems = await db.inventoryItem.findMany({
+        where: { transferEnabled: true },
+        include: { productCategory: true },
+      })
+
+      const resolvedItems = []
+      const ambiguousItems = []
+      const unmatchedItems = []
+      const invalidItems = []
+      const seenIds = new Set()
+
+      for (const entry of rawItems) {
+        const queryName = String(entry?.itemName || '').trim()
+        if (!queryName) {
+          invalidItems.push({ queryName: '', reason: '货品名称不能为空' })
+          continue
+        }
+        const categoryFilter = entry?.category === 'product' || entry?.category === 'material'
+          ? entry.category
+          : ''
+        const pool = categoryFilter
+          ? activeItems.filter((it) => it.category === categoryFilter)
+          : activeItems
+
+        const qToken = normalizeInventoryMatchToken(queryName)
+        const exactHits = pool.filter((it) => normalizeInventoryMatchToken(it.name) === qToken)
+        let matched = null
+        if (exactHits.length === 1) {
+          matched = exactHits[0]
+        } else if (exactHits.length > 1) {
+          ambiguousItems.push({
+            queryName,
+            reason: '存在多个同名可调拨货品，请指明类别或完整名称',
+            candidates: exactHits.slice(0, 8).map((it) => ({
+              itemId: it.id,
+              itemName: it.name,
+              category: it.category,
+            })),
+          })
+          continue
+        } else {
+          const fuzzyHits = pool.filter((it) => {
+            const itToken = normalizeInventoryMatchToken(it.name)
+            return itToken.includes(qToken) || (qToken.length >= 2 && qToken.includes(itToken))
+          })
+          if (fuzzyHits.length === 1) {
+            matched = fuzzyHits[0]
+          } else if (fuzzyHits.length > 1) {
+            ambiguousItems.push({
+              queryName,
+              reason: `匹配到 ${fuzzyHits.length} 个相近可调拨货品，请确认具体哪一项`,
+              candidates: fuzzyHits.slice(0, 8).map((it) => ({
+                itemId: it.id,
+                itemName: it.name,
+                category: it.category,
+              })),
+            })
+            continue
+          } else {
+            unmatchedItems.push({
+              queryName,
+              reason: `在已启用调拨的货品清单中未找到「${queryName}」（可能已停用或未开启调拨）`,
+            })
+            continue
+          }
+        }
+
+        if (seenIds.has(matched.id)) {
+          invalidItems.push({ queryName: matched.name, reason: '同一调拨草稿内重复出现该货品，请合并数量后重试' })
+          continue
+        }
+        seenIds.add(matched.id)
+
+        const hasBox = entry?.boxQuantity !== undefined && entry?.boxQuantity !== null
+        const hasPiece = entry?.pieceQuantity !== undefined && entry?.pieceQuantity !== null
+        const usesUnitQuantities = hasBox || hasPiece
+        const boxQuantity = hasBox ? Number(entry.boxQuantity) : 0
+        const pieceQuantity = hasPiece ? Number(entry.pieceQuantity) : 0
+        const legacyQty = usesUnitQuantities ? null : Number(entry?.quantity)
+        const itemNote = entry?.note === undefined || entry?.note === null ? '' : String(entry.note).trim().slice(0, 100)
+
+        if (usesUnitQuantities) {
+          if (!Number.isInteger(boxQuantity) || boxQuantity < 0 || boxQuantity > 999999) {
+            invalidItems.push({ queryName: matched.name, reason: '箱数应为 0–999999 的整数' })
+            continue
+          }
+          if (!Number.isInteger(pieceQuantity) || pieceQuantity < 0 || pieceQuantity > 999999) {
+            invalidItems.push({ queryName: matched.name, reason: '散颗数应为 0–999999 的整数' })
+            continue
+          }
+          if (boxQuantity === 0 && pieceQuantity === 0) {
+            invalidItems.push({ queryName: matched.name, reason: '箱数和散颗数不能同时为 0' })
+            continue
+          }
+        } else if (!Number.isInteger(legacyQty) || legacyQty < 1 || legacyQty > 999999) {
+          invalidItems.push({ queryName: matched.name, reason: '数量应为 1–999999 的正整数' })
+          continue
+        }
+
+        const rowInput = {
+          itemId: matched.id,
+          name: matched.name,
+          category: matched.category,
+          quantity: legacyQty,
+          boxQuantity,
+          pieceQuantity,
+          usesUnitQuantities,
+          note: itemNote,
+        }
+        try {
+          const createRows = transferItemCreates(rowInput, matched)
+          const estWeightGrams = createRows.reduce(
+            (sum, r) => sum + Number(r.quantity || 0) * Number(r.unitWeightGramsSnapshot || 0),
+            0,
+          )
+          const quantityLabel = usesUnitQuantities
+            ? [boxQuantity > 0 ? `${boxQuantity}箱` : '', pieceQuantity > 0 ? `${pieceQuantity}颗` : ''].filter(Boolean).join(' + ')
+            : `${legacyQty}件`
+          resolvedItems.push({
+            item: matched,
+            rowInput,
+            quantityLabel,
+            estWeightGrams,
+          })
+        } catch (err) {
+          const packagingUnits = [
+            matched.transferBoxEnabled ? '整箱（boxQuantity）' : '',
+            matched.transferPieceEnabled ? '散颗（pieceQuantity）' : '',
+          ].filter(Boolean).join(' / ')
+          invalidItems.push({
+            queryName: matched.name,
+            code: !usesUnitQuantities && (matched.transferBoxEnabled || matched.transferPieceEnabled)
+              ? 'PACKAGING_UNIT_REQUIRED'
+              : 'INVALID_PACKAGING',
+            reason: packagingUnits && !usesUnitQuantities
+              ? `${err?.message || '请按箱/颗填写调拨数量'}（该货品支持：${packagingUnits}）`
+              : (err?.message || '包装规格校验未通过'),
+          })
+        }
+      }
+
+      if (ambiguousItems.length > 0 || unmatchedItems.length > 0 || invalidItems.length > 0) {
+        return {
+          ok: false,
+          proposalCreated: false,
+          needsClarification: true,
+          fromStoreName: fromStore.name,
+          toStoreName: toStore.name,
+          ambiguousItems,
+          unmatchedItems,
+          invalidItems,
+          error: '存在需确认或不符合调拨规格的货品明细，请向用户反问澄清后再重新生成调拨草稿确认卡。',
+        }
+      }
+
+      const todayStr = getShanghaiNow().dateStr
+      const auditNote = formatTransferDraftNote(args.note)
+
+      const payloadJson = {
+        fromStoreKey: fromStore.key,
+        toStoreKey: toStore.key,
+        note: auditNote,
+        items: resolvedItems.map(({ rowInput }) => ({
+          itemId: rowInput.itemId,
+          name: rowInput.name,
+          category: rowInput.category,
+          note: rowInput.note,
+          ...(rowInput.usesUnitQuantities
+            ? { boxQuantity: rowInput.boxQuantity, pieceQuantity: rowInput.pieceQuantity }
+            : { quantity: rowInput.quantity }),
+        })),
+      }
+
+      const previewJson = {
+        title: '调拨草稿确认',
+        fromStoreKey: fromStore.key,
+        fromStoreName: fromStore.name,
+        toStoreKey: toStore.key,
+        toStoreName: toStore.name,
+        itemCount: resolvedItems.length,
+        note: auditNote,
+        draftOnly: true,
+        warnings: ['仅保存为草稿，不会发送企微备货群提醒。确认后可前往「门店调拨 → 草稿」核对并正式提交。'],
+        items: resolvedItems.map(({ item, rowInput, quantityLabel, estWeightGrams }) => ({
+          itemId: item.id,
+          itemName: item.name,
+          category: item.category,
+          categoryLabel: item.category === 'product' ? '产品' : '物料',
+          quantityLabel,
+          estWeightLabel: estWeightGrams > 0 ? `约${(estWeightGrams / 1000).toFixed(2)}kg` : '',
+          note: rowInput.note,
+        })),
+      }
+
+      const proposal = await actionStore.createProposal({
+        actionType: ACTION_TYPES.TRANSFER_DRAFT,
+        user,
+        storeKey: toStore.key,
+        storeName: `${fromStore.name} → ${toStore.name}`,
+        businessDate: todayStr,
+        baseVersion: 0,
+        baseSnapshotJson: {
+          fromStoreKey: fromStore.key,
+          toStoreKey: toStore.key,
+          itemIds: resolvedItems.map((r) => r.item.id),
+        },
+        payloadJson,
+        previewJson,
+        conversationId: context?.conversationId || null,
+        messageId: context?.messageId || null,
+      })
+
+      const card = serializeActionProposalForClient(proposal)
+      if (context && Array.isArray(context.actionProposals) && card) {
+        context.actionProposals.push(card)
+      }
+
+      return {
+        ok: true,
+        proposalCreated: true,
+        persisted: false,
+        notificationSent: false,
+        actionId: card.id,
+        fromStoreName: fromStore.name,
+        toStoreName: toStore.name,
+        itemCount: resolvedItems.length,
+        note: auditNote,
+        hint: '仅已生成调拨草稿待确认卡，尚未写入数据库，且保存草稿后不会发送企微备货群提醒。请提醒用户核对方向、货品数量单位与备注，点击「保存调拨草稿」落草稿；后续需在门店调拨页手动点击「正式提交」才会推送备货群。',
       }
     },
   }

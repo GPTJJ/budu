@@ -1,6 +1,7 @@
 const roundQty = (value) => Math.round((Number(value) || 0) * 100) / 100
 
 export const TRANSFER_STATUS_LABEL = {
+  draft: '草稿',
   pending: '待备货',
   shipped: '已发货',
   in_transit: '已发货',

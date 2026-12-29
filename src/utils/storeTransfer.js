@@ -1,4 +1,5 @@
 export const TRANSFER_VIEW_STATUS = Object.freeze({
+  draft: 'draft',
   pending: 'pending',
   shipped: 'shipped',
   completed: 'shipped',
@@ -9,6 +10,7 @@ export const TRANSFER_VIEW_STATUS = Object.freeze({
 })
 
 export const TRANSFER_VIEW_STATUS_LABEL = Object.freeze({
+  draft: '草稿',
   pending: '待备货',
   shipped: '已发货',
   canceled: '已撤回',

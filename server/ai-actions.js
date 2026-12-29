@@ -7,9 +7,25 @@
 import { Router } from 'express'
 import crypto from 'node:crypto'
 import { prisma, dbReady } from './pg.js'
-import { canUseAiAssistant, hasModuleAccess, isSuperUser, MODULE_KEYS } from '../shared/accountPermissions.js'
-import { assertOperatingStore as defaultAssertOperatingStore } from './store-operation-policy.js'
-import { maybeAlertLowStock as defaultMaybeAlertLowStock } from './v2.js'
+import {
+  canAccessTransferStore,
+  canUseAiAssistant,
+  hasInventoryTransferAll,
+  hasModuleAccess,
+  isSuperUser,
+  MODULE_KEYS,
+} from '../shared/accountPermissions.js'
+import {
+  assertOperatingStore as defaultAssertOperatingStore,
+  assertOperatingStores as defaultAssertOperatingStores,
+} from './store-operation-policy.js'
+import {
+  findActiveTransferItem,
+  itemRows,
+  maybeAlertLowStock as defaultMaybeAlertLowStock,
+  serializeTransfer,
+  transferItemCreates,
+} from './v2.js'
 import {
   assertDailyInventoryStoreAccess,
   commitDailyCashClosing,
@@ -26,6 +42,7 @@ export const ACTION_TYPES = Object.freeze({
   DAILY_INVENTORY_COUNT: 'daily_inventory_count',
   DAILY_CASH_COUNT: 'daily_cash_count',
   STORE_WASTE: 'store_waste',
+  TRANSFER_DRAFT: 'transfer_draft',
 })
 
 export const DEFAULT_PROPOSAL_TTL_MS = 15 * 60 * 1000
@@ -54,6 +71,24 @@ export function formatStoreWasteAuditReason(rawReason) {
     .trim()
   if (!clean) return ''
   return `${YOUBAI_AUDIT_PREFIX}${clean}`.slice(0, 100)
+}
+
+export function hasTransferDraftModuleAccess(user) {
+  if (!user || user.status === 'disabled' || user.role === 'public') return false
+  return hasModuleAccess(user, MODULE_KEYS.INVENTORY_TRANSFER)
+}
+
+export function canCreateTransferDraftForStore(user, toStoreKey) {
+  const cleanKey = String(toStoreKey || '').trim()
+  if (!cleanKey || !hasTransferDraftModuleAccess(user)) return false
+  return hasInventoryTransferAll(user) || canAccessTransferStore(user, cleanKey)
+}
+
+export function formatTransferDraftNote(rawNote) {
+  const clean = String(rawNote ?? '')
+    .replace(/^\s*\[柚白\]\s*/g, '')
+    .trim()
+  return `${YOUBAI_AUDIT_PREFIX}${clean || 'AI 调拨草稿'}`.slice(0, 200)
 }
 
 export const RECOVERABLE_CONFIRM_ERROR_CODES = Object.freeze(new Set([
@@ -425,6 +460,7 @@ export function createDefaultActionExecutors({
   getShanghaiNow = defaultGetShanghaiNow,
   ensureTemplates = undefined,
   assertOperatingStore = defaultAssertOperatingStore,
+  assertOperatingStores = defaultAssertOperatingStores,
   nowMs = () => Date.now(),
 } = {}) {
   return {
@@ -784,6 +820,70 @@ export function createDefaultActionExecutors({
         itemCount: records.length,
         totalQuantity,
         records,
+        source: 'youbai',
+      }
+    },
+
+    async [ACTION_TYPES.TRANSFER_DRAFT]({ tx, user, proposal }) {
+      if (!hasTransferDraftModuleAccess(user)) {
+        throw makeHttpError('当前账号无门店调拨权限', 403, 'MODULE_FORBIDDEN')
+      }
+      const payload = proposal.payloadJson || {}
+      const fromStoreKey = String(payload.fromStoreKey || '').trim()
+      const toStoreKey = String(payload.toStoreKey || proposal.storeKey || '').trim()
+      if (!fromStoreKey || !toStoreKey) {
+        throw makeHttpError('调拨草稿缺少调出或调入门店', 400, 'INVALID_PROPOSAL_PAYLOAD')
+      }
+      if (fromStoreKey === toStoreKey) {
+        throw makeHttpError('调出门店不能与调入门店相同', 400, 'SAME_STORE_FORBIDDEN')
+      }
+      if (!canCreateTransferDraftForStore(user, toStoreKey)) {
+        throw makeHttpError('无权为所选调入门店创建调拨草稿', 403, 'STORE_FORBIDDEN')
+      }
+
+      const rawItems = Array.isArray(payload.items) ? payload.items : []
+      const rows = itemRows(rawItems)
+      await assertOperatingStores(tx, [fromStoreKey, toStoreKey], { lock: true })
+
+      const createItems = []
+      for (const row of rows) {
+        const item = await findActiveTransferItem(row, tx)
+        for (const data of transferItemCreates(row, item)) {
+          createItems.push({ id: `ti-${crypto.randomUUID().slice(0, 12)}`, ...data })
+        }
+      }
+
+      const note = formatTransferDraftNote(payload.note)
+      const transferId = `tr-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 6)}`
+      const created = await tx.transferRequest.create({
+        data: {
+          id: transferId,
+          purpose: 'REAL',
+          fromStoreKey,
+          toStoreKey,
+          fromLocationName: '',
+          toLocationName: '',
+          status: 'draft',
+          note,
+          createdBy: String(user.username || user.id || ''),
+          items: { create: createItems },
+        },
+        include: { items: { include: { item: true } }, fromStore: true, toStore: true },
+      })
+
+      // 严守红线：调拨草稿落库阶段绝不调用 deliverTransferRequestNotification 或任何群通知。
+      const serialized = serializeTransfer(created)
+      return {
+        action: 'transfer_draft',
+        transferId: serialized.id,
+        fromStoreKey: serialized.fromStoreKey,
+        fromStoreName: serialized.fromStoreName || fromStoreKey,
+        toStoreKey: serialized.storeKey,
+        toStoreName: serialized.storeName || toStoreKey,
+        status: 'draft',
+        itemCount: serialized.items.length,
+        note: serialized.note,
+        notificationSent: false,
         source: 'youbai',
       }
     },
