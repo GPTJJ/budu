@@ -26,7 +26,12 @@ import {
   buildToolSummaryForStorage,
   createAiConversationStore,
 } from '../server/ai-conversations.js'
-import { streamAiChat } from '../src/utils/aiSse.js'
+import {
+  applyFallbackResultToMessages,
+  applyStreamEventToMessages,
+  settleStreamingMessages,
+  streamAiChat,
+} from '../src/utils/aiSse.js'
 
 const FAKE_KEY = 'sk-test-chart-placeholder-0000'
 
@@ -685,4 +690,158 @@ test('get_staff_payroll_and_roi：非全店 admin 查跨店排班员工时 acl.s
   assert.equal(filtered.length, 1)
   assert.equal(filtered[0].id, 'chart_staff_payroll')
   assert.equal('acl' in filtered[0], false)
+})
+
+test('React 18 Automatic Batching 回归：同批延迟 flush delta/side_channel/done 与 fallback 零丢失且 settle 正确收口', async () => {
+  const createDeferredBatchState = (initial) => {
+    let state = initial
+    const queue = []
+    return {
+      enqueue(updater) {
+        queue.push(updater)
+      },
+      flush() {
+        for (const fn of queue.splice(0)) {
+          state = typeof fn === 'function' ? fn(state) : fn
+        }
+        return state
+      },
+      peek() {
+        return state
+      },
+    }
+  }
+
+  // (a)(b) 同一个 SSE chunk 内连续到达 delta -> side_channel -> done
+  const targetMsgId = 'a-stream-placeholder-1'
+  const batch = createDeferredBatchState([
+    { id: 'u-1', role: 'user', content: '对比门店营收' },
+    {
+      id: targetMsgId,
+      role: 'assistant',
+      content: '',
+      streaming: true,
+      statusStage: 'thinking',
+      statusText: '正在思考…',
+      toolsUsed: [],
+      archiveCards: [],
+      generatedFiles: [],
+      chartCards: [],
+      actionProposals: [],
+    },
+  ])
+  let followUps = []
+  const enc = new TextEncoder()
+  const singleChunkSse = [
+    'event: delta\ndata: ' + JSON.stringify({ text: '以下是各门店营收对比。' }) + '\n\n',
+    'event: side_channel\ndata: ' + JSON.stringify({
+      chartCards: [{ id: 'chart_sales_stores', chartType: 'bar', title: '门店营收对比' }],
+      toolsUsed: ['get_sales_summary'],
+      suggestedFollowUps: [{ id: 'fu_1', label: '看趋势', prompt: '拉一下趋势图' }],
+    }) + '\n\n',
+    'event: done\ndata: ' + JSON.stringify({
+      assistantMessageId: 'msg_db_1',
+      reply: '以下是各门店营收对比。',
+      toolsUsed: ['get_sales_summary'],
+    }) + '\n\n',
+  ].join('')
+
+  await streamAiChat({
+    url: 'http://mock.local/api/v2/ai/chat/stream',
+    fallbackUrl: 'http://mock.local/api/v2/ai/chat',
+    payload: { message: '对比门店营收' },
+    fetchImpl: async () => new Response(new ReadableStream({
+      start(ctrl) {
+        ctrl.enqueue(enc.encode(singleChunkSse))
+        ctrl.close()
+      },
+    }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }),
+    onEvent: (eventName, data) => {
+      batch.enqueue((prev) => applyStreamEventToMessages(prev, targetMsgId, eventName, data))
+      if (eventName === 'side_channel' && Array.isArray(data?.suggestedFollowUps)) {
+        followUps = data.suggestedFollowUps
+      }
+    },
+  })
+
+  // 在 flush 前验证所有 updater 均已延迟入队（真实模拟 React 18 批处理）
+  assert.equal(batch.peek()[1].id, targetMsgId)
+  assert.equal(batch.peek()[1].streaming, true)
+
+  const afterStream = batch.flush()
+  assert.equal(afterStream.length, 2)
+  assert.equal(afterStream[1].id, 'msg_db_1')
+  assert.equal(afterStream[1].streaming, false)
+  assert.equal(afterStream[1].statusStage, '')
+  assert.equal(afterStream[1].statusText, '')
+  assert.equal(afterStream[1].status, 'COMPLETE')
+  assert.equal(afterStream[1].content, '以下是各门店营收对比。')
+  assert.deepEqual(afterStream[1].toolsUsed, ['get_sales_summary'])
+  assert.equal(afterStream[1].chartCards.length, 1)
+  assert.equal(afterStream[1].chartCards[0].id, 'chart_sales_stores')
+  assert.equal(followUps.length, 1)
+
+  // 已 COMPLETE 状态再遇到 error/settle 也不得覆写为 ABORTED
+  const settledAfterComplete = settleStreamingMessages(afterStream, targetMsgId)
+  assert.equal(settledAfterComplete[1].status, 'COMPLETE')
+  assert.equal(settledAfterComplete[1].streaming, false)
+
+  // (c) onFallbackResult 延迟批处理同样完整保留卡片并收敛 COMPLETE
+  const fbTargetId = 'a-stream-placeholder-fb'
+  const fbBatch = createDeferredBatchState([
+    {
+      id: fbTargetId,
+      role: 'assistant',
+      content: '',
+      streaming: true,
+      statusStage: 'thinking',
+      statusText: '正在思考…',
+      toolsUsed: [],
+      archiveCards: [],
+      generatedFiles: [],
+      chartCards: [],
+      actionProposals: [],
+    },
+  ])
+  await streamAiChat({
+    url: 'http://mock.local/api/v2/ai/chat/stream',
+    fallbackUrl: 'http://mock.local/api/v2/ai/chat',
+    payload: { message: '降级测试' },
+    fetchImpl: async (url) => {
+      if (url.endsWith('/stream')) return new Response(JSON.stringify({ error: 'not found' }), { status: 404 })
+      return new Response(JSON.stringify({
+        assistantMessageId: 'msg_fb_1',
+        reply: '降级响应完成。',
+        toolsUsed: ['get_sales_summary'],
+        chartCards: [{ id: 'chart_sales_trend', chartType: 'line', title: '营业额趋势' }],
+        archiveCards: [{ id: 'arc_1', title: '证照A' }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    },
+    onFallbackResult: (data) => {
+      fbBatch.enqueue((prev) => applyFallbackResultToMessages(prev, fbTargetId, data))
+    },
+  })
+  const afterFb = fbBatch.flush()
+  assert.equal(afterFb[0].id, 'msg_fb_1')
+  assert.equal(afterFb[0].streaming, false)
+  assert.equal(afterFb[0].status, 'COMPLETE')
+  assert.deepEqual(afterFb[0].toolsUsed, ['get_sales_summary'])
+  assert.equal(afterFb[0].chartCards.length, 1)
+  assert.equal(afterFb[0].archiveCards.length, 1)
+
+  // (d) settleStreamingMessages() 无 targetMsgId 收口有内容与空占位气泡，不动已完成消息
+  const mixed = [
+    { id: 'm-done', role: 'assistant', content: '历史回复', streaming: false, status: 'COMPLETE' },
+    { id: 'm-partial', role: 'assistant', content: '半截正文', streaming: true, statusStage: 'writing', statusText: '正在生成回答…' },
+    { id: 'm-empty', role: 'assistant', content: '', streaming: true, statusStage: 'thinking', statusText: '正在思考…', chartCards: [] },
+  ]
+  const settledMixed = settleStreamingMessages(mixed)
+  assert.equal(settledMixed.length, 2)
+  assert.equal(settledMixed[0].id, 'm-done')
+  assert.equal(settledMixed[0].status, 'COMPLETE')
+  assert.equal(settledMixed[1].id, 'm-partial')
+  assert.equal(settledMixed[1].streaming, false)
+  assert.equal(settledMixed[1].statusStage, '')
+  assert.equal(settledMixed[1].statusText, '')
+  assert.equal(settledMixed[1].status, 'ABORTED')
 })

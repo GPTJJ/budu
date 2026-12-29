@@ -179,3 +179,135 @@ export async function streamAiChat({
 
   return { mode: 'stream', receivedMetaOrDelta, receivedDone }
 }
+
+function hasAssistantMessagePayload(msg) {
+  return Boolean(String(msg?.content || '').trim())
+    || (Array.isArray(msg?.chartCards) && msg.chartCards.length > 0)
+    || (Array.isArray(msg?.archiveCards) && msg.archiveCards.length > 0)
+    || (Array.isArray(msg?.generatedFiles) && msg.generatedFiles.length > 0)
+    || (Array.isArray(msg?.actionProposals) && msg.actionProposals.length > 0)
+}
+
+/**
+ * 将流式消息收敛为非流式终态（纯函数，避免 React 18 批处理下依赖可变闭包变量）。
+ * - 传入 targetMsgId 时仅处理该占位消息；若已是 COMPLETE 且 !streaming 则保持不变。
+ * - 未传 targetMsgId 时收口所有仍处于 streaming: true 的消息（供中断/切会话/关闭抽屉使用）。
+ * - 有正文或任意卡片 -> 置 ABORTED；空占位 -> 移除。
+ */
+export function settleStreamingMessages(prevMessages, targetMsgId = null) {
+  if (!Array.isArray(prevMessages) || prevMessages.length === 0) return prevMessages
+  let changed = false
+  const next = prevMessages.flatMap((m) => {
+    if (!m || typeof m !== 'object') return [m]
+    const matches = targetMsgId == null ? Boolean(m.streaming) : m.id === targetMsgId
+    if (!matches) return [m]
+    if (targetMsgId != null && !m.streaming && m.status === 'COMPLETE') return [m]
+    changed = true
+    if (!hasAssistantMessagePayload(m)) return []
+    return [{
+      ...m,
+      streaming: false,
+      statusStage: '',
+      statusText: '',
+      status: 'ABORTED',
+    }]
+  })
+  return changed ? next : prevMessages
+}
+
+/**
+ * 使用不可变占位 ID `targetMsgId` 归约单条 SSE 事件，保证 React 18 Automatic Batching
+ * 同批 flush `side_channel` -> `done` 时不会因提前改写可变 `currentMsgId` 而丢失卡片或终态。
+ */
+export function applyStreamEventToMessages(prevMessages, targetMsgId, eventName, data) {
+  if (!Array.isArray(prevMessages) || !targetMsgId) return prevMessages
+  if (eventName === 'error') {
+    return settleStreamingMessages(prevMessages, targetMsgId)
+  }
+  if (eventName === 'status') {
+    return prevMessages.map((m) => (m.id === targetMsgId
+      ? {
+          ...m,
+          streaming: true,
+          statusStage: data?.stage || 'thinking',
+          statusText: String(data?.label || '正在处理…'),
+        }
+      : m))
+  }
+  if (eventName === 'reset_draft') {
+    return prevMessages.map((m) => (m.id === targetMsgId
+      ? {
+          ...m,
+          content: '',
+          streaming: true,
+          statusStage: 'thinking',
+          statusText: '正在调用工具查询…',
+        }
+      : m))
+  }
+  if (eventName === 'delta') {
+    const chunk = typeof data?.text === 'string' ? data.text : ''
+    if (!chunk) return prevMessages
+    return prevMessages.map((m) => (m.id === targetMsgId
+      ? {
+          ...m,
+          content: `${m.content || ''}${chunk}`,
+          streaming: true,
+          statusStage: 'writing',
+          statusText: '正在生成回答…',
+        }
+      : m))
+  }
+  if (eventName === 'side_channel') {
+    return prevMessages.map((m) => (m.id === targetMsgId
+      ? {
+          ...m,
+          toolsUsed: Array.isArray(data?.toolsUsed) ? data.toolsUsed : m.toolsUsed,
+          archiveCards: Array.isArray(data?.archiveCards) ? data.archiveCards : m.archiveCards,
+          generatedFiles: Array.isArray(data?.generatedFiles) ? data.generatedFiles : m.generatedFiles,
+          chartCards: Array.isArray(data?.chartCards) ? data.chartCards : m.chartCards,
+          actionProposals: Array.isArray(data?.actionProposals) ? data.actionProposals : m.actionProposals,
+        }
+      : m))
+  }
+  if (eventName === 'done') {
+    const finalId = data?.assistantMessageId || targetMsgId
+    return prevMessages.map((m) => (m.id === targetMsgId
+      ? {
+          ...m,
+          id: finalId,
+          content: String(data?.reply || m.content || '暂无可展示的结果'),
+          toolsUsed: Array.isArray(data?.toolsUsed) ? data.toolsUsed : m.toolsUsed,
+          streaming: false,
+          statusStage: '',
+          statusText: '',
+          status: 'COMPLETE',
+        }
+      : m))
+  }
+  return prevMessages
+}
+
+/**
+ * 使用不可变占位 ID `targetMsgId` 归约非流式降级响应，保持与流式路径相同的批处理安全性。
+ */
+export function applyFallbackResultToMessages(prevMessages, targetMsgId, data) {
+  if (!Array.isArray(prevMessages) || !targetMsgId) return prevMessages
+  const finalId = data?.assistantMessageId || targetMsgId
+  return prevMessages.map((m) => (m.id === targetMsgId
+    ? {
+        ...m,
+        id: finalId,
+        content: String(data?.reply || '暂无可展示的结果'),
+        toolsUsed: Array.isArray(data?.toolsUsed) ? data.toolsUsed : [],
+        archiveCards: Array.isArray(data?.archiveCards) ? data.archiveCards : [],
+        generatedFiles: Array.isArray(data?.generatedFiles) ? data.generatedFiles : [],
+        chartCards: Array.isArray(data?.chartCards) ? data.chartCards : [],
+        actionProposals: Array.isArray(data?.actionProposals) ? data.actionProposals : [],
+        streaming: false,
+        statusStage: '',
+        statusText: '',
+        status: 'COMPLETE',
+      }
+    : m))
+}
