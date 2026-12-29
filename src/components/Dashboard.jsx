@@ -85,7 +85,18 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
   const [aiOpen, setAiOpen] = useState(false)
   const [aiMounted, setAiMounted] = useState(false)
   const [aiOrigin, setAiOrigin] = useState(null)
-  const [aiStatus, setAiStatus] = useState({ allowed: false, enabled: false, remainingToday: null, dailyLimit: null, canViewPayroll: false, canViewMpConsole: false, canViewAssetCenter: false })
+  const [aiStatus, setAiStatus] = useState({
+    allowed: false,
+    enabled: false,
+    remainingToday: null,
+    dailyLimit: null,
+    canViewPayroll: false,
+    canViewMpConsole: false,
+    canViewAssetCenter: false,
+    canViewSalesReport: false,
+    canViewAllStores: false,
+    quickPrompts: null,
+  })
 
   const openAiAssistant = useCallback((origin) => {
     setAiOrigin(origin || null)
@@ -231,7 +242,18 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
   // 仅对可能具备 AI 权限的管理层账号探测一次 /v2/ai/status；staff/cashier/public/finance 彻底静默
   useEffect(() => {
     if (!canUseAiAssistant(user, { allowBoundManager: true })) {
-      setAiStatus({ allowed: false, enabled: false, remainingToday: null, dailyLimit: null, canViewPayroll: false, canViewMpConsole: false, canViewAssetCenter: false })
+      setAiStatus({
+        allowed: false,
+        enabled: false,
+        remainingToday: null,
+        dailyLimit: null,
+        canViewPayroll: false,
+        canViewMpConsole: false,
+        canViewAssetCenter: false,
+        canViewSalesReport: false,
+        canViewAllStores: false,
+        quickPrompts: null,
+      })
       setAiOpen(false)
       return undefined
     }
@@ -247,10 +269,26 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
           canViewPayroll: Boolean(res.canViewPayroll),
           canViewMpConsole: Boolean(res.canViewMpConsole),
           canViewAssetCenter: Boolean(res.canViewAssetCenter),
+          canViewSalesReport: Boolean(res.canViewSalesReport),
+          canViewAllStores: Boolean(res.canViewAllStores),
+          quickPrompts: Array.isArray(res.quickPrompts) ? res.quickPrompts : null,
         })
       })
       .catch(() => {
-        if (!cancelled) setAiStatus({ allowed: false, enabled: false, remainingToday: null, dailyLimit: null, canViewPayroll: false, canViewMpConsole: false, canViewAssetCenter: false })
+        if (!cancelled) {
+          setAiStatus({
+            allowed: false,
+            enabled: false,
+            remainingToday: null,
+            dailyLimit: null,
+            canViewPayroll: false,
+            canViewMpConsole: false,
+            canViewAssetCenter: false,
+            canViewSalesReport: false,
+            canViewAllStores: false,
+            quickPrompts: null,
+          })
+        }
       })
     return () => {
       cancelled = true
@@ -547,6 +585,9 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
               canViewPayroll={Boolean(aiStatus.canViewPayroll)}
               canViewMpConsole={Boolean(aiStatus.canViewMpConsole)}
               canViewAssetCenter={Boolean(aiStatus.canViewAssetCenter)}
+              canViewSalesReport={Boolean(aiStatus.canViewSalesReport)}
+              canViewAllStores={Boolean(aiStatus.canViewAllStores)}
+              quickPrompts={aiStatus.quickPrompts}
               onRemainingChange={(remainingToday) => setAiStatus((prev) => ({ ...prev, remainingToday }))}
               onClose={closeAiAssistant}
               onExited={handleAiExited}

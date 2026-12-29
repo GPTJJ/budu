@@ -66,6 +66,15 @@ import {
 import { getOnlineCatalogPublisher as defaultGetOnlineCatalogPublisher } from './online-catalog-publisher.js'
 import { serializeCouponTemplate } from './mini-program-coupons.js'
 import { createAiExportStore } from './ai-export.js'
+import {
+  buildDailyInventoryCharts,
+  buildMiniprogramCharts,
+  buildMpCouponsCharts,
+  buildPayrollCharts,
+  buildSalesSummaryCharts,
+  buildTopProductsCharts,
+  pushChartCardsToContext,
+} from './ai-charts.js'
 import { FIXED_STORES, fixedStoreName } from '../shared/storeDirectory.js'
 
 const MP_COUPON_TIMEOUT_MS = 8000
@@ -1148,6 +1157,42 @@ export function createAiToolRegistry({
         ],
       })
 
+      const metricsOut = {
+        revenueYuan: centsToYuanText(summary.metrics?.revenue?.valueCents),
+        orderCount: summary.metrics?.orderCount?.value ?? null,
+        aovYuan: centsToYuanText(summary.metrics?.aov?.valueCents),
+        grossSalesYuan: centsToYuanText(summary.metrics?.grossSales?.valueCents),
+        discountYuan: centsToYuanText(summary.metrics?.discount?.valueCents),
+        refundYuan: centsToYuanText(summary.metrics?.refund?.valueCents),
+      }
+      const channelCompOut = (summary.channelComposition?.rows || []).map((row) => ({
+        key: row.key,
+        revenueYuan: centsToYuanText(row.revenueCents),
+        settledOrders: row.settledOrders,
+      }))
+      const settlementCompOut = (summary.settlementComposition?.rows || []).map((row) => ({
+        key: row.key,
+        revenueYuan: centsToYuanText(row.revenueCents),
+        settledOrders: row.settledOrders,
+      }))
+      const salesRawStoreKeys = [...new Set([
+        ...(Array.isArray(summary.storeComparison) ? summary.storeComparison : []).map((r) => String(r?.storeKey || r?.storeId || '').trim()),
+        ...(Array.isArray(summary.stores) ? summary.stores : []).map((s) => typeof s === 'string' ? String(s).trim() : String(s?.storeKey || s?.storeId || '').trim()),
+      ].filter(Boolean))]
+      const salesAllStores = !store && hasReportAllStores(user)
+      pushChartCardsToContext(context, buildSalesSummaryCharts({
+        range: summary.range || { from, to },
+        rawStoreKeys: salesRawStoreKeys,
+        allStores: salesAllStores,
+        metrics: metricsOut,
+        storeComparison: storeComparisonOut,
+        trend,
+        channelComposition: channelCompOut,
+        settlementComposition: settlementCompOut,
+        posDrilldown,
+        profit,
+      }))
+
       return {
         ok: true,
         ...(exportDatasetId ? { exportDatasetId } : {}),
@@ -1159,29 +1204,14 @@ export function createAiToolRegistry({
             ? resolveStoreDisplayName(s, storeNameMap)
             : resolveStoreDisplayName(s?.storeKey || s?.storeId, storeNameMap, s?.storeName),
         ),
-        metrics: {
-          revenueYuan: centsToYuanText(summary.metrics?.revenue?.valueCents),
-          orderCount: summary.metrics?.orderCount?.value ?? null,
-          aovYuan: centsToYuanText(summary.metrics?.aov?.valueCents),
-          grossSalesYuan: centsToYuanText(summary.metrics?.grossSales?.valueCents),
-          discountYuan: centsToYuanText(summary.metrics?.discount?.valueCents),
-          refundYuan: centsToYuanText(summary.metrics?.refund?.valueCents),
-        },
+        metrics: metricsOut,
         ...(comparisons ? { comparisons } : {}),
         ...(trend ? { trend } : {}),
         ...(profit ? { profit } : {}),
         ...(posDrilldown ? { posDrilldown } : {}),
         storeComparison: storeComparisonOut,
-        channelComposition: (summary.channelComposition?.rows || []).map((row) => ({
-          key: row.key,
-          revenueYuan: centsToYuanText(row.revenueCents),
-          settledOrders: row.settledOrders,
-        })),
-        settlementComposition: (summary.settlementComposition?.rows || []).map((row) => ({
-          key: row.key,
-          revenueYuan: centsToYuanText(row.revenueCents),
-          settledOrders: row.settledOrders,
-        })),
+        channelComposition: channelCompOut,
+        settlementComposition: settlementCompOut,
         coverage: summary.coverage,
       }
     },
@@ -1237,16 +1267,37 @@ export function createAiToolRegistry({
         }
       }
 
-      const storesOut = (overview.stores || []).map((s) => ({
-        storeName: resolveStoreDisplayName(s.storeKey || s.storeId, storeNameMap, s.storeName),
-        status: s.status,
-        counterName: s.counterName,
-        submittedAt: s.submittedAt,
-        earliestTime: s.earliestTime,
-        totalItems: s.totalItems,
-        filledCount: s.filledCount,
-        outCount: s.outCount,
-        lowCount: s.lowCount,
+      const storesOut = (overview.stores || []).map((s) => {
+        // 顺手透传非 PII 现金盘点摘要（严禁透传 openingUserName / closingUserName），零额外 SQL。
+        const rawCash = s.cash && typeof s.cash === 'object' ? s.cash : null
+        const cashOut = rawCash
+          ? {
+              status: String(rawCash.status || 'none'),
+              openingYuan: rawCash.openingCents !== null && rawCash.openingCents !== undefined ? centsToYuanText(rawCash.openingCents) : null,
+              closingYuan: rawCash.closingCents !== null && rawCash.closingCents !== undefined ? centsToYuanText(rawCash.closingCents) : null,
+              diffYuan: rawCash.diffCents !== null && rawCash.diffCents !== undefined ? centsToYuanText(rawCash.diffCents) : null,
+              diffReason: String(rawCash.diffReason || ''),
+            }
+          : null
+        return {
+          storeName: resolveStoreDisplayName(s.storeKey || s.storeId, storeNameMap, s.storeName),
+          status: s.status,
+          counterName: s.counterName,
+          submittedAt: s.submittedAt,
+          earliestTime: s.earliestTime,
+          totalItems: s.totalItems,
+          filledCount: s.filledCount,
+          outCount: s.outCount,
+          lowCount: s.lowCount,
+          ...(cashOut ? { cash: cashOut } : {}),
+        }
+      })
+      const invRawStoreKeys = [...new Set((overview.stores || []).map((s) => String(s?.storeKey || s?.storeId || '').trim()).filter(Boolean))]
+      pushChartCardsToContext(context, buildDailyInventoryCharts({
+        date: overview.date,
+        rawStoreKeys: invRawStoreKeys,
+        allStores: !storeKey && isSuperUser(user),
+        stores: storesOut,
       }))
 
       const sheets = []
@@ -1526,6 +1577,16 @@ export function createAiToolRegistry({
           rows: rowsOut.map((r) => [r.productName, r.salesQuantity, r.giftQuantity, r.productRevenueYuan, r.salesYuan, r.giftYuan, r.discountYuan, r.refundQuantity, r.refundYuan, r.productRevenueSharePct, r.orderRatePct]),
         }] : [],
       })
+      const productRawStoreKeys = store
+        ? store.split(',').map((k) => k.trim()).filter(Boolean)
+        : (Array.isArray(user?.storeKeys) ? user.storeKeys.map((k) => String(k || '').trim()).filter(Boolean) : [])
+      pushChartCardsToContext(context, buildTopProductsCharts({
+        range: result.range || { from, to },
+        rawStoreKeys: productRawStoreKeys,
+        allStores: !store && hasReportAllStores(user),
+        sort,
+        rows: rowsOut,
+      }))
       return {
         ok: true,
         ...(exportDatasetId ? { exportDatasetId } : {}),
@@ -1700,6 +1761,7 @@ export function createAiToolRegistry({
       const staffFilter = String(args.staffName ?? '').trim().slice(0, 30).toLowerCase()
       const rawEmployees = Array.isArray(result?.payroll?.employees) ? result.payroll.employees : []
       // 严格脱敏白名单：只提取聚合薪酬与人效字段，严禁透传身份证/银行卡/手机号/住址/备注/逐日明细。
+      const payrollRawStoreKeysSet = new Set()
       const normalized = rawEmployees
         .map((rec) => {
           const empId = String(rec?.employeeId || '')
@@ -1753,6 +1815,7 @@ export function createAiToolRegistry({
           if (requestedStore && !item.rawStoresWorked.includes(requestedStore)) return false
           if (!canAllStores && !item.rawStoresWorked.some((k) => allowedSet.has(k))) return false
           if (staffFilter && !item.output.displayName.toLowerCase().includes(staffFilter)) return false
+          for (const rk of item.rawStoresWorked) payrollRawStoreKeysSet.add(rk)
           return true
         })
         .map((item) => item.output)
@@ -1787,6 +1850,29 @@ export function createAiToolRegistry({
             }],
           })
         : ''
+
+      const payrollAllStores = !requestedStore && canAllStores
+      let payrollStoreKeys
+      if (requestedStore) {
+        payrollStoreKeys = [requestedStore]
+      } else if (!canAllStores) {
+        const intersected = [...payrollRawStoreKeysSet].filter((k) => allowedSet.has(k))
+        payrollStoreKeys = intersected.length > 0 ? intersected : allowedStores
+      } else {
+        payrollStoreKeys = payrollRawStoreKeysSet.size > 0 ? [...payrollRawStoreKeysSet] : allowedStores
+      }
+      pushChartCardsToContext(context, buildPayrollCharts({
+        period: {
+          periodType: period?.periodType || '',
+          periodKey: period?.periodKey || '',
+          periodStart: period?.periodStart || '',
+          periodEnd: period?.periodEnd || '',
+        },
+        rawStoreKeys: payrollStoreKeys,
+        allStores: payrollAllStores,
+        sort: sortKey,
+        employees: normalized,
+      }))
 
       return {
         ok: true,
@@ -2198,6 +2284,18 @@ export function createAiToolRegistry({
           out.exportDatasetId = exportDatasetId
         }
 
+        pushChartCardsToContext(context, buildMiniprogramCharts({
+          range: data.range,
+          groupBy: data.groupBy,
+          dailySeries: out.dailySeries,
+          couponBreakdown: out.couponBreakdown,
+          cancelReasonBreakdown: out.cancelReasonBreakdown,
+          deliveryBreakdown: out.deliveryBreakdown,
+          statusBreakdown: out.statusBreakdown,
+          storeBreakdown: out.storeBreakdown,
+          giftBreakdown: out.giftBreakdown,
+          topProducts: out.topProducts,
+        }))
         return out
       }
 
@@ -2262,7 +2360,7 @@ export function createAiToolRegistry({
         const rawDays = Number(args.days)
         const days = Number.isInteger(rawDays) ? Math.min(Math.max(rawDays, 7), 90) : 30
         const data = await buildOnlineCatalogAnalytics(user, { days, productLimit: Math.min(limit, 20) }, db)
-        return {
+        const analyticsOut = {
           ok: true,
           section,
           unit: '元（yuan）',
@@ -2292,6 +2390,12 @@ export function createAiToolRegistry({
             paidYuan: centsToYuanText(s.paidCents),
           })),
         }
+        pushChartCardsToContext(context, buildMiniprogramCharts({
+          section: 'analytics',
+          recentDailySeries: analyticsOut.recentDailySeries,
+          topProducts: analyticsOut.topProducts,
+        }))
+        return analyticsOut
       }
 
       if (section === 'products') {
@@ -2940,7 +3044,7 @@ export function createAiToolRegistry({
       }
     },
 
-    async get_mp_coupons(user, args = {}) {
+    async get_mp_coupons(user, args = {}, context = null) {
       if (!hasMpConsoleAccess(user, 'marketing')) {
         return { ok: false, status: 403, error: '当前账号未获授权查看小程序营销/优惠券数据' }
       }
@@ -3147,6 +3251,9 @@ export function createAiToolRegistry({
         }
       })
 
+      if (includeReport && report) {
+        pushChartCardsToContext(context, buildMpCouponsCharts({ report }))
+      }
       return {
         ok: true,
         sourceAuthority: 'CloudBase coupon_templates（实时只读，不含领取明细与顾客隐私）',

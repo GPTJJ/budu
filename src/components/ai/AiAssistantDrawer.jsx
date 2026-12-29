@@ -37,6 +37,7 @@ import { compressImageToDataUrl, createWavRecorder, isAudioRecordingSupported } 
 import { downloadFile } from '../../utils/downloadFile'
 import { usePrivacyMode } from '../../visibility'
 import AiActionProposalCard from './AiActionProposalCard'
+import AiChartCard from './AiChartCard'
 
 const CLIENT_TIMEOUT_MS = 105000
 const TRANSCRIBE_TIMEOUT_MS = 25000
@@ -196,15 +197,6 @@ function renderAssistantContent(rawText) {
     </div>
   )
 }
-
-const QUICK_PROMPTS = [
-  '今日各门店营收和订单汇总',
-  '昨日各门店营收对比',
-  '近 7 天热销单品 TOP 10',
-  '今日盘点进度与糖果缺货/在途',
-  '今天各门店排班与值班时间',
-  '当前待审批事项与库存预警',
-]
 
 const MP_QUICK_PROMPT = '小程序今日成交与待发货概况'
 const ARCHIVE_QUICK_PROMPT = '哪些证照 30 天内到期或已过期'
@@ -982,6 +974,9 @@ export default function AiAssistantDrawer({
   canViewPayroll = false,
   canViewMpConsole = false,
   canViewAssetCenter = false,
+  canViewSalesReport = false,
+  canViewAllStores = false,
+  quickPrompts: serverQuickPrompts = null,
   onRemainingChange,
   onClose,
   onExited,
@@ -991,14 +986,28 @@ export default function AiAssistantDrawer({
   const viewportRef = useRef(null)
   const panelRef = useRef(null)
 
-  const quickPrompts = [
-    ...QUICK_PROMPTS,
-    ...(canViewMpConsole ? [MP_QUICK_PROMPT] : []),
-    ...(canViewAssetCenter ? [ARCHIVE_QUICK_PROMPT] : []),
-    ...(canViewPayroll ? [PAYROLL_QUICK_PROMPT] : []),
+  const fallbackQuickPrompts = [
+    ...(canViewSalesReport
+      ? (canViewAllStores
+          ? [
+              { id: 'fb_sales_all', label: '昨日各店营收对比', prompt: '昨日各门店营收对比' },
+              { id: 'fb_top_all', label: '近 7 天热销 TOP 10', prompt: '近 7 天热销单品 TOP 10' },
+            ]
+          : [
+              { id: 'fb_sales_own', label: '本店昨日营收与满减', prompt: '本店昨日营收与满100减6情况' },
+              { id: 'fb_top_own', label: '本店近 7 天热销 TOP 10', prompt: '本店近 7 天热销单品 TOP 10' },
+            ])
+      : []),
+    ...(canViewMpConsole ? [{ id: 'fb_mp', label: MP_QUICK_PROMPT, prompt: MP_QUICK_PROMPT }] : []),
+    ...(canViewAssetCenter ? [{ id: 'fb_arc', label: ARCHIVE_QUICK_PROMPT, prompt: ARCHIVE_QUICK_PROMPT }] : []),
+    ...(canViewPayroll ? [{ id: 'fb_pay', label: PAYROLL_QUICK_PROMPT, prompt: PAYROLL_QUICK_PROMPT }] : []),
   ]
+  const quickPrompts = Array.isArray(serverQuickPrompts)
+    ? serverQuickPrompts
+    : fallbackQuickPrompts
   const { effectivePrivacy } = usePrivacyMode()
   const [messages, setMessages] = useState([])
+  const [suggestedFollowUps, setSuggestedFollowUps] = useState([])
   const [conversations, setConversations] = useState([])
   const [conversationsLoading, setConversationsLoading] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
@@ -1189,6 +1198,7 @@ export default function AiAssistantDrawer({
     if (!convId) return
     if (!appendOlder) {
       invalidateAndAbortInFlight()
+      setSuggestedFollowUps([])
     }
     const myLoadGen = requestGenRef.current
     setMessagesLoading(true)
@@ -1519,10 +1529,12 @@ export default function AiAssistantDrawer({
       toolsUsed: [],
       archiveCards: [],
       generatedFiles: [],
+      chartCards: [],
       actionProposals: [],
     }
     const nextHistory = [...messages, userMsg]
     setMessages([...nextHistory, placeholderMsg])
+    setSuggestedFollowUps([])
     setResumeCandidate(null)
     setLoading(true)
 
@@ -1623,8 +1635,12 @@ export default function AiAssistantDrawer({
               toolsUsed: Array.isArray(data?.toolsUsed) ? data.toolsUsed : m.toolsUsed,
               archiveCards: Array.isArray(data?.archiveCards) ? data.archiveCards : m.archiveCards,
               generatedFiles: Array.isArray(data?.generatedFiles) ? data.generatedFiles : m.generatedFiles,
+              chartCards: Array.isArray(data?.chartCards) ? data.chartCards : m.chartCards,
               actionProposals: Array.isArray(data?.actionProposals) ? data.actionProposals : m.actionProposals,
             }))
+            if (Array.isArray(data?.suggestedFollowUps)) {
+              setSuggestedFollowUps(data.suggestedFollowUps)
+            }
             return
           }
           if (eventName === 'done') {
@@ -1651,6 +1667,7 @@ export default function AiAssistantDrawer({
             setMessages((prev) => prev.flatMap((m) => {
               if (m.id !== currentMsgId) return [m]
               const hasPayload = Boolean(String(m.content || '').trim())
+                || (Array.isArray(m.chartCards) && m.chartCards.length > 0)
                 || (Array.isArray(m.archiveCards) && m.archiveCards.length > 0)
                 || (Array.isArray(m.generatedFiles) && m.generatedFiles.length > 0)
                 || (Array.isArray(m.actionProposals) && m.actionProposals.length > 0)
@@ -1675,6 +1692,7 @@ export default function AiAssistantDrawer({
                 toolsUsed: Array.isArray(data?.toolsUsed) ? data.toolsUsed : [],
                 archiveCards: Array.isArray(data?.archiveCards) ? data.archiveCards : [],
                 generatedFiles: Array.isArray(data?.generatedFiles) ? data.generatedFiles : [],
+                chartCards: Array.isArray(data?.chartCards) ? data.chartCards : [],
                 actionProposals: Array.isArray(data?.actionProposals) ? data.actionProposals : [],
                 streaming: false,
                 statusStage: '',
@@ -1682,6 +1700,9 @@ export default function AiAssistantDrawer({
                 status: 'COMPLETE',
               }
             : m)))
+          if (Array.isArray(data?.suggestedFollowUps)) {
+            setSuggestedFollowUps(data.suggestedFollowUps)
+          }
           currentMsgId = finalId
         },
       })
@@ -1693,6 +1714,7 @@ export default function AiAssistantDrawer({
         setMessages((prev) => prev.flatMap((m) => {
           if (m.id !== currentMsgId) return [m]
           const hasPayload = Boolean(String(m.content || '').trim())
+            || (Array.isArray(m.chartCards) && m.chartCards.length > 0)
             || (Array.isArray(m.archiveCards) && m.archiveCards.length > 0)
             || (Array.isArray(m.generatedFiles) && m.generatedFiles.length > 0)
             || (Array.isArray(m.actionProposals) && m.actionProposals.length > 0)
@@ -1706,6 +1728,7 @@ export default function AiAssistantDrawer({
       setMessages((prev) => prev.flatMap((m) => {
         if (m.id !== currentMsgId) return [m]
         const hasPayload = Boolean(String(m.content || '').trim())
+          || (Array.isArray(m.chartCards) && m.chartCards.length > 0)
           || (Array.isArray(m.archiveCards) && m.archiveCards.length > 0)
           || (Array.isArray(m.generatedFiles) && m.generatedFiles.length > 0)
           || (Array.isArray(m.actionProposals) && m.actionProposals.length > 0)
@@ -1739,6 +1762,7 @@ export default function AiAssistantDrawer({
     setActiveConversationId(null)
     setActiveConversationTitle('')
     setMessages([])
+    setSuggestedFollowUps([])
     setHasMoreMessages(false)
     setOldestSeq(null)
     setPendingImages([])
@@ -1795,6 +1819,7 @@ export default function AiAssistantDrawer({
       setConversations((prev) => prev.filter((c) => c.id !== convId))
       if (resumeCandidate?.id === convId) setResumeCandidate(null)
       if (activeConversationId === convId) {
+        setSuggestedFollowUps([])
         handleNewConversation()
       }
       setDeletingId(null)
@@ -2176,22 +2201,31 @@ export default function AiAssistantDrawer({
                   查询实时走只读口径；盘点与现金录入均需通过确认卡核对点击后才落库。
                 </p>
               </div>
-              <div className="flex flex-col gap-2">
-                {quickPrompts.map((prompt) => (
-                  <button
-                    key={prompt}
-                    type="button"
-                    disabled={loading}
-                    onClick={() => void sendMessage(prompt)}
-                    className="rounded-xl border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5 text-left text-xs font-medium text-ink transition hover:border-budu-300 hover:bg-budu-50/60 hover:text-budu-700 disabled:opacity-50"
-                  >
-                    {prompt}
-                  </button>
-                ))}
-              </div>
+              {quickPrompts.length > 0 && (
+                <div className="flex flex-col gap-2">
+                  {quickPrompts.map((item) => {
+                    const isObj = item && typeof item === 'object'
+                    const key = isObj ? (item.id || item.prompt) : String(item)
+                    const promptText = isObj ? String(item.prompt || item.label || '') : String(item)
+                    const labelText = isObj ? String(item.label || item.prompt || '') : String(item)
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        disabled={loading}
+                        data-testid="ai-quick-prompt-chip"
+                        onClick={() => void sendMessage(promptText)}
+                        className="rounded-xl border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5 text-left text-xs font-medium text-ink transition hover:border-budu-300 hover:bg-budu-50/60 hover:text-budu-700 disabled:opacity-50"
+                      >
+                        {labelText}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
             </div>
           ) : (
-            messages.map((msg) => (
+            messages.map((msg, msgIndex) => (
               <div
                 key={msg.id}
                 className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
@@ -2255,6 +2289,13 @@ export default function AiAssistantDrawer({
                     <p className="mt-1.5 text-[10.5px] font-medium text-ink-tertiary">（已停止生成）</p>
                   )}
                 </div>
+                {msg.role === 'assistant' && Array.isArray(msg.chartCards) && msg.chartCards.length > 0 && (
+                  <div className="mt-2 flex w-[94%] max-w-full flex-col gap-2">
+                    {msg.chartCards.map((card) => (
+                      <AiChartCard key={card.id} card={card} privacyMode={false} />
+                    ))}
+                  </div>
+                )}
                 {msg.role === 'assistant' && Array.isArray(msg.archiveCards) && msg.archiveCards.length > 0 && (
                   <div className="mt-2 flex w-[92%] max-w-full flex-col gap-2">
                     {msg.archiveCards.map((card) => (
@@ -2292,6 +2333,26 @@ export default function AiAssistantDrawer({
                     ))}
                   </div>
                 )}
+                {msg.role === 'assistant'
+                  && !msg.streaming
+                  && (msg.status || 'COMPLETE') === 'COMPLETE'
+                  && msgIndex === messages.length - 1
+                  && Array.isArray(suggestedFollowUps)
+                  && suggestedFollowUps.length > 0 && (
+                    <div data-testid="ai-followup-chips" className="mt-2 flex w-[94%] flex-wrap gap-1.5">
+                      {suggestedFollowUps.map((chip) => (
+                        <button
+                          key={chip.id || chip.prompt}
+                          type="button"
+                          disabled={loading}
+                          onClick={() => void sendMessage(chip.prompt)}
+                          className="rounded-full border border-budu-200/80 bg-budu-50/70 px-2.5 py-1 text-[11px] font-medium text-budu-700 transition hover:border-budu-300 hover:bg-budu-100/70 disabled:opacity-50"
+                        >
+                          {chip.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
               </div>
             ))
           )}

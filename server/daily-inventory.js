@@ -88,7 +88,7 @@ function isSuperScope(user) {
   return Boolean(user && ['developer', 'admin', 'finance'].includes(user.role))
 }
 
-function isOverviewRole(user) {
+export function isOverviewRole(user) {
   return Boolean(user && ['developer', 'admin', 'finance', 'manager'].includes(user.role))
 }
 

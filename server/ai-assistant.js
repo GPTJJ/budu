@@ -2,13 +2,15 @@
 // 挂载在 /api/v2 下：GET /api/v2/ai/status、POST /api/v2/ai/chat
 import express, { Router } from 'express'
 import crypto from 'node:crypto'
-import { canEnterMpConsole, canUseAiAssistant, canUseAiPayrollTool, hasMpConsoleAccess } from '../shared/accountPermissions.js'
+import { canEnterMpConsole, canUseAiAssistant, canUseAiPayrollTool, hasMpConsoleAccess, hasReportAllStores, hasReportSalesView } from '../shared/accountPermissions.js'
 import { getShanghaiNow as defaultGetShanghaiNow } from './daily-inventory.js'
 import { createAiToolRegistry } from './ai-tools.js'
 import { canUseAiAssetCenterTool } from './asset-center.js'
 import { sanitizeAndParseChatFiles } from './ai-file-parser.js'
 import { createAiExportStore } from './ai-export.js'
 import { createAiActionStore, createAiActionsRouter, createDefaultActionExecutors } from './ai-actions.js'
+import { filterChartCardsForUser } from './ai-charts.js'
+import { buildInitialQuickPrompts, buildSuggestedFollowUps } from './ai-suggestions.js'
 import {
   buildModelHistoryFromDbMessages,
   buildToolSummaryForStorage,
@@ -834,6 +836,9 @@ export function createAiAssistantRouter({
       canViewPayroll: allowed ? canUseAiPayrollTool(req.user) : false,
       canViewMpConsole: allowed ? canEnterMpConsole(req.user) : false,
       canViewAssetCenter: allowed ? canUseAiAssetCenterTool(req.user) : false,
+      canViewSalesReport: allowed ? hasReportSalesView(req.user) : false,
+      canViewAllStores: allowed ? hasReportAllStores(req.user) : false,
+      quickPrompts: allowed ? buildInitialQuickPrompts(req.user) : [],
     })
   })
 
@@ -1072,6 +1077,7 @@ export function createAiAssistantRouter({
       archiveCards: [],
       generatedFiles: [],
       actionProposals: [],
+      chartCards: [],
       exportDatasets: new Map(),
       toolExecutions: [],
       conversationId: activeConversationId || null,
@@ -1381,6 +1387,14 @@ export function createAiAssistantRouter({
         ? sideChannel.generatedFiles.slice(0, 3)
         : []
 
+      const persistedChartCards = filterChartCardsForUser(sideChannel.chartCards, req.user, { stripAcl: false })
+      const chartCards = filterChartCardsForUser(persistedChartCards, req.user, { stripAcl: true })
+      const suggestedFollowUps = buildSuggestedFollowUps({
+        user: req.user,
+        toolExecutions: sideChannel.toolExecutions,
+        sideChannel,
+      })
+
       const dedupToolsUsed = [...new Set(toolNames)]
       if (persistenceEnabled && activeConversationId) {
         await activeConversationStore.appendMessage({
@@ -1396,6 +1410,7 @@ export function createAiAssistantRouter({
             archiveCards,
             generatedFiles,
             proposalIds: actionProposals.map((p) => p.id),
+            ...(persistedChartCards.length > 0 ? { chartCards: persistedChartCards } : {}),
           },
           toolSummaryJson: buildToolSummaryForStorage(sideChannel.toolExecutions),
           promptTokens,
@@ -1404,11 +1419,20 @@ export function createAiAssistantRouter({
         assistantMessagePersisted = true
       }
 
-      if (archiveCards.length > 0 || generatedFiles.length > 0 || actionProposals.length > 0 || dedupToolsUsed.length > 0) {
+      if (
+        archiveCards.length > 0
+        || generatedFiles.length > 0
+        || actionProposals.length > 0
+        || chartCards.length > 0
+        || suggestedFollowUps.length > 0
+        || dedupToolsUsed.length > 0
+      ) {
         sendEvent('side_channel', {
           archiveCards,
           generatedFiles,
           actionProposals,
+          chartCards,
+          suggestedFollowUps,
           toolsUsed: dedupToolsUsed,
         })
       }
@@ -1450,7 +1474,8 @@ export function createAiAssistantRouter({
       const hasProposals = Array.isArray(sideChannel.actionProposals) && sideChannel.actionProposals.length > 0
       let partialSaved = false
 
-      if (!assistantMessagePersisted && persistenceEnabled && activeConversationId && (partialReply.length > 0 || hasProposals)) {
+      const orphanChartCards = filterChartCardsForUser(sideChannel.chartCards, req.user, { stripAcl: false })
+      if (!assistantMessagePersisted && persistenceEnabled && activeConversationId && (partialReply.length > 0 || hasProposals || orphanChartCards.length > 0)) {
         try {
           const orphanProposals = Array.from(
             new Map(
@@ -1481,6 +1506,7 @@ export function createAiAssistantRouter({
               archiveCards: orphanArchiveCards,
               generatedFiles: Array.isArray(sideChannel.generatedFiles) ? sideChannel.generatedFiles.slice(0, 3) : [],
               proposalIds: orphanProposals.map((p) => p.id),
+              ...(orphanChartCards.length > 0 ? { chartCards: orphanChartCards } : {}),
             },
             toolSummaryJson: buildToolSummaryForStorage(sideChannel.toolExecutions),
             promptTokens,
@@ -1640,6 +1666,7 @@ export function createAiAssistantRouter({
       archiveCards: [],
       generatedFiles: [],
       actionProposals: [],
+      chartCards: [],
       exportDatasets: new Map(),
       toolExecutions: [],
       conversationId: activeConversationId || null,
@@ -1815,6 +1842,14 @@ export function createAiAssistantRouter({
         ? sideChannel.generatedFiles.slice(0, 3)
         : []
 
+      const persistedChartCards = filterChartCardsForUser(sideChannel.chartCards, req.user, { stripAcl: false })
+      const chartCards = filterChartCardsForUser(persistedChartCards, req.user, { stripAcl: true })
+      const suggestedFollowUps = buildSuggestedFollowUps({
+        user: req.user,
+        toolExecutions: sideChannel.toolExecutions,
+        sideChannel,
+      })
+
       const dedupToolsUsed = [...new Set(toolNames)]
       if (persistenceEnabled && activeConversationId) {
         await activeConversationStore.appendMessage({
@@ -1830,6 +1865,7 @@ export function createAiAssistantRouter({
             archiveCards,
             generatedFiles,
             proposalIds: actionProposals.map((p) => p.id),
+            ...(persistedChartCards.length > 0 ? { chartCards: persistedChartCards } : {}),
           },
           toolSummaryJson: buildToolSummaryForStorage(sideChannel.toolExecutions),
           promptTokens,
@@ -1861,6 +1897,8 @@ export function createAiAssistantRouter({
         archiveCards,
         generatedFiles,
         actionProposals,
+        chartCards,
+        suggestedFollowUps,
         model: activeModel,
         remainingToday,
         ...(persistenceEnabled && activeConversationId

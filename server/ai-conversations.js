@@ -13,6 +13,7 @@ import { prisma, dbReady } from './pg.js'
 import { canUseAiAssistant } from '../shared/accountPermissions.js'
 import { canUseAiAssetCenterTool } from './asset-center.js'
 import { serializeActionProposalForClient } from './ai-actions.js'
+import { filterChartCardsForUser } from './ai-charts.js'
 
 const MAX_TITLE_CHARS = 40
 const AUTO_TITLE_CHARS = 24
@@ -39,6 +40,9 @@ const SENSITIVE_SUMMARY_KEYS = new Set([
   'unionid',
   'archiveCards',
   'generatedFiles',
+  'chartCards',
+  'suggestedFollowUps',
+  'acl',
   'exportDatasetId',
   'images',
   'files',
@@ -662,6 +666,7 @@ export function createAiConversationsRouter({
         const meta = m.metaJson && typeof m.metaJson === 'object' ? m.metaJson : {}
         const rawArchiveCards = Array.isArray(meta.archiveCards) ? meta.archiveCards : []
         const archiveCards = canArchive ? rawArchiveCards : []
+        const chartCards = filterChartCardsForUser(meta.chartCards, req.user, { stripAcl: true })
 
         const rawFiles = Array.isArray(meta.generatedFiles) ? meta.generatedFiles : []
         const generatedFiles = rawFiles.map((file) => {
@@ -705,6 +710,7 @@ export function createAiConversationsRouter({
           ...(attachments && Array.isArray(attachments.files) && attachments.files.length > 0 ? { files: attachments.files } : {}),
           archiveCards,
           generatedFiles,
+          chartCards,
           actionProposals: mergedProposals,
           createdAt: toIso(m.createdAt),
         }
