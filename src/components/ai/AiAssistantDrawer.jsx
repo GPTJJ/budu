@@ -40,7 +40,7 @@ import {
   settleStreamingMessages,
   streamAiChat,
 } from '../../utils/aiSse'
-import { compressImageToDataUrl, createWavRecorder, isAudioRecordingSupported } from '../../utils/aiMedia'
+import { compressImageToDataUrl, createWavRecorder, isAudioRecordingSupported, runVoiceTranscribeFlow } from '../../utils/aiMedia'
 import { downloadFile } from '../../utils/downloadFile'
 import { usePrivacyMode } from '../../visibility'
 import AiActionProposalCard from './AiActionProposalCard'
@@ -1108,16 +1108,29 @@ export default function AiAssistantDrawer({
         cancelActiveMedia()
       }
     }
+    const onWindowBlur = () => {
+      const phase = voicePhaseRef.current
+      if (phase === 'recording') {
+        cancelActiveMedia()
+        return
+      }
+      // iOS Safari / 微信首次弹系统麦克风权限框会触发 window.blur：
+      // 按住说话态仅标记授权期间已松手（待授权落地后安全释放并提示再次按住），轻点录音授权不被打断。
+      if (phase === 'requesting_permission' && holdPointerIdRef.current !== null) {
+        holdPointerIdRef.current = null
+        holdReleasedDuringAuthRef.current = true
+      }
+    }
     const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
         forceReleaseIfActive()
       }
     }
-    window.addEventListener('blur', forceReleaseIfActive)
+    window.addEventListener('blur', onWindowBlur)
     window.addEventListener('pagehide', forceReleaseIfActive)
     document.addEventListener('visibilitychange', onVisibilityChange)
     return () => {
-      window.removeEventListener('blur', forceReleaseIfActive)
+      window.removeEventListener('blur', onWindowBlur)
       window.removeEventListener('pagehide', forceReleaseIfActive)
       document.removeEventListener('visibilitychange', onVisibilityChange)
     }
@@ -1507,58 +1520,57 @@ export default function AiAssistantDrawer({
     updateVoicePhase('transcribing')
     setHoldHint('')
     setError('')
-    let quickPromptToSend = ''
-    try {
-      const formData = new FormData()
-      formData.append('file', blob, 'recording.wav')
-      const res = await fetch('/api/v2/ai/transcribe', {
-        method: 'POST',
-        credentials: 'same-origin',
-        body: formData,
-        signal: controller.signal,
-      })
-      let data = null
-      try {
-        data = await res.json()
-      } catch {
-        /* 空响应体 */
-      }
-      if (!res.ok) {
-        throw new Error(data?.error || `语音转写失败（${res.status}）`)
-      }
-      const text = String(data?.text || '').trim()
-      if (!text) {
+    await runVoiceTranscribeFlow({
+      autoSendQuickCount,
+      getIsOpen: () => openRef.current,
+      maxChars: MAX_INPUT_CHARS,
+      transcribe: async () => {
+        const formData = new FormData()
+        formData.append('file', blob, 'recording.wav')
+        const res = await fetch('/api/v2/ai/transcribe', {
+          method: 'POST',
+          credentials: 'same-origin',
+          body: formData,
+          signal: controller.signal,
+        })
+        let data = null
+        try {
+          data = await res.json()
+        } catch {
+          /* 空响应体 */
+        }
+        if (!res.ok) {
+          throw new Error(data?.error || `语音转写失败（${res.status}）`)
+        }
+        return data?.text
+      },
+      onEmpty: () => {
         setError('未识别到清晰语音，请靠近麦克风重试')
-        return
-      }
-      if (autoSendQuickCount) {
-        if (!openRef.current) return
-        const prefix = /盘点|现金/.test(text)
-          ? `【极速盘点】${text}`
-          : `【极速盘点】请按以下口述生成今日每日盘点待确认卡：${text}`
-        quickPromptToSend = prefix.slice(0, MAX_INPUT_CHARS)
-        return
-      }
-      setInput((prev) => {
-        const merged = prev.trim() ? `${prev.trim()} ${text}` : text
-        return merged.slice(0, MAX_INPUT_CHARS)
-      })
-      window.setTimeout(() => textareaRef.current?.focus?.(), 0)
-    } catch (err) {
-      if (err?.name === 'AbortError') {
-        setError('语音转写超时或已取消，请重试')
-      } else {
-        setError(err?.message || '语音转写失败，请重试')
-      }
-    } finally {
-      window.clearTimeout(timeoutId)
-      if (transcribeAbortRef.current === controller) transcribeAbortRef.current = null
-      updateVoicePhase('idle')
-    }
-    if (quickPromptToSend && openRef.current) {
-      // 避开 React state 异步刷新导致的旧 transcribing 闭包拦截；后端仍必走 propose_* 审批卡，严禁直写库存。
-      await sendMessage(quickPromptToSend, { bypassTranscribingCheck: true })
-    }
+      },
+      onFillInput: (text) => {
+        setInput((prev) => {
+          const merged = prev.trim() ? `${prev.trim()} ${text}` : text
+          return merged.slice(0, MAX_INPUT_CHARS)
+        })
+        window.setTimeout(() => textareaRef.current?.focus?.(), 0)
+      },
+      onFinally: () => {
+        window.clearTimeout(timeoutId)
+        if (transcribeAbortRef.current === controller) transcribeAbortRef.current = null
+        updateVoicePhase('idle')
+      },
+      onAutoSend: async (prompt) => {
+        // 避开 React state 异步刷新导致的旧 transcribing 闭包拦截；后端仍必走 propose_* 审批卡，严禁直写库存。
+        await sendMessage(prompt, { bypassTranscribingCheck: true })
+      },
+      onError: (err) => {
+        if (err?.name === 'AbortError') {
+          setError('语音转写超时或已取消，请重试')
+        } else {
+          setError(err?.message || '语音转写失败，请重试')
+        }
+      },
+    })
   }
 
   const stopRecordingAndTranscribe = async ({ autoSendQuickCount = false } = {}) => {
@@ -1568,13 +1580,18 @@ export default function AiAssistantDrawer({
     holdPointerIdRef.current = null
     holdCancelIntentRef.current = false
     setHoldCancelIntent(false)
-    updateVoicePhase('idle')
+    // 直接进入 transcribing，消除 WAV 编码短窗闪烁回 idle 造成的重复按下竞态。
+    updateVoicePhase('transcribing')
     setRecordingSeconds(0)
     try {
       const result = await active.stop()
-      if (!result?.blob) return
+      if (!result?.blob) {
+        updateVoicePhase('idle')
+        return
+      }
       await uploadWavAndFillInput(result.blob, { autoSendQuickCount })
     } catch (err) {
+      updateVoicePhase('idle')
       setError(err?.message || '录音失败，请重试')
     }
   }

@@ -86,6 +86,74 @@ export function isAudioRecordingSupported() {
   return hasGetUserMedia && hasAudioCtx
 }
 
+/** 根据语音转写结果决定派发动作（纯函数，便于回归单测锁死两条分支）。 */
+export function resolveVoiceTranscribeOutcome({
+  text,
+  autoSendQuickCount = false,
+  isOpen = true,
+  maxChars = 1000,
+} = {}) {
+  const clean = String(text || '').trim()
+  if (!clean) {
+    return { action: 'empty' }
+  }
+  if (autoSendQuickCount) {
+    if (!isOpen) return { action: 'ignore' }
+    const prefix = /盘点|现金/.test(clean)
+      ? `【极速盘点】${clean}`
+      : `【极速盘点】请按以下口述生成今日每日盘点待确认卡：${clean}`
+    return {
+      action: 'auto_send',
+      prompt: prefix.slice(0, maxChars),
+    }
+  }
+  return {
+    action: 'fill_input',
+    text: clean,
+  }
+}
+
+/**
+ * 执行语音转写并派发结果：
+ * 严格不在 try 块内早退 return，确保 finally 复位状态后必然执行极速盘点自动发送。
+ */
+export async function runVoiceTranscribeFlow({
+  transcribe,
+  autoSendQuickCount = false,
+  getIsOpen = () => true,
+  maxChars = 1000,
+  onFinally,
+  onEmpty,
+  onFillInput,
+  onAutoSend,
+  onError,
+} = {}) {
+  let pendingAutoSendPrompt = ''
+  try {
+    const text = await transcribe()
+    const outcome = resolveVoiceTranscribeOutcome({
+      text,
+      autoSendQuickCount,
+      isOpen: getIsOpen(),
+      maxChars,
+    })
+    if (outcome.action === 'empty') {
+      onEmpty?.()
+    } else if (outcome.action === 'fill_input') {
+      onFillInput?.(outcome.text)
+    } else if (outcome.action === 'auto_send') {
+      pendingAutoSendPrompt = outcome.prompt
+    }
+  } catch (err) {
+    onError?.(err)
+  } finally {
+    onFinally?.()
+  }
+  if (pendingAutoSendPrompt && getIsOpen()) {
+    await onAutoSend?.(pendingAutoSendPrompt)
+  }
+}
+
 export function createWavRecorder({ maxSeconds = DEFAULT_MAX_SECONDS, onTick, onAutoStop } = {}) {
   let stream = null
   let audioCtx = null
@@ -196,10 +264,18 @@ export function createWavRecorder({ maxSeconds = DEFAULT_MAX_SECONDS, onTick, on
       audioCtx = new AudioCtx()
     }
     if (audioCtx.state === 'suspended') {
+      let resumeTimer = null
       try {
-        await audioCtx.resume()
+        await Promise.race([
+          audioCtx.resume(),
+          new Promise((resolve) => {
+            resumeTimer = window.setTimeout(resolve, 1500)
+          }),
+        ])
       } catch {
         /* 忽略 */
+      } finally {
+        if (resumeTimer) window.clearTimeout(resumeTimer)
       }
     }
     if (stopped) {

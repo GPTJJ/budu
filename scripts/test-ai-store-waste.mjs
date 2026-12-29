@@ -23,6 +23,7 @@ import { createAiToolRegistry } from '../server/ai-tools.js'
 import { createAiAssistantRouter } from '../server/ai-assistant.js'
 import { commitStockWasteItemsInTx } from '../server/v2.js'
 import { MODULE_KEYS, normalizeAccountPermissions } from '../shared/accountPermissions.js'
+import { resolveVoiceTranscribeOutcome, runVoiceTranscribeFlow } from '../src/utils/aiMedia.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '..')
@@ -640,10 +641,89 @@ test('前端护栏核查：报损卡不可撤销提示与极速盘点防长按/�
   assert.match(drawerSrc, /WebkitTouchCallout:\s*'none'/)
   assert.match(drawerSrc, /userSelect:\s*'none'/)
   assert.match(drawerSrc, /visibilitychange/)
+  assert.match(drawerSrc, /onWindowBlur/)
   assert.match(drawerSrc, /onPointerCancel/)
+  assert.match(drawerSrc, /runVoiceTranscribeFlow/)
   assert.match(drawerSrc, /bypassTranscribingCheck:\s*true/)
   assert.match(drawerSrc, /轻点录音回填文字（兼容兜底）/)
 
   const mediaSrc = await fs.readFile(path.join(REPO_ROOT, 'src/utils/aiMedia.js'), 'utf8')
   assert.match(mediaSrc, /if \(stopped\)[\s\S]*acquiredStream\.getTracks\(\)/)
+  assert.match(mediaSrc, /Promise\.race/)
+  assert.match(mediaSrc, /1500/)
+})
+
+test('语音转写派发纯函数与回归流程：锁死极速盘点必自动发送、轻点录音仅回填不误发', async () => {
+  // 1. resolveVoiceTranscribeOutcome 分支断言
+  assert.deepEqual(resolveVoiceTranscribeOutcome({ text: '   ', autoSendQuickCount: true }), { action: 'empty' })
+  assert.deepEqual(resolveVoiceTranscribeOutcome({ text: '树莓2箱', autoSendQuickCount: true, isOpen: false }), { action: 'ignore' })
+  assert.deepEqual(
+    resolveVoiceTranscribeOutcome({ text: '官舍店盘点树莓2箱', autoSendQuickCount: true, isOpen: true }),
+    { action: 'auto_send', prompt: '【极速盘点】官舍店盘点树莓2箱' },
+  )
+  assert.deepEqual(
+    resolveVoiceTranscribeOutcome({ text: '树莓2箱', autoSendQuickCount: true, isOpen: true }),
+    { action: 'auto_send', prompt: '【极速盘点】请按以下口述生成今日每日盘点待确认卡：树莓2箱' },
+  )
+  assert.deepEqual(
+    resolveVoiceTranscribeOutcome({ text: '今天天气不错', autoSendQuickCount: false, isOpen: true }),
+    { action: 'fill_input', text: '今天天气不错' },
+  )
+
+  // 2. runVoiceTranscribeFlow 回归断言（锁死不再因 try 内 return 吞掉 auto_send）
+  const order = []
+  let sentPrompt = ''
+  let filled = ''
+  await runVoiceTranscribeFlow({
+    autoSendQuickCount: true,
+    transcribe: async () => '官舍店树莓2箱',
+    onFinally: () => order.push('finally'),
+    onFillInput: (t) => { filled = t; order.push('fill') },
+    onAutoSend: async (p) => { sentPrompt = p; order.push('auto_send') },
+    onEmpty: () => order.push('empty'),
+    onError: () => order.push('error'),
+  })
+  assert.deepEqual(order, ['finally', 'auto_send'])
+  assert.equal(filled, '')
+  assert.equal(sentPrompt, '【极速盘点】请按以下口述生成今日每日盘点待确认卡：官舍店树莓2箱')
+
+  // 3. 轻点录音：只回填输入框，绝不误发
+  const tapOrder = []
+  let tapSent = ''
+  let tapFilled = ''
+  await runVoiceTranscribeFlow({
+    autoSendQuickCount: false,
+    transcribe: async () => '查昨天营收',
+    onFinally: () => tapOrder.push('finally'),
+    onFillInput: (t) => { tapFilled = t; tapOrder.push('fill') },
+    onAutoSend: async (p) => { tapSent = p; tapOrder.push('auto_send') },
+  })
+  assert.deepEqual(tapOrder, ['fill', 'finally'])
+  assert.equal(tapFilled, '查昨天营收')
+  assert.equal(tapSent, '')
+
+  // 4. 关闭抽屉 / 空文本 / 异常：均必然触发 onFinally，且绝不自动发送
+  const errOrder = []
+  await runVoiceTranscribeFlow({
+    autoSendQuickCount: true,
+    getIsOpen: () => false,
+    transcribe: async () => '树莓1箱',
+    onFinally: () => errOrder.push('finally'),
+    onAutoSend: async () => errOrder.push('auto_send'),
+  })
+  await runVoiceTranscribeFlow({
+    autoSendQuickCount: true,
+    transcribe: async () => '  ',
+    onEmpty: () => errOrder.push('empty'),
+    onFinally: () => errOrder.push('finally'),
+    onAutoSend: async () => errOrder.push('auto_send'),
+  })
+  await runVoiceTranscribeFlow({
+    autoSendQuickCount: true,
+    transcribe: async () => { throw new Error('network err') },
+    onError: () => errOrder.push('error'),
+    onFinally: () => errOrder.push('finally'),
+    onAutoSend: async () => errOrder.push('auto_send'),
+  })
+  assert.deepEqual(errOrder, ['finally', 'empty', 'finally', 'error', 'finally'])
 })
