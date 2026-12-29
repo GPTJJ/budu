@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { buildOrderSnapshot, hashCart, normalizeCartItems, normalizeSku, parseCents, parseReductionCents } from '../server/pos-core.js'
+import { buildOrderSnapshot, hashCart, normalizeCartItems, normalizeReductionCode, normalizeSku, parseCents, parseReductionCents } from '../server/pos-core.js'
 import { cartTotalCents, changeCartQuantity, formatCents, yuanToCents } from '../src/utils/pos.js'
 
 const product = {
@@ -220,4 +220,55 @@ test('定额减免计入购物车哈希防止复用旧幂等键', () => {
   const r500Hash = hashCart({ items, discountPercent: 100, reductionCents: '500', remark: '' })
   assert.notEqual(baseHash, r600Hash)
   assert.notEqual(r600Hash, r500Hash)
+})
+
+test('POS reductionCode 强校验：FULL_100_MINUS_6 单笔满100封顶减6，大额不误伤', () => {
+  const expensive = { ...product, id: 'p-big', sku: 'SB', salePriceCents: 30000n, costPriceCents: 10000n }
+  const small = { ...product, id: 'p-small', sku: 'SS', salePriceCents: 8000n, costPriceCents: 3000n }
+
+  // 单笔 ¥300 选满100减6（封顶减 ¥6 = 600分）合法
+  const bigFull = buildOrderSnapshot([expensive], [{ productId: 'p-big', quantity: 1 }], {
+    discountPercent: 100,
+    reductionCents: 600,
+    reductionCode: 'FULL_100_MINUS_6',
+  })
+  assert.equal(bigFull.reductionCode, 'FULL_100_MINUS_6')
+  assert.equal(bigFull.reductionCents, 600n)
+  assert.equal(bigFull.payableAmount, 29400n)
+
+  // 自定义减免
+  const custom = buildOrderSnapshot([expensive], [{ productId: 'p-big', quantity: 1 }], {
+    discountPercent: 100,
+    reductionCents: 1800,
+    reductionCode: 'CUSTOM',
+  })
+  assert.equal(custom.reductionCode, 'CUSTOM')
+  assert.equal(custom.payableAmount, 28200n)
+
+  // 老客户端不传 reductionCode 向后兼容，落 ''
+  const legacy = buildOrderSnapshot([expensive], [{ productId: 'p-big', quantity: 1 }], {
+    discountPercent: 100,
+    reductionCents: 600,
+  })
+  assert.equal(legacy.reductionCode, '')
+
+  // 减免为 0 时归零 ''
+  assert.equal(normalizeReductionCode('FULL_100_MINUS_6', { afterPercentAmount: 12000n, reductionCents: 0n }), '')
+
+  // 折后未满 ¥100 或减免额 ≠ 600 强校验拦截
+  assert.throws(() => buildOrderSnapshot([small], [{ productId: 'p-small', quantity: 1 }], {
+    discountPercent: 100,
+    reductionCents: 600,
+    reductionCode: 'FULL_100_MINUS_6',
+  }), /满100减6条件不满足/)
+  assert.throws(() => buildOrderSnapshot([expensive], [{ productId: 'p-big', quantity: 1 }], {
+    discountPercent: 100,
+    reductionCents: 1200,
+    reductionCode: 'FULL_100_MINUS_6',
+  }), /满100减6条件不满足/)
+  assert.throws(() => buildOrderSnapshot([expensive], [{ productId: 'p-big', quantity: 1 }], {
+    discountPercent: 100,
+    reductionCents: 500,
+    reductionCode: 'INVALID_CODE',
+  }), /减免类型无效/)
 })

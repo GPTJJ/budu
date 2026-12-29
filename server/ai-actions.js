@@ -91,6 +91,8 @@ export function serializeActionProposalForClient(row) {
     errorCode: row.errorCode || '',
     errorMessage: row.errorMessage || '',
     source: row.source || 'youbai',
+    conversationId: row.conversationId || null,
+    messageId: row.messageId || null,
     expiresAt: toIso(row.expiresAt),
     confirmedAt: toIso(row.confirmedAt),
     cancelledAt: toIso(row.cancelledAt),
@@ -140,6 +142,8 @@ export function createAiActionStore({
       payloadJson,
       previewJson,
       idempotencyKey = null,
+      conversationId = null,
+      messageId = null,
     }) {
       assertReady()
       const userId = String(user?.id || '').trim()
@@ -171,6 +175,8 @@ export function createAiActionStore({
           payloadJson,
           previewJson,
           source: 'youbai',
+          conversationId: conversationId ? String(conversationId).trim().slice(0, 128) : null,
+          messageId: messageId ? String(messageId).trim().slice(0, 128) : null,
           expiresAt,
           createdAt: now,
           updatedAt: now,
@@ -212,6 +218,41 @@ export function createAiActionStore({
         },
         orderBy: { createdAt: 'desc' },
         take: Math.max(1, Math.min(20, Number(limit) || 10)),
+      })
+    },
+
+    async listUserProposalsByIdsOrMessageIds(userId, { proposalIds = [], messageIds = [] } = {}) {
+      assertReady()
+      const cleanUserId = String(userId || '').trim()
+      if (!cleanUserId) return []
+      const cleanPropIds = [...new Set((proposalIds || []).map((v) => String(v || '').trim()).filter(Boolean))].slice(0, 100)
+      const cleanMsgIds = [...new Set((messageIds || []).map((v) => String(v || '').trim()).filter(Boolean))].slice(0, 100)
+      if (cleanPropIds.length === 0 && cleanMsgIds.length === 0) return []
+      const orClauses = []
+      if (cleanPropIds.length > 0) orClauses.push({ id: { in: cleanPropIds } })
+      if (cleanMsgIds.length > 0) orClauses.push({ messageId: { in: cleanMsgIds } })
+      const now = new Date(nowMs())
+      // 惰性将已过期的 PENDING 提案标记为 EXPIRED
+      await db.aiActionProposal.updateMany({
+        where: {
+          userId: cleanUserId,
+          status: 'PENDING',
+          expiresAt: { lte: now },
+          OR: orClauses,
+        },
+        data: {
+          status: 'EXPIRED',
+          errorCode: 'PROPOSAL_EXPIRED',
+          errorMessage: TERMINAL_MESSAGES.EXPIRED,
+          updatedAt: now,
+        },
+      })
+      return db.aiActionProposal.findMany({
+        where: {
+          userId: cleanUserId,
+          OR: orClauses,
+        },
+        orderBy: { createdAt: 'asc' },
       })
     },
 
@@ -556,6 +597,7 @@ export function createDefaultActionExecutors({
       })
       return {
         shift: 'revise',
+        targetShift: payload.targetShift || (payload.closingBreakdown ? 'closing' : 'opening'),
         action: 'admin_revise',
         cashCountId: res.row.id,
         storeKey: res.row.storeKey,

@@ -165,6 +165,8 @@ export async function queryPosOrdersDrilldown(user, {
           payableAmount: true,
           sweetCardAmount: true,
           discountPercent: true,
+          reductionCents: true,
+          reductionCode: true,
           status: true,
           paymentStatus: true,
           orderSource: true,
@@ -211,6 +213,12 @@ export async function queryPosOrdersDrilldown(user, {
   let percentDiscountCents = 0n
   let reductionOrderCount = 0
   let reductionCents = 0n
+  let full100Minus6OrderCount = 0
+  let full100Minus6Cents = 0n
+  let customReductionOrderCount = 0
+  let customReductionCents = 0n
+  let legacyUnclassifiedReductionOrderCount = 0
+  let legacyUnclassifiedReductionCents = 0n
   let totalDiscountCents = 0n
   let sweetCardOrderCount = 0
   let sweetCardCents = 0n
@@ -254,7 +262,10 @@ export async function queryPosOrdersDrilldown(user, {
       : 100
     const afterPercent = (chargeableSubtotal * BigInt(discountPercent) + 50n) / 100n
     const percentDiscount = chargeableSubtotal > afterPercent ? chargeableSubtotal - afterPercent : 0n
-    const orderReduction = afterPercent > payable ? afterPercent - payable : 0n
+    const storedReduction = toBigInt(order.reductionCents)
+    const orderReduction = storedReduction > 0n
+      ? storedReduction
+      : (afterPercent > payable ? afterPercent - payable : 0n)
     if (percentDiscount > 0n) {
       percentDiscountOrderCount += 1
       percentDiscountCents += percentDiscount
@@ -262,6 +273,17 @@ export async function queryPosOrdersDrilldown(user, {
     if (orderReduction > 0n) {
       reductionOrderCount += 1
       reductionCents += orderReduction
+      const rCode = String(order.reductionCode || '').trim().toUpperCase()
+      if (rCode === 'FULL_100_MINUS_6') {
+        full100Minus6OrderCount += 1
+        full100Minus6Cents += orderReduction
+      } else if (rCode === 'CUSTOM') {
+        customReductionOrderCount += 1
+        customReductionCents += orderReduction
+      } else {
+        legacyUnclassifiedReductionOrderCount += 1
+        legacyUnclassifiedReductionCents += orderReduction
+      }
     }
     totalDiscountCents += giftDiscount + percentDiscount + orderReduction
 
@@ -366,6 +388,12 @@ export async function queryPosOrdersDrilldown(user, {
     percentDiscountCents: percentDiscountCents.toString(),
     reductionOrderCount,
     reductionCents: reductionCents.toString(),
+    full100Minus6OrderCount,
+    full100Minus6Cents: full100Minus6Cents.toString(),
+    customReductionOrderCount,
+    customReductionCents: customReductionCents.toString(),
+    legacyUnclassifiedReductionOrderCount,
+    legacyUnclassifiedReductionCents: legacyUnclassifiedReductionCents.toString(),
     totalDiscountCents: totalDiscountCents.toString(),
     sweetCardOrderCount,
     sweetCardCents: sweetCardCents.toString(),

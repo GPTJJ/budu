@@ -27,6 +27,7 @@ export class ExternalSettlementService {
     const actorName = String(input.actorName || '').trim().slice(0, 80)
     const discountPercent = Number(input.discountPercent ?? 100)
     const reductionCents = parseReductionCents(input.reductionCents ?? 0)
+    const rawReductionCode = String(input.reductionCode ?? '').trim().toUpperCase()
     const remark = String(input.remark || '').slice(0, 200)
     const note = String(input.note || '').slice(0, 300)
     const confirm = input.confirm === true
@@ -36,6 +37,7 @@ export class ExternalSettlementService {
       items: normalizedItems,
       discountPercent,
       ...(reductionCents > 0n ? { reductionCents: reductionCents.toString() } : {}),
+      ...(reductionCents > 0n && rawReductionCode ? { reductionCode: rawReductionCode } : {}),
       remark,
       orderSource: dimensions.orderSource,
     })
@@ -51,7 +53,7 @@ export class ExternalSettlementService {
     const businessDateText = buduBusinessDate()
     const rawProducts = await this.prisma.inventoryItem.findMany({ where: { id: { in: [...needIds] } } })
     const products = await resolveEffectiveProductCosts(this.prisma, rawProducts, businessDateText)
-    const snapshot = buildOrderSnapshot(products, normalizedItems, { discountPercent, reductionCents, remark })
+    const snapshot = buildOrderSnapshot(products, normalizedItems, { discountPercent, reductionCents, reductionCode: rawReductionCode, remark })
     if (snapshot.payableAmount <= 0n) throw httpError('外部订单应付金额必须大于 0')
     const checkoutKey = externalCheckoutKey(requestKey)
     const now = new Date()
@@ -75,6 +77,8 @@ export class ExternalSettlementService {
             payableAmount: snapshot.payableAmount,
             businessDate,
             discountPercent: snapshot.discountPercent,
+            reductionCents: snapshot.reductionCents,
+            reductionCode: snapshot.reductionCode,
             remark: snapshot.remark,
             orderSource: dimensions.orderSource,
             entryMode: dimensions.entryMode,

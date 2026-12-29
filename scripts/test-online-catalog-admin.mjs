@@ -723,3 +723,120 @@ test('mergeArchiveAnalytics: 按支付日入桶，热销只累计有效成交', 
   assert.equal(g12.amountCents, 20700)
   assert.equal(g12.orders, 2)
 })
+
+test('归档 C 类字段抽取、giftsJson 固定键序判重与回填脚本 dry-run/幂等', async () => {
+  const {
+    canonicalizeGiftsJson,
+    extractArchiveExtendedFields,
+    isArchiveRowUnchanged,
+  } = await import('../server/order-archive-sync.js')
+  const { backfillOrderArchiveExtendedFields } = await import('../scripts/backfill-order-archive-c-fields.mjs')
+
+  const docWithGifts = {
+    amountCent: { discountCent: 2000 },
+    coupon: { name: '新人20元券', templateId: 'tpl-newcomer-20' },
+    cancelReason: '',
+    wechatShippingStatus: 'SYNCED',
+    gifts: [{ label: '赠1颗', qty: 2, category: '糖果', name: 'NO.7抹茶', productId: 'g-1' }],
+    pickupCode: '4829',
+    pickupDate: '2026-12-29',
+  }
+  const extracted = extractArchiveExtendedFields(docWithGifts)
+  assert.equal(extracted.discountCents, 2000n)
+  assert.equal(extracted.couponName, '新人20元券')
+  assert.equal(extracted.couponTemplateId, 'tpl-newcomer-20')
+  assert.equal(extracted.wechatShippingStatus, 'SYNCED')
+  assert.equal(extracted.pickupCode, '4829')
+  assert.equal(extracted.pickupDate, '2026-12-29')
+  assert.equal(extracted.giftsJson.length, 1)
+
+  // PostgreSQL jsonb 重排键序后判重必须返回 unchanged=true，防止无效 UPDATE
+  const reorderedExisting = {
+    status: 'COMPLETED',
+    paidCents: 6900n,
+    shippedAt: null,
+    receivedAt: null,
+    cancelledAt: null,
+    trackingNo: '',
+    ...extracted,
+    giftsJson: [{ qty: 2, productId: 'g-1', label: '赠1颗', name: 'NO.7抹茶', category: '糖果' }],
+  }
+  const nextPayload = {
+    status: 'COMPLETED',
+    paidCents: 6900n,
+    shippedAt: null,
+    receivedAt: null,
+    cancelledAt: null,
+    trackingNo: '',
+    ...extracted,
+  }
+  assert.equal(
+    canonicalizeGiftsJson(reorderedExisting.giftsJson),
+    canonicalizeGiftsJson(nextPayload.giftsJson),
+  )
+  assert.equal(isArchiveRowUnchanged(reorderedExisting, nextPayload), true)
+  assert.equal(
+    isArchiveRowUnchanged({ ...reorderedExisting, pickupCode: '' }, nextPayload),
+    false,
+  )
+
+  // 旧版单对象 gift 兼容 + 回填脚本 dry-run 与二次幂等
+  const rows = [
+    {
+      id: 'ord-1',
+      raw: docWithGifts,
+      discountCents: 0n,
+      couponName: '',
+      couponTemplateId: '',
+      cancelReason: '',
+      wechatShippingStatus: '',
+      giftsJson: [],
+      pickupCode: '',
+      pickupDate: '',
+    },
+    {
+      id: 'ord-2',
+      raw: { discountTotal: 15, gift: { label: '赠贴纸', productId: 'stk-1', qty: 1 }, cancelReason: 'PAYMENT_TIMEOUT' },
+      discountCents: 0n,
+      couponName: '',
+      couponTemplateId: '',
+      cancelReason: '',
+      wechatShippingStatus: '',
+      giftsJson: [],
+      pickupCode: '',
+      pickupDate: '',
+    },
+  ]
+  const mockDb = {
+    onlineOrderArchive: {
+      async findMany() {
+        return rows.map((r) => ({ ...r }))
+      },
+      async update({ where, data }) {
+        const target = rows.find((r) => r.id === where.id)
+        Object.assign(target, data)
+        return target
+      },
+    },
+  }
+  const dryRes = await backfillOrderArchiveExtendedFields({ db: mockDb, dryRun: true })
+  assert.equal(dryRes.ok, true)
+  assert.equal(dryRes.dryRun, true)
+  assert.equal(dryRes.scanned, 2)
+  assert.equal(dryRes.wouldUpdate, 2)
+  assert.equal(dryRes.updated, 0)
+  assert.equal(dryRes.coverage.hasPickupCode, 1)
+  assert.equal(JSON.stringify(dryRes).includes('4829'), false) // 严禁打印 pickupCode 码值
+  assert.equal(rows[0].couponName, '')
+
+  const realRes = await backfillOrderArchiveExtendedFields({ db: mockDb, dryRun: false })
+  assert.equal(realRes.updated, 2)
+  assert.equal(rows[0].discountCents, 2000n)
+  assert.equal(rows[1].discountCents, 1500n)
+  assert.equal(rows[1].giftsJson[0].productId, 'stk-1')
+
+  // 第二次执行应完全幂等（0 更新）
+  const secondRes = await backfillOrderArchiveExtendedFields({ db: mockDb, dryRun: false })
+  assert.equal(secondRes.updated, 0)
+  assert.equal(secondRes.unchanged, 2)
+})

@@ -597,6 +597,9 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
           })),
           discountPercent,
           reductionCents: reductionCents.toString(),
+          reductionCode: reductionCents > 0n
+            ? (reductionMode === 'full100_6' ? 'FULL_100_MINUS_6' : (reductionMode === 'custom' ? 'CUSTOM' : ''))
+            : '',
           remark,
         }),
       })
@@ -648,6 +651,9 @@ export default function PosPage({ user, onExit, scannerDecoderFactory, initialOr
           })),
           discountPercent,
           reductionCents: reductionCents.toString(),
+          reductionCode: reductionCents > 0n
+            ? (reductionMode === 'full100_6' ? 'FULL_100_MINUS_6' : (reductionMode === 'custom' ? 'CUSTOM' : ''))
+            : '',
           remark,
         }),
       })

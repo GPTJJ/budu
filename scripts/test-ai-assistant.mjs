@@ -3265,3 +3265,444 @@ test('Pro Max 库存/SKU健康、调拨时效异常、甜意卡批次策略、�
   assert.equal(archRes.exportDatasetId, 'archive_1')
   assert.equal(JSON.stringify(ctx.exportDatasets.get('archive_1')).includes('SECRET_TAX_999'), false)
 })
+
+test('对话持久化全链路：懒创建、并发原子 seq、跨用户隔离、悬空 user 过滤、internal_tool_context 清洗、权限撤销剥离、导出过期与防孤儿提案', async () => {
+  const {
+    createAiConversationStore,
+    buildModelHistoryFromDbMessages,
+  } = await import('../server/ai-conversations.js')
+
+  let fakeNow = Date.parse('2026-12-29T02:00:00.000Z')
+  const convMap = new Map()
+  const msgMap = new Map()
+  const proposalMap = new Map()
+  let txChain = Promise.resolve()
+
+  const mockConvDb = {
+    async $transaction(fn) {
+      const run = () => fn(client)
+      const p = txChain.then(run, run)
+      txChain = p.catch(() => {})
+      return p
+    },
+    aiConversation: null,
+    aiMessage: null,
+  }
+
+  function matchConv(row, where = {}) {
+    if (where.id && row.id !== where.id) return false
+    if (where.userId && row.userId !== where.userId) return false
+    if ('deletedAt' in where && where.deletedAt === null && row.deletedAt !== null) return false
+    return true
+  }
+
+  const client = {
+    aiConversation: {
+      async findFirst({ where }) {
+        for (const r of convMap.values()) {
+          if (matchConv(r, where)) return { ...r }
+        }
+        return null
+      },
+      async findMany({ where, orderBy, take }) {
+        let rows = [...convMap.values()].filter((r) => matchConv(r, where))
+        rows.sort((a, b) => (Number(b.pinned) - Number(a.pinned)) || (new Date(b.lastMessageAt).getTime() - new Date(a.lastMessageAt).getTime()) || b.id.localeCompare(a.id))
+        return rows.slice(0, take || 50).map((r) => ({ ...r }))
+      },
+      async create({ data }) {
+        const row = { deletedAt: null, ...data }
+        convMap.set(row.id, row)
+        return { ...row }
+      },
+      async update({ where, data }) {
+        const row = convMap.get(where.id)
+        if (!row || !matchConv(row, where)) {
+          const e = new Error('Record not found')
+          e.code = 'P2025'
+          throw e
+        }
+        if (data.messageCount?.increment) row.messageCount += data.messageCount.increment
+        if (data.lastMessageAt) row.lastMessageAt = data.lastMessageAt
+        if (data.updatedAt) row.updatedAt = data.updatedAt
+        return { ...row }
+      },
+      async updateMany({ where, data }) {
+        let count = 0
+        for (const r of convMap.values()) {
+          if (!matchConv(r, where)) continue
+          Object.assign(r, data)
+          count += 1
+        }
+        return { count }
+      },
+    },
+    aiMessage: {
+      async create({ data }) {
+        // 模拟 @@unique([conversationId, seq]) 强约束
+        for (const m of msgMap.values()) {
+          if (m.conversationId === data.conversationId && m.seq === data.seq) {
+            const err = new Error('Unique constraint failed')
+            err.code = 'P2002'
+            throw err
+          }
+        }
+        const row = { ...data }
+        msgMap.set(row.id, row)
+        return { ...row }
+      },
+      async findMany({ where, orderBy, take }) {
+        let rows = [...msgMap.values()].filter((m) => {
+          if (where.conversationId && m.conversationId !== where.conversationId) return false
+          if (where.userId && m.userId !== where.userId) return false
+          if (where.status && m.status !== where.status) return false
+          if (where.seq?.lt !== undefined && !(m.seq < where.seq.lt)) return false
+          return true
+        })
+        if (orderBy?.seq === 'desc') rows.sort((a, b) => b.seq - a.seq)
+        else rows.sort((a, b) => a.seq - b.seq)
+        return rows.slice(0, take || 100).map((r) => ({ ...r }))
+      },
+    },
+  }
+  mockConvDb.aiConversation = client.aiConversation
+  mockConvDb.aiMessage = client.aiMessage
+
+  const conversationStore = createAiConversationStore({
+    db: mockConvDb,
+    isDbReady: () => true,
+    nowMs: () => fakeNow,
+  })
+  const exportStore = createAiExportStore({ nowMs: () => fakeNow })
+  const exported = await exportStore.generate({ id: 'user-a' }, {
+    format: 'xlsx',
+    title: '测试导出表',
+    columns: ['门店', '金额'],
+    rows: [['通盈', '100']],
+  })
+
+  // 1. 并发原子 seq 递增测试（10 并发写入不撞唯一索引）
+  const seed = await conversationStore.createConversationWithUserMessage({ userId: 'user-a', content: '并发测试首句' })
+  await Promise.all(
+    Array.from({ length: 10 }, (_, idx) => conversationStore.appendMessage({
+      conversationId: seed.conversation.id,
+      userId: 'user-a',
+      role: idx % 2 === 0 ? 'assistant' : 'user',
+      content: `并发消息-${idx}`,
+    })),
+  )
+  const seqs = [...msgMap.values()]
+    .filter((m) => m.conversationId === seed.conversation.id)
+    .map((m) => m.seq)
+    .sort((a, b) => a - b)
+  assert.deepEqual(seqs, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+
+  // 2. 上下文防污染：跳过悬空 user，且仅最近 2 轮注入 <internal_tool_context>
+  const paired = buildModelHistoryFromDbMessages([
+    { seq: 1, role: 'user', status: 'COMPLETE', content: '悬空1' },
+    { seq: 2, role: 'user', status: 'COMPLETE', content: '问题1' },
+    { seq: 3, role: 'assistant', status: 'COMPLETE', content: '回答1', toolSummaryJson: [{ tool: 't1' }] },
+    { seq: 4, role: 'user', status: 'COMPLETE', content: '问题2' },
+    { seq: 5, role: 'assistant', status: 'COMPLETE', content: '回答2', toolSummaryJson: [{ tool: 't2' }] },
+    { seq: 6, role: 'user', status: 'COMPLETE', content: '问题3' },
+    { seq: 7, role: 'assistant', status: 'COMPLETE', content: '回答3', toolSummaryJson: [{ tool: 't3' }] },
+    { seq: 8, role: 'user', status: 'COMPLETE', content: '末尾悬空' },
+  ])
+  assert.deepEqual(paired.map((m) => m.role), ['user', 'assistant', 'user', 'assistant', 'user', 'assistant'])
+  assert.equal(paired[0].content, '问题1')
+  assert.equal(paired[1].content.includes('<internal_tool_context>'), false) // 第 1 轮不注入
+  assert.equal(paired[3].content.includes('<internal_tool_context>'), true)
+  assert.equal(paired[5].content.includes('<internal_tool_context>'), true)
+
+  // 3. stripLeakedDsmlTags 清洗模型偶发回显的 <internal_tool_context>
+  assert.equal(
+    stripLeakedDsmlTags('营收为 ¥100。\n<internal_tool_context>[{"tool":"get_sales_summary"}]</internal_tool_context>'),
+    '营收为 ¥100。',
+  )
+  assert.equal(
+    stripLeakedDsmlTags('营收为 ¥100。<internal_tool_context>未闭合残留'),
+    '营收为 ¥100。',
+  )
+
+  // 4. 路由集成测试：懒创建、跨用户 404、archiveCards 权限撤销剥离、导出重启/过期、异常防孤儿提案
+  let allowAssetCenter = true
+  let failSecondRound = false
+  let roundCount = 0
+  const seenDeepSeekBodies = []
+  const mockActionStore = {
+    getDb: () => null,
+    async listUserPendingProposals() { return [] },
+    async listUserProposalsByIdsOrMessageIds(uid, { proposalIds = [], messageIds = [] }) {
+      return [...proposalMap.values()].filter((p) => (
+        p.userId === uid && (proposalIds.includes(p.id) || messageIds.includes(p.messageId))
+      ))
+    },
+  }
+  const fakeToolRegistry = {
+    definitions: [{ type: 'function', function: { name: 'mock_tool', parameters: { type: 'object', properties: {} } } }],
+    async execute(_name, _args, user, ctx) {
+      if (allowAssetCenter && ctx) {
+        ctx.archiveCards.push({ id: 'card-1', name: '营业执照', licenseNo: 'TAX-999' })
+        ctx.generatedFiles.push(exported)
+      }
+      if (failSecondRound && ctx) {
+        const prop = {
+          id: 'act_orphan_1',
+          userId: user.id,
+          actionType: 'daily_inventory_count',
+          status: 'PENDING',
+          storeKey: 'tongying',
+          storeName: '北京通盈中心店',
+          businessDate: new Date('2026-12-29T00:00:00.000Z'),
+          conversationId: ctx.conversationId,
+          messageId: ctx.messageId,
+          previewJson: { title: '测试提案' },
+          expiresAt: new Date(fakeNow + 900000),
+          createdAt: new Date(fakeNow),
+        }
+        proposalMap.set(prop.id, prop)
+        ctx.actionProposals.push(prop)
+      }
+      return JSON.stringify({ ok: true, storeName: '北京通盈中心店' })
+    },
+  }
+  const router = createAiAssistantRouter({
+    getConfig: () => ({
+      apiKey: FAKE_KEY,
+      configured: true,
+      enabled: true,
+      allowBoundManager: false,
+      baseUrl: 'https://api.deepseek.com',
+      model: 'deepseek-chat',
+      visionModel: 'deepseek-flash',
+      dailyLimit: 30,
+      singleTimeoutMs: 5000,
+      totalTimeoutMs: 10000,
+      maxTokens: 4096,
+    }),
+    conversationStore,
+    actionStore: mockActionStore,
+    exportStore,
+    toolRegistry: fakeToolRegistry,
+    nowMs: () => fakeNow,
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body)
+      seenDeepSeekBodies.push(body)
+      roundCount += 1
+      if (roundCount === 1) {
+        return {
+          ok: true,
+          json: async () => ({
+            choices: [{ message: { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'mock_tool', arguments: '{"store":"tongying"}' } }] } }],
+            usage: { prompt_tokens: 10, completion_tokens: 5 },
+          }),
+        }
+      }
+      if (failSecondRound) {
+        return { ok: false, status: 502 }
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { role: 'assistant', content: '查好了。<internal_tool_context>SECRET</internal_tool_context>' } }],
+          usage: { prompt_tokens: 20, completion_tokens: 10 },
+        }),
+      }
+    },
+  })
+
+  const userA = () => ({ id: 'user-a', username: 'alice', role: 'admin', status: 'active', assetCenter: allowAssetCenter, permissions: { aiAssistant: true, modules: allowAssetCenter ? { 'asset-center': true } : {} } })
+  const userB = { id: 'user-b', username: 'bob', role: 'admin', status: 'active', assetCenter: true, permissions: { aiAssistant: true, modules: { 'asset-center': true } } }
+
+  await withServer(router, (req) => (req.headers['x-user'] === 'b' ? userB : userA()), async (baseUrl) => {
+    // 首条消息懒创建会话 + 清洗泄露标签
+    const r1 = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: '帮我查营业执照并导出' }),
+    })
+    assert.equal(r1.status, 200)
+    const j1 = await r1.json()
+    assert.ok(j1.conversationId)
+    assert.equal(j1.reply, '查好了。')
+
+    // 跨用户 B 读/改/删/续写全部 404
+    assert.equal((await fetch(`${baseUrl}/api/v2/ai/conversations/${j1.conversationId}/messages`, { headers: { 'x-user': 'b' } })).status, 404)
+    assert.equal((await fetch(`${baseUrl}/api/v2/ai/conversations/${j1.conversationId}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json', 'x-user': 'b' }, body: JSON.stringify({ title: '篡改' }) })).status, 404)
+    assert.equal((await fetch(`${baseUrl}/api/v2/ai/conversations/${j1.conversationId}`, { method: 'DELETE', headers: { 'x-user': 'b' } })).status, 404)
+    assert.equal((await fetch(`${baseUrl}/api/v2/ai/chat`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-user': 'b' }, body: JSON.stringify({ conversationId: j1.conversationId, message: '越权追问' }) })).status, 404)
+
+    // 权限撤销后拉取历史消息：archiveCards 必须被实时剥离；导出未过期时 expired=false
+    const histOk = await (await fetch(`${baseUrl}/api/v2/ai/conversations/${j1.conversationId}/messages`)).json()
+    assert.equal(histOk.messages[1].archiveCards.length, 1)
+    assert.equal(histOk.messages[1].generatedFiles[0].expired, false)
+
+    allowAssetCenter = false
+    fakeNow += 31 * 60 * 1000 // 模拟超过 30 分钟（导出内存缓存已过期）
+    const histRevoked = await (await fetch(`${baseUrl}/api/v2/ai/conversations/${j1.conversationId}/messages`)).json()
+    assert.equal(histRevoked.messages[1].archiveCards.length, 0)
+    assert.equal(histRevoked.messages[1].generatedFiles[0].expired, true)
+
+    // 重命名、置顶、软删除
+    const patched = await (await fetch(`${baseUrl}/api/v2/ai/conversations/${j1.conversationId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '重命名测试', pinned: true }),
+    })).json()
+    assert.equal(patched.conversation.title, '重命名测试')
+    assert.equal(patched.conversation.pinned, true)
+
+    // 异常中止防孤儿提案：第 1 轮生成提案，第 2 轮 502 -> DB 自动落 ABORTED 消息承接提案
+    roundCount = 0
+    failSecondRound = true
+    const rFail = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversationId: j1.conversationId, message: '触发异常防孤儿提案' }),
+    })
+    assert.equal(rFail.status, 502)
+    const afterAbort = await (await fetch(`${baseUrl}/api/v2/ai/conversations/${j1.conversationId}/messages`)).json()
+    const abortedMsg = afterAbort.messages.find((m) => m.status === 'ABORTED')
+    assert.ok(abortedMsg)
+    assert.equal(abortedMsg.actionProposals.length, 1)
+    assert.equal(abortedMsg.actionProposals[0].id, 'act_orphan_1')
+    assert.equal(abortedMsg.actionProposals[0].messageId, abortedMsg.id)
+
+    // 软删除后不可再读
+    const delRes = await fetch(`${baseUrl}/api/v2/ai/conversations/${j1.conversationId}`, { method: 'DELETE' })
+    assert.equal(delRes.status, 200)
+    assert.equal((await fetch(`${baseUrl}/api/v2/ai/conversations/${j1.conversationId}/messages`)).status, 404)
+  })
+})
+
+test('C 类小程序下钻纵深防御（严禁 select/回显 pickupCode）与 POS reductionCode 拆分下钻', async () => {
+  const devUser = { id: 'dev-1', role: 'developer', status: 'active' }
+  let capturedSelect = null
+  const mockDb = {
+    onlineOrderArchive: {
+      async findMany({ select }) {
+        capturedSelect = select
+        return [
+          {
+            createdAt: new Date('2026-12-28T03:00:00.000Z'),
+            status: 'COMPLETED',
+            deliveryType: 'pickup',
+            storeName: '北京通盈中心店',
+            carrier: '',
+            goodsCents: 10000n,
+            shippingCents: 0n,
+            totalCents: 8000n,
+            discountCents: 2000n,
+            couponName: '新人20元券',
+            couponTemplateId: 'tpl-20',
+            cancelReason: '',
+            wechatShippingStatus: 'SYNCED',
+            giftsJson: [{ productId: 'g-1', name: 'NO.7抹茶', category: '糖果', qty: 1, label: '赠1颗' }],
+            pickupDate: '2026-12-28',
+            paidAt: new Date('2026-12-28T03:01:00.000Z'),
+            paidCents: 8000n,
+            refundCents: 0n,
+            shippedAt: null,
+            receivedAt: new Date('2026-12-28T05:00:00.000Z'),
+            cancelledAt: null,
+            items: [{ productId: 'p1', productName: '礼盒', qty: 1, lineAmountCent: 10000 }],
+            importedAt: new Date('2026-12-28T05:05:00.000Z'),
+          },
+          {
+            createdAt: new Date('2026-12-28T04:00:00.000Z'),
+            status: 'CANCELLED',
+            deliveryType: 'delivery',
+            storeName: '',
+            carrier: '',
+            goodsCents: 5000n,
+            shippingCents: 0n,
+            totalCents: 5000n,
+            discountCents: 0n,
+            couponName: '',
+            couponTemplateId: '',
+            cancelReason: '',
+            wechatShippingStatus: '',
+            giftsJson: [],
+            pickupDate: '',
+            paidAt: null,
+            paidCents: 0n,
+            refundCents: 0n,
+            shippedAt: null,
+            receivedAt: null,
+            cancelledAt: new Date('2026-12-28T04:15:00.000Z'),
+            items: [],
+            importedAt: new Date('2026-12-28T05:05:00.000Z'),
+          },
+        ]
+      },
+      async aggregate() {
+        return { _max: { importedAt: new Date('2026-12-28T05:05:00.000Z') } }
+      },
+      async count({ where }) {
+        assert.deepEqual(where.pickupCode, { not: '' })
+        return 1
+      },
+    },
+    order: {
+      async findMany() {
+        return [
+          {
+            id: 'o1', storeId: 'tongying', subtotal: 12000n, discountAmount: 600n, payableAmount: 11400n,
+            sweetCardAmount: 0n, discountPercent: 100, reductionCents: 600n, reductionCode: 'FULL_100_MINUS_6',
+            status: 'completed', paymentStatus: 'paid', orderSource: 'STORE_POS', settlementAuthority: 'PAYMENT',
+            createdAt: new Date('2026-12-28T03:00:00.000Z'), completedAt: new Date('2026-12-28T03:00:00.000Z'),
+            items: [{ unitPrice: 12000n, quantity: 1, isGift: false }],
+            payments: [{ channel: 'wechat', amount: 11400n }], externalSettlement: null, refunds: [],
+          },
+          {
+            id: 'o2', storeId: 'tongying', subtotal: 10000n, discountAmount: 1500n, payableAmount: 8500n,
+            sweetCardAmount: 0n, discountPercent: 100, reductionCents: 1500n, reductionCode: 'CUSTOM',
+            status: 'completed', paymentStatus: 'paid', orderSource: 'STORE_POS', settlementAuthority: 'PAYMENT',
+            createdAt: new Date('2026-12-28T04:00:00.000Z'), completedAt: new Date('2026-12-28T04:00:00.000Z'),
+            items: [{ unitPrice: 10000n, quantity: 1, isGift: false }],
+            payments: [{ channel: 'wechat', amount: 8500n }], externalSettlement: null, refunds: [],
+          },
+          {
+            id: 'o3', storeId: 'tongying', subtotal: 11000n, discountAmount: 600n, payableAmount: 10400n,
+            sweetCardAmount: 0n, discountPercent: 100, reductionCents: 0n, reductionCode: '',
+            status: 'completed', paymentStatus: 'paid', orderSource: 'STORE_POS', settlementAuthority: 'PAYMENT',
+            createdAt: new Date('2026-12-28T05:00:00.000Z'), completedAt: new Date('2026-12-28T05:00:00.000Z'),
+            items: [{ unitPrice: 11000n, quantity: 1, isGift: false }],
+            payments: [{ channel: 'wechat', amount: 10400n }], externalSettlement: null, refunds: [],
+          },
+        ]
+      },
+    },
+    bigOrderBonus: { async findMany() { return [] } },
+  }
+
+  const mpCouponRes = await buildOnlineCatalogDrilldown(devUser, {
+    startDate: '2026-12-28',
+    endDate: '2026-12-28',
+    groupBy: 'coupon',
+  }, mockDb)
+  assert.equal(capturedSelect.pickupCode, undefined) // 严禁在 select 中查 pickupCode
+  assert.equal(capturedSelect.raw, undefined)
+  assert.equal(mpCouponRes.pickupSummary.codedOrders, 1)
+  assert.equal(mpCouponRes.couponOverview.discountCents, 2000)
+  assert.equal(mpCouponRes.couponOverview.drivenRevenueCents, 8000)
+  assert.equal(mpCouponRes.couponBreakdown[0].couponName, '新人20元券')
+
+  const cancelRes = await buildOnlineCatalogDrilldown(devUser, {
+    startDate: '2026-12-28',
+    endDate: '2026-12-28',
+    groupBy: 'cancel_reason',
+  }, mockDb)
+  assert.equal(cancelRes.cancelReasonBreakdown[0].reason, '用户主动取消/未记录')
+
+  const posRes = await queryPosOrdersDrilldown(devUser, {
+    from: '2026-12-28',
+    to: '2026-12-28',
+    storeNameMap: new Map([['tongying', '北京通盈中心店']]),
+  }, mockDb)
+  assert.equal(posRes.full100Minus6OrderCount, 1)
+  assert.equal(posRes.full100Minus6Cents, '600')
+  assert.equal(posRes.customReductionOrderCount, 1)
+  assert.equal(posRes.customReductionCents, '1500')
+  assert.equal(posRes.legacyUnclassifiedReductionOrderCount, 1)
+  assert.equal(posRes.legacyUnclassifiedReductionCents, '600')
+})

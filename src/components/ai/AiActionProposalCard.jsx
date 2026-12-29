@@ -231,7 +231,11 @@ export default function AiActionProposalCard({ proposal, onStatusChange }) {
     if (!confirmResult) return ''
     if (confirmResult.mode === 'draft') return '已存草稿'
     if (confirmResult.action === 'same_day_edit') return '已执行当日修改'
-    if (confirmResult.action === 'admin_revise') return '已执行管理员修正'
+    if (confirmResult.action === 'admin_revise') {
+      if (confirmResult.targetShift === 'closing') return '已执行管理员修正（晚班）'
+      if (confirmResult.targetShift === 'opening') return '已执行管理员修正（早班）'
+      return '已执行管理员修正'
+    }
     if (confirmResult.shift === 'opening') return '已录入早班开档'
     if (confirmResult.shift === 'closing') return '已录入晚班闭店'
     return '已正式提交'

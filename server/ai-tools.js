@@ -413,7 +413,7 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
     type: 'function',
     function: {
       name: 'get_miniprogram_overview_and_orders',
-      description: '查询小程序管理台的纯本地 PostgreSQL 只读数据与多维下钻分析：概览成交/待发货/退款、待发货订单摘要（已脱敏）、交易分析与商品榜、门店自提/快递配送（deliveryType）、订单状态（status）、自提门店（storeName）、快递承运商（carrier）筛选与分组、商品总额/运费/包邮单数/发货时长汇总、按日/商品/状态/退款/配送/门店/承运商拆解、环比对比（comparePrev）及发布异常排查（includeAnomalies）。支持写入 exportDatasetId 供 generate_export_file 一键导出 Excel/PDF。注意：archiveLatestImportedAt 表示最近一次发生订单新增或变更的写入时间（5 分钟定时同步会跳过无变化行而不刷新该字段）。',
+      description: '查询小程序管理台的纯本地 PostgreSQL 只读数据与多维下钻分析：概览成交/待发货/退款、待发货订单摘要（已脱敏）、交易分析与商品榜、门店自提/快递配送（deliveryType）、订单状态（status）、自提门店（storeName）、快递承运商（carrier）筛选与分组、商品总额/运费/包邮单数/发货时长汇总、券抵扣与带动成交额（coupon）、取消原因（cancel_reason）、微信发货同步状态（wechat_shipping）、买赠赠品（gift）、自提日期与有码单数（pickup，绝不返回自提码原码）、按日/商品/状态/退款/配送/门店/承运商拆解、环比对比（comparePrev）及发布异常排查（includeAnomalies）。支持写入 exportDatasetId 供 generate_export_file 一键导出 Excel/PDF。注意：archiveLatestImportedAt 表示最近一次发生订单新增或变更的写入时间（5 分钟定时同步会跳过无变化行而不刷新该字段）。',
       parameters: {
         type: 'object',
         properties: {
@@ -439,8 +439,8 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
           carrier: { type: 'string', description: '可选，按快递承运商精确筛选（如 SF / JD / 美团跑腿 / 顺丰同城，限 40 字）' },
           groupBy: {
             type: 'string',
-            enum: ['summary', 'day', 'product', 'status', 'refund', 'delivery', 'store', 'carrier'],
-            description: '可选，下钻拆解维度：summary（汇总）/ day（按日趋势）/ product（商品动销 Top 20）/ status（订单状态分布）/ refund（退款状态与原因聚合）/ delivery（门店自提 vs 快递配送）/ store（按自提门店）/ carrier（按快递承运商）',
+            enum: ['summary', 'day', 'product', 'status', 'refund', 'delivery', 'store', 'carrier', 'coupon', 'cancel_reason', 'wechat_shipping', 'gift', 'pickup'],
+            description: '可选，下钻拆解维度：summary（汇总）/ day（按日趋势）/ product（商品动销 Top 20）/ status（订单状态分布）/ refund（退款状态与原因聚合）/ delivery（门店自提 vs 快递配送）/ store（按自提门店）/ carrier（按快递承运商）/ coupon（按优惠券与带动成交额）/ cancel_reason（按取消原因）/ wechat_shipping（微信发货同步状态）/ gift（买赠赠品汇总）/ pickup（按自提日期聚合，含脱敏有码单数，不含原码）',
           },
           comparePrev: {
             type: 'boolean',
@@ -667,7 +667,7 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
     type: 'function',
     function: {
       name: 'propose_daily_cash_count',
-      description: '为「每日盘点 · 现金盘点」生成待确认提案卡（绝不直接写入数据库！）。仅支持按 100/50/20/10/5/1 元六档人民币面额张数录入早班开档（opening）、晚班闭店（closing）或管理员修正（revise）。如果用户只报了总金额而完全没报面额张数，工具会返回 NEEDS_BREAKDOWN 强制反问明细，严禁 AI 猜测拆分；如果用户只报了部分面额，未提及面额会在确认卡显式补 0 供核对。生成提案卡后，必须提示用户在下方卡片核对并点击「确认录入」才会落库，严禁声称已录入。',
+      description: '为「每日盘点 · 现金盘点」生成待确认提案卡（绝不直接写入数据库！）。仅支持按 100/50/20/10/5/1 元六档人民币面额张数录入早班开档（opening）、晚班闭店（closing）或管理员修正（revise）。当 shift="revise" 时必须明确指定 targetShift="opening" 或 "closing"（缺失将返回 NEEDS_TARGET_SHIFT 反问，严禁默认早班）；单次提案仅修正单个班次（早/晚互斥），若用户需同时修正早晚班，必须分两次独立调用分别生成两条确认卡。如果用户只报了总金额而完全没报面额张数，工具会返回 NEEDS_BREAKDOWN 强制反问明细，严禁 AI 猜测拆分；如果用户只报了部分面额，未提及面额会在确认卡显式补 0 供核对。生成提案卡后，必须提示用户在下方卡片核对并点击「确认录入」才会落库，严禁声称已录入。',
       parameters: {
         type: 'object',
         properties: {
@@ -683,6 +683,11 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
             type: 'string',
             enum: ['opening', 'closing', 'revise'],
             description: '班次类型：opening（早班开档）、closing（晚班闭店）、revise（管理员修正）。',
+          },
+          targetShift: {
+            type: 'string',
+            enum: ['opening', 'closing'],
+            description: '当 shift="revise" 时必填：指定要修正的目标班次，opening（早班开档）或 closing（晚班闭店）。单次仅修正一个班次；若需同时修正早晚班请分两次调用。',
           },
           breakdown: {
             type: 'object',
@@ -1038,6 +1043,12 @@ export function createAiToolRegistry({
             percentDiscountYuan: centsToYuanText(pd.percentDiscountCents),
             reductionOrderCount: pd.reductionOrderCount,
             reductionYuan: centsToYuanText(pd.reductionCents),
+            full100Minus6OrderCount: pd.full100Minus6OrderCount ?? 0,
+            full100Minus6Yuan: centsToYuanText(pd.full100Minus6Cents),
+            customReductionOrderCount: pd.customReductionOrderCount ?? 0,
+            customReductionYuan: centsToYuanText(pd.customReductionCents),
+            legacyUnclassifiedReductionOrderCount: pd.legacyUnclassifiedReductionOrderCount ?? 0,
+            legacyUnclassifiedReductionYuan: centsToYuanText(pd.legacyUnclassifiedReductionCents),
             totalDiscountYuan: centsToYuanText(pd.totalDiscountCents),
             sweetCardOrderCount: pd.sweetCardOrderCount,
             sweetCardYuan: centsToYuanText(pd.sweetCardCents),
@@ -1111,6 +1122,9 @@ export function createAiToolRegistry({
           rows: [
             ['已结算订单数', posDrilldown.settledOrderCount, ''],
             ['定额减免（满减/自定义）', posDrilldown.reductionOrderCount, posDrilldown.reductionYuan],
+            ['其中：满100减6', posDrilldown.full100Minus6OrderCount, posDrilldown.full100Minus6Yuan],
+            ['其中：自定义减免', posDrilldown.customReductionOrderCount, posDrilldown.customReductionYuan],
+            ['其中：历史未分类减免', posDrilldown.legacyUnclassifiedReductionOrderCount, posDrilldown.legacyUnclassifiedReductionYuan],
             ['百分比折扣', posDrilldown.percentDiscountOrderCount, posDrilldown.percentDiscountYuan],
             ['赠品减免', posDrilldown.giftOrderCount, posDrilldown.giftDiscountYuan],
             ['优惠合计', '', posDrilldown.totalDiscountYuan],
@@ -1820,7 +1834,10 @@ export function createAiToolRegistry({
         const days = Number.isInteger(rawDays) ? Math.min(Math.max(rawDays, 1), 90) : 7
         const rawLimit = Number(args.limit)
         const limit = Number.isInteger(rawLimit) ? Math.min(Math.max(rawLimit, 1), 30) : 20
-        const groupBy = ['summary', 'day', 'product', 'status', 'refund', 'delivery', 'store', 'carrier'].includes(String(args.groupBy || 'summary'))
+        const groupBy = [
+          'summary', 'day', 'product', 'status', 'refund', 'delivery', 'store', 'carrier',
+          'coupon', 'cancel_reason', 'wechat_shipping', 'gift', 'pickup',
+        ].includes(String(args.groupBy || 'summary'))
           ? String(args.groupBy || 'summary')
           : 'summary'
         const deliveryType = ['all', 'pickup', 'delivery', 'unknown'].includes(String(args.deliveryType || 'all'))
@@ -1886,6 +1903,7 @@ export function createAiToolRegistry({
             cancelled: data.totals?.cancelled ?? 0,
             goodsYuan: centsToYuanText(data.totals?.goodsCents),
             shippingYuan: centsToYuanText(data.totals?.shippingCents),
+            discountYuan: centsToYuanText(data.totals?.discountCents),
             totalYuan: centsToYuanText(data.totals?.totalCents),
             grossYuan: centsToYuanText(data.totals?.grossCents),
             paidYuan: centsToYuanText(data.totals?.paidCents),
@@ -1895,9 +1913,25 @@ export function createAiToolRegistry({
             avgOrderYuan: centsToYuanText(data.totals?.avgOrderCents),
             freeShippingOrders: data.totals?.freeShippingOrders ?? 0,
             paidShippingOrders: data.totals?.paidShippingOrders ?? 0,
+            couponOrders: data.totals?.couponOrders ?? 0,
+            couponPaidOrders: data.totals?.couponPaidOrders ?? 0,
+            couponDrivenRevenueYuan: centsToYuanText(data.totals?.couponDrivenRevenueCents),
+            giftOrders: data.totals?.giftOrders ?? 0,
+            giftQtyTotal: data.totals?.giftQtyTotal ?? 0,
           },
           fulfillmentSummary: data.fulfillmentSummary || null,
           deliverySummary: formatDeliveryRows(data.deliverySummary),
+          couponOverview: data.couponOverview
+            ? {
+                couponOrders: data.couponOverview.couponOrders ?? 0,
+                couponPaidOrders: data.couponOverview.couponPaidOrders ?? 0,
+                discountYuan: centsToYuanText(data.couponOverview.discountCents),
+                drivenRevenueYuan: centsToYuanText(data.couponOverview.drivenRevenueCents),
+              }
+            : null,
+          wechatShippingSummary: data.wechatShippingSummary || null,
+          giftOverview: data.giftOverview || null,
+          pickupSummary: data.pickupSummary || null,
         }
 
         if (data.previousRange && data.comparison) {
@@ -2010,6 +2044,83 @@ export function createAiToolRegistry({
               name: '承运商分布',
               columns: ['承运商', '订单数', '已付款单数', '实收净额(元)', '已发货单数'],
               rows: out.carrierBreakdown.map((c) => [c.carrier, c.orders, c.paidOrders, c.paidYuan, c.shippedOrders]),
+            })
+          }
+        }
+
+        if (Array.isArray(data.couponBreakdown)) {
+          out.couponBreakdown = data.couponBreakdown.map((c) => ({
+            couponName: c.couponName,
+            orders: c.orders ?? 0,
+            paidOrders: c.paidOrders ?? 0,
+            discountYuan: centsToYuanText(c.discountCents),
+            drivenRevenueYuan: centsToYuanText(c.drivenRevenueCents),
+          }))
+          if (out.couponBreakdown.length > 0) {
+            sheets.push({
+              name: '优惠券使用与带动成交',
+              columns: ['券名称', '涉及订单数', '已付款单数', '抵扣金额(元)', '带动成交净额(元)'],
+              rows: out.couponBreakdown.map((c) => [c.couponName, c.orders, c.paidOrders, c.discountYuan, c.drivenRevenueYuan]),
+            })
+          }
+        }
+
+        if (Array.isArray(data.cancelReasonBreakdown)) {
+          out.cancelReasonBreakdown = data.cancelReasonBreakdown.map((r) => ({
+            reason: r.reason,
+            orders: r.orders ?? 0,
+          }))
+          if (out.cancelReasonBreakdown.length > 0) {
+            sheets.push({
+              name: '取消原因分布',
+              columns: ['取消原因', '订单数'],
+              rows: out.cancelReasonBreakdown.map((r) => [r.reason, r.orders]),
+            })
+          }
+        }
+
+        if (Array.isArray(data.wechatShippingBreakdown)) {
+          out.wechatShippingBreakdown = data.wechatShippingBreakdown.map((w) => ({
+            status: w.status,
+            orders: w.orders ?? 0,
+          }))
+          if (out.wechatShippingBreakdown.length > 0) {
+            sheets.push({
+              name: '微信发货同步状态',
+              columns: ['同步状态', '订单数'],
+              rows: out.wechatShippingBreakdown.map((w) => [w.status, w.orders]),
+            })
+          }
+        }
+
+        if (Array.isArray(data.giftBreakdown)) {
+          out.giftBreakdown = data.giftBreakdown.map((g) => ({
+            name: g.name,
+            category: g.category || '',
+            qty: g.qty ?? 0,
+            orders: g.orders ?? 0,
+          }))
+          if (out.giftBreakdown.length > 0) {
+            sheets.push({
+              name: '买赠赠品汇总',
+              columns: ['赠品名称', '分类', '赠送件数', '涉及订单数'],
+              rows: out.giftBreakdown.map((g) => [g.name, g.category, g.qty, g.orders]),
+            })
+          }
+        }
+
+        if (Array.isArray(data.pickupDateBreakdown)) {
+          out.pickupDateBreakdown = data.pickupDateBreakdown.map((p) => ({
+            pickupDate: p.pickupDate,
+            orders: p.orders ?? 0,
+            paidOrders: p.paidOrders ?? 0,
+            paidYuan: centsToYuanText(p.paidCents),
+          }))
+          if (out.pickupDateBreakdown.length > 0) {
+            sheets.push({
+              name: '自提日期分布',
+              columns: ['自提日期', '订单数', '已付款单数', '实收净额(元)'],
+              rows: out.pickupDateBreakdown.map((p) => [p.pickupDate, p.orders, p.paidOrders, p.paidYuan]),
             })
           }
         }
@@ -2888,6 +2999,54 @@ export function createAiToolRegistry({
             () => buildOnlineCouponReport(user, { days: reportDays, minDays: 1, maxDays: 31 }),
             '优惠券效果报表',
           )
+          // 从本地归档表聚合券带动成交净额（严禁 select raw 或 pickupCode；DB 不可用时安全回退 null）
+          let totalDrivenCents = 0
+          let hasArchiveDrivenData = false
+          const drivenByKey = new Map()
+          if (db?.onlineOrderArchive?.findMany) {
+            try {
+              const sinceDate = rawReport?.since ? new Date(rawReport.since) : new Date(Date.now() - reportDays * 86400000)
+              const couponOrders = await db.onlineOrderArchive.findMany({
+                where: {
+                  createdAt: { gte: sinceDate },
+                  OR: [
+                    { discountCents: { gt: 0n } },
+                    { couponTemplateId: { not: '' } },
+                    { couponName: { not: '' } },
+                  ],
+                },
+                select: {
+                  status: true,
+                  paidAt: true,
+                  paidCents: true,
+                  refundCents: true,
+                  discountCents: true,
+                  couponName: true,
+                  couponTemplateId: true,
+                },
+                take: 3000,
+              })
+              if (Array.isArray(couponOrders) && couponOrders.length > 0) {
+                hasArchiveDrivenData = true
+                for (const ord of couponOrders) {
+                  const st = String(ord.status || '')
+                  const paidAmt = Number(ord.paidCents || 0)
+                  const isPaid = Boolean(ord.paidAt) || (st !== 'PENDING_PAYMENT' && st !== 'CANCELLED' && paidAmt > 0)
+                  if (!isPaid) continue
+                  const refundAmt = Number(ord.refundCents || 0)
+                  const net = Math.max(0, paidAmt - (st === 'REFUNDED' && refundAmt === 0 ? paidAmt : refundAmt))
+                  totalDrivenCents += net
+                  const tplKey = String(ord.couponTemplateId || '').trim()
+                  const nameKey = String(ord.couponName || '').trim()
+                  if (tplKey) drivenByKey.set(`tpl:${tplKey}`, (drivenByKey.get(`tpl:${tplKey}`) || 0) + net)
+                  if (nameKey) drivenByKey.set(`name:${nameKey}`, (drivenByKey.get(`name:${nameKey}`) || 0) + net)
+                }
+              }
+            } catch {
+              hasArchiveDrivenData = false
+            }
+          }
+
           report = {
             days: rawReport?.days ?? reportDays,
             since: rawReport?.since || null,
@@ -2901,24 +3060,34 @@ export function createAiToolRegistry({
               unused: rawReport?.totals?.unused ?? 0,
               usedYuan: centsToYuanText(rawReport?.totals?.usedCents),
               redeemRatePct: rawReport?.totals?.redeemRate != null ? `${rawReport.totals.redeemRate}%` : '0%',
-              drivenRevenueYuan: null,
+              drivenRevenueYuan: hasArchiveDrivenData ? centsToYuanText(totalDrivenCents) : null,
             },
-            drivenRevenueNote: '当前 user_coupons 集合未记录带动订单实收金额，仅可提供发放/核销/过期/抵扣金额统计。',
-            rows: (rawReport?.rows || []).map((r) => ({
-              name: r.name,
-              sourceLabel: r.sourceLabel,
-              statusLabel: r.status === 'on' ? '启用中' : '已停用',
-              faceYuan: centsToYuanText(r.faceCent),
-              thresholdYuan: centsToYuanText(r.thresholdCent),
-              received: r.received,
-              used: r.used,
-              expired: r.expired,
-              locked: r.locked,
-              unused: r.unused,
-              usedYuan: centsToYuanText(r.usedCents),
-              redeemRatePct: r.redeemRate != null ? `${r.redeemRate}%` : '0%',
-              drivenRevenueYuan: null,
-            })),
+            drivenRevenueNote: hasArchiveDrivenData
+              ? '带动成交净额基于本地 online_order_archive 归档订单中已付款且用券订单的实收净额汇总。'
+              : '当前 user_coupons 集合未记录带动订单实收金额，且归档表暂无可用用券实收数据，仅可提供发放/核销/过期/抵扣金额统计。',
+            rows: (rawReport?.rows || []).map((r) => {
+              const tplId = String(r.templateId || r.id || '').trim()
+              const rowDriven = tplId && drivenByKey.has(`tpl:${tplId}`)
+                ? drivenByKey.get(`tpl:${tplId}`)
+                : (r.name && drivenByKey.has(`name:${String(r.name).trim()}`)
+                    ? drivenByKey.get(`name:${String(r.name).trim()}`)
+                    : (hasArchiveDrivenData ? 0 : null))
+              return {
+                name: r.name,
+                sourceLabel: r.sourceLabel,
+                statusLabel: r.status === 'on' ? '启用中' : '已停用',
+                faceYuan: centsToYuanText(r.faceCent),
+                thresholdYuan: centsToYuanText(r.thresholdCent),
+                received: r.received,
+                used: r.used,
+                expired: r.expired,
+                locked: r.locked,
+                unused: r.unused,
+                usedYuan: centsToYuanText(r.usedCents),
+                redeemRatePct: r.redeemRate != null ? `${r.redeemRate}%` : '0%',
+                drivenRevenueYuan: rowDriven === null ? null : centsToYuanText(rowDriven),
+              }
+            }),
           }
         } catch (err) {
           const status = Number(err?.status || err?.statusCode || 503)
@@ -3351,6 +3520,8 @@ export function createAiToolRegistry({
         },
         payloadJson,
         previewJson,
+        conversationId: context?.conversationId || null,
+        messageId: context?.messageId || null,
       })
 
       const card = serializeActionProposalForClient(proposal)
@@ -3492,22 +3663,42 @@ export function createAiToolRegistry({
         return { ok: false, status: 403, code: 'EDIT_FORBIDDEN', error: perms.closingLockReason || '无权修改晚班现金盘点' }
       }
 
-      const isOpeningTarget = shift === 'opening' || (shift === 'revise' && (!existing || existing.openingCents !== null) && args.shift === 'revise')
-      const targetShiftLabel = shift === 'opening' ? '早班开档' : (shift === 'closing' ? '晚班闭店' : '管理员修正（早班）')
-      const oldCents = shift === 'closing'
+      const targetShift = shift === 'revise'
+        ? (args.targetShift === 'opening' || args.targetShift === 'closing' ? args.targetShift : '')
+        : shift
+      if (shift === 'revise' && !targetShift) {
+        return {
+          ok: false,
+          code: 'NEEDS_TARGET_SHIFT',
+          needsClarification: true,
+          proposalCreated: false,
+          storeName: store.name,
+          date: dateStr,
+          shift: 'revise',
+          error: '管理员修正现金盘点需明确修改「早班开档（opening）」还是「晚班闭店（closing）」。请确认要修正的班次（如需同时修正早晚班，请分别告知两个班次的面额张数，系统将分两条确认卡录入）。',
+        }
+      }
+
+      const effectiveShift = targetShift
+      const targetShiftLabel = shift === 'opening'
+        ? '早班开档'
+        : (shift === 'closing'
+            ? '晚班闭店'
+            : (effectiveShift === 'closing' ? '管理员修正（晚班）' : '管理员修正（早班）'))
+      const oldCents = effectiveShift === 'closing'
         ? (existing?.closingCents ?? null)
         : (existing?.openingCents ?? null)
-      const oldBreakdown = shift === 'closing'
+      const oldBreakdown = effectiveShift === 'closing'
         ? (existing?.closingBreakdownJson ?? null)
         : (existing?.openingBreakdownJson ?? null)
 
       const newCents = parsedBd.cents
       let expectedDiffCents = null
-      if (shift === 'opening' || (shift === 'revise' && isOpeningTarget)) {
+      if (effectiveShift === 'opening') {
         if (existing?.closingCents !== null && existing?.closingCents !== undefined) {
           expectedDiffCents = existing.closingCents - newCents
         }
-      } else if (shift === 'closing') {
+      } else if (effectiveShift === 'closing') {
         if (existing?.openingCents !== null && existing?.openingCents !== undefined) {
           expectedDiffCents = newCents - existing.openingCents
         }
@@ -3516,7 +3707,7 @@ export function createAiToolRegistry({
       const warnings = []
       const willOverwrite = oldCents !== null && oldCents !== undefined
       if (willOverwrite) {
-        const ownerName = shift === 'closing' ? existing?.closingUserName : existing?.openingUserName
+        const ownerName = effectiveShift === 'closing' ? existing?.closingUserName : existing?.openingUserName
         warnings.push(`${targetShiftLabel}已由 ${ownerName || '他人'} 提交（原总额 ${formatYuanFromCents(oldCents)}），确认将覆盖该班次记录并保留审计留痕。`)
       }
 
@@ -3557,7 +3748,10 @@ export function createAiToolRegistry({
             storeKey: store.key,
             dateStr,
             shift: 'revise',
-            openingBreakdown: parsedBd.breakdown,
+            targetShift: effectiveShift,
+            ...(effectiveShift === 'closing'
+              ? { closingBreakdown: parsedBd.breakdown }
+              : { openingBreakdown: parsedBd.breakdown }),
             diffReason: cleanDiffReason || undefined,
             reason: String(args.reason || '').trim().slice(0, 200),
           }
@@ -3573,6 +3767,7 @@ export function createAiToolRegistry({
       const previewJson = {
         title: `现金盘点 · ${targetShiftLabel}`,
         shift,
+        targetShift: effectiveShift,
         shiftLabel: targetShiftLabel,
         willOverwrite,
         oldCents,
@@ -3611,6 +3806,8 @@ export function createAiToolRegistry({
         },
         payloadJson,
         previewJson,
+        conversationId: context?.conversationId || null,
+        messageId: context?.messageId || null,
       })
 
       const card = serializeActionProposalForClient(proposal)
@@ -3626,6 +3823,7 @@ export function createAiToolRegistry({
         storeName: store.name,
         date: dateStr,
         shift,
+        targetShift: effectiveShift,
         totalYuan: formatYuanFromCents(newCents),
         autoZeroCount,
         expectedDiffText: previewJson.expectedDiffText,

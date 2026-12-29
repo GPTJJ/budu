@@ -155,6 +155,8 @@ function serializeOrder(order) {
     sweetCardAmount: String(order.sweetCardAmount || 0),
     businessDate: order.businessDate ? order.businessDate.toISOString().slice(0, 10) : null,
     discountPercent: order.discountPercent ?? 100,
+    reductionCents: String(order.reductionCents || 0),
+    reductionCode: order.reductionCode || '',
     remark: order.remark || '',
     status: order.status,
     paymentStatus: order.paymentStatus,
@@ -466,11 +468,13 @@ posRouter.post('/pos/orders', wrap(async (req, res) => {
   const normalizedItems = normalizeCartItems(req.body?.items)
   const discountPercent = Number(req.body?.discountPercent ?? 100)
   const reductionCents = parseReductionCents(req.body?.reductionCents ?? 0)
+  const rawReductionCode = String(req.body?.reductionCode ?? '').trim().toUpperCase()
   const remark = String(req.body?.remark ?? '').slice(0, 200)
   const cartHash = hashCart({
     items: normalizedItems,
     discountPercent,
     ...(reductionCents > 0n ? { reductionCents: reductionCents.toString() } : {}),
+    ...(reductionCents > 0n && rawReductionCode ? { reductionCode: rawReductionCode } : {}),
     remark,
   })
   const previous = await prisma.order.findUnique({ where: { checkoutKey }, include: orderInclude() })
@@ -485,7 +489,7 @@ posRouter.post('/pos/orders', wrap(async (req, res) => {
   const businessDateText = buduBusinessDate()
   const rawProducts = await prisma.inventoryItem.findMany({ where: { id: { in: [...needIds] } } })
   const products = await resolveEffectiveProductCosts(prisma, rawProducts, businessDateText)
-  const snapshot = buildOrderSnapshot(products, normalizedItems, { discountPercent, reductionCents, remark })
+  const snapshot = buildOrderSnapshot(products, normalizedItems, { discountPercent, reductionCents, reductionCode: rawReductionCode, remark })
   const now = new Date()
   const businessDate = new Date(`${businessDateText}T00:00:00.000Z`)
   const id = `ord-${crypto.randomUUID()}`
@@ -499,7 +503,10 @@ posRouter.post('/pos/orders', wrap(async (req, res) => {
         id, orderNo, storeId, cashierId: req.user.id, cashierNameSnapshot: req.user.username,
         subtotal: snapshot.subtotal, discountAmount: snapshot.discountAmount, payableAmount: snapshot.payableAmount,
         businessDate,
-        discountPercent: snapshot.discountPercent, remark: snapshot.remark,
+        discountPercent: snapshot.discountPercent,
+        reductionCents: snapshot.reductionCents,
+        reductionCode: snapshot.reductionCode,
+        remark: snapshot.remark,
         orderSource: 'STORE_POS', entryMode: 'POS_CHECKOUT', settlementAuthority: 'PAYMENT', sourceOrderRef: null,
         checkoutKey, cartHash, status: 'pending_payment', paymentStatus: 'unpaid',
         items: { create: snapshot.lines.map((line) => ({ id: `oi-${crypto.randomUUID()}`, ...line })) },

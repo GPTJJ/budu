@@ -779,6 +779,8 @@ model Order {
   sweetCardAmount     BigInt               @default(0) @map("sweet_card_amount")
   businessDate        DateTime?            @map("business_date") @db.Date
   discountPercent     Int                  @default(100) @map("discount_percent")
+  reductionCents      BigInt               @default(0) @map("reduction_cents")
+  reductionCode       String               @default("") @map("reduction_code")
   remark              String               @default("")
   status              String               @default("draft")
   paymentStatus       String               @default("unpaid") @map("payment_status")
@@ -3081,12 +3083,23 @@ model OnlineOrderArchive {
   shippedAt        DateTime? @map("shipped_at")
   receivedAt       DateTime? @map("received_at")
   cancelledAt      DateTime? @map("cancelled_at")
-  createdAt        DateTime  @map("created_at")
-  raw              Json      @default("{}")
-  importedAt       DateTime  @default(now()) @map("imported_at")
+  createdAt            DateTime  @map("created_at")
+  raw                  Json      @default("{}")
+  importedAt           DateTime  @default(now()) @map("imported_at")
+  discountCents        BigInt    @default(0) @map("discount_cents")
+  couponName           String    @default("") @map("coupon_name")
+  couponTemplateId     String    @default("") @map("coupon_template_id")
+  cancelReason         String    @default("") @map("cancel_reason")
+  wechatShippingStatus String    @default("") @map("wechat_shipping_status")
+  giftsJson            Json      @default("[]") @map("gifts_json")
+  pickupCode           String    @default("") @map("pickup_code")
+  pickupDate           String    @default("") @map("pickup_date")
 
   @@index([status, createdAt])
   @@index([createdAt])
+  @@index([couponTemplateId, createdAt])
+  @@index([wechatShippingStatus, status])
+  @@index([pickupDate])
   @@map("online_order_archive")
 }
 
@@ -3277,8 +3290,54 @@ model AiActionProposal {
   cancelledAt      DateTime? @map("cancelled_at")
   createdAt        DateTime  @default(now()) @map("created_at")
   updatedAt        DateTime  @default(now()) @updatedAt @map("updated_at")
+  conversationId   String?   @map("conversation_id")
+  messageId        String?   @map("message_id")
 
   @@index([userId, status, expiresAt])
   @@index([storeKey, businessDate, actionType])
+  @@index([conversationId])
+  @@index([messageId])
   @@map("ai_action_proposals")
+}
+
+// ================= 柚白 AI 对话持久化（AiConversation + AiMessage） =================
+
+model AiConversation {
+  id            String      @id
+  userId        String      @map("user_id")
+  title         String      @default("新对话")
+  pinned        Boolean     @default(false)
+  messageCount  Int         @default(0) @map("message_count")
+  lastMessageAt DateTime    @default(now()) @map("last_message_at")
+  deletedAt     DateTime?   @map("deleted_at")
+  createdAt     DateTime    @default(now()) @map("created_at")
+  updatedAt     DateTime    @default(now()) @updatedAt @map("updated_at")
+  messages      AiMessage[]
+
+  @@index([userId, deletedAt, pinned, lastMessageAt])
+  @@map("ai_conversations")
+}
+
+model AiMessage {
+  id               String         @id
+  conversationId   String         @map("conversation_id")
+  userId           String         @map("user_id")
+  seq              Int
+  role             String
+  content          String         @default("")
+  status           String         @default("COMPLETE") // COMPLETE | ABORTED | ERROR
+  model            String         @default("")
+  toolsUsed        Json           @default("[]") @map("tools_used")
+  attachmentsJson  Json?          @map("attachments_json")
+  metaJson         Json?          @map("meta_json")
+  toolSummaryJson  Json?          @map("tool_summary_json")
+  promptTokens     Int            @default(0) @map("prompt_tokens")
+  completionTokens Int            @default(0) @map("completion_tokens")
+  createdAt        DateTime       @default(now()) @map("created_at")
+  conversation     AiConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, seq])
+  @@index([conversationId, createdAt])
+  @@index([userId, createdAt])
+  @@map("ai_messages")
 }

@@ -361,7 +361,17 @@ export function createAiExportStore({
         sizeBytes: buffer.length,
         rowCount: spec.totalRowCount,
         downloadPath: `/api/v2/ai/exports/${id}`,
+        expiresAt: new Date(createdAt + ttlMs).toISOString(),
       }
+    },
+
+    has(exportId, user) {
+      pruneExpired()
+      const id = String(exportId || '').trim()
+      const entry = entries.get(id)
+      if (!entry) return false
+      const requesterId = String(user?.id || '').trim()
+      return Boolean(requesterId && entry.ownerUserId === requesterId)
     },
 
     get(exportId, user) {

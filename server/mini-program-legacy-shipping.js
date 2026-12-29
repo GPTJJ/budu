@@ -59,6 +59,12 @@ export async function syncLegacyWechatShipping({ payNo, prisma, cloudbase, uploa
     throw httpError(`订单状态（${order.status}）无需同步发货信息`, 409)
   }
   if (String(order.wechatShippingStatus || '') === 'SYNCED') {
+    if (prisma?.onlineOrderArchive?.updateMany) {
+      await prisma.onlineOrderArchive.updateMany({
+        where: { payNo: orderNo },
+        data: { wechatShippingStatus: 'SYNCED' },
+      })
+    }
     return { ok: true, already: true, wechat: { status: 'SYNCED', code: 0 } }
   }
   const isPickup = String(order.deliveryType || '') === 'pickup'
@@ -102,6 +108,12 @@ export async function syncLegacyWechatShipping({ payNo, prisma, cloudbase, uploa
     wechatShippingCode: wechat.status === 'SYNCED' ? '' : String(wechat.code || ''),
     ...(wechat.status === 'SYNCED' ? { wechatShippingAt: db.serverDate() } : {}),
   })
+  if (prisma?.onlineOrderArchive?.updateMany && wechat.status) {
+    await prisma.onlineOrderArchive.updateMany({
+      where: { payNo: orderNo },
+      data: { wechatShippingStatus: wechat.status },
+    })
+  }
   return { ok: true, already: false, wechat }
 }
 
@@ -181,10 +193,16 @@ export async function shipLegacyArchiveOrder({ payNo, carrierCode, trackingNo, p
     })
   }
 
-  // 归档表就地更新：OS 页面立刻能看到「已发货」，不必等 5 分钟定时同步。
+  // 归档表就地更新：OS 页面立刻能看到「已发货」及微信发货同步状态，不必等 5 分钟定时同步。
   await prisma.onlineOrderArchive.update({
     where: { payNo: orderNo },
-    data: { status: 'SHIPPED', shippedAt, carrier, trackingNo: waybill },
+    data: {
+      status: 'SHIPPED',
+      shippedAt,
+      carrier,
+      trackingNo: waybill,
+      ...(wechat.status && wechat.status !== 'SKIPPED' ? { wechatShippingStatus: wechat.status } : {}),
+    },
   })
 
   return { ok: true, idempotent: false, status: 'SHIPPED', shippedAt: shippedAt.toISOString(), carrier, trackingNo: waybill, wechat }

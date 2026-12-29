@@ -21,7 +21,7 @@ import { createOnlineFulfillment } from './online-fulfillment.js'
 import { registerWechatShipping, uploadLegacyShipping } from './online-console-bridge.js'
 import { shipLegacyArchiveOrder, syncLegacyWechatShipping } from './mini-program-legacy-shipping.js'
 import { withDisplayMedia, withDisplayMediaOne, resolveTempUrls, getCloudBaseClient } from './online-catalog-media.js'
-import { syncOrderArchive } from './order-archive-sync.js'
+import { syncOrderArchive, normalizeArchiveGifts } from './order-archive-sync.js'
 import { uploadCatalogImage } from './online-catalog-upload.js'
 import { DEFAULT_BANNERS } from './online-banner-defaults.js'
 import { normalizeCouponTemplate, newCouponTemplateId, serializeCouponTemplate } from './mini-program-coupons.js'
@@ -1228,6 +1228,11 @@ function aggregateArchivePeriod(archiveRows = []) {
   const byDelivery = new Map()
   const byStore = new Map()
   const byCarrier = new Map()
+  const byCoupon = new Map()
+  const byCancelReason = new Map()
+  const byWechatShipping = new Map()
+  const byGift = new Map()
+  const byPickupDate = new Map()
 
   let orders = 0
   let paidOrders = 0
@@ -1238,6 +1243,7 @@ function aggregateArchivePeriod(archiveRows = []) {
   let goodsCents = 0
   let shippingCents = 0
   let totalCents = 0
+  let discountCents = 0
   let refundCents = 0
   let freeShippingOrders = 0
   let paidShippingOrders = 0
@@ -1245,6 +1251,16 @@ function aggregateArchivePeriod(archiveRows = []) {
   let receivedOrders = 0
   let shipDurationMsSum = 0
   let shipDurationCount = 0
+  let couponOrders = 0
+  let couponPaidOrders = 0
+  let couponDrivenRevenueCents = 0
+  let giftOrders = 0
+  let giftQtyTotal = 0
+  let pickupOrders = 0
+  let wechatShippingSynced = 0
+  let wechatShippingPending = 0
+  let wechatShippingUnsupported = 0
+  let wechatShippingUnrecorded = 0
 
   for (const row of archiveRows) {
     orders += 1
@@ -1285,6 +1301,83 @@ function aggregateArchivePeriod(archiveRows = []) {
     const carrierBucket = byCarrier.get(carrierLabel)
     carrierBucket.orders += 1
 
+    const rowDiscount = Math.max(0, Number(row.discountCents || 0))
+    const rowCouponName = String(row.couponName || '').trim()
+    const rowCouponTplId = String(row.couponTemplateId || '').trim()
+    const hasCoupon = rowDiscount > 0 || Boolean(rowCouponName) || Boolean(rowCouponTplId)
+    discountCents += rowDiscount
+    let couponBucket = null
+    if (hasCoupon) {
+      couponOrders += 1
+      const cKey = rowCouponTplId || rowCouponName || 'unknown_coupon'
+      if (!byCoupon.has(cKey)) {
+        byCoupon.set(cKey, {
+          couponTemplateId: rowCouponTplId,
+          couponName: rowCouponName || '未记录券名',
+          orders: 0,
+          paidOrders: 0,
+          discountCents: 0,
+          drivenRevenueCents: 0,
+        })
+      }
+      couponBucket = byCoupon.get(cKey)
+      couponBucket.orders += 1
+      couponBucket.discountCents += rowDiscount
+    }
+
+    const rowWxStatusRaw = String(row.wechatShippingStatus || '').trim().toUpperCase()
+    const shouldTrackWxShipping = Boolean(rowWxStatusRaw) || Boolean(row.shippedAt) || ['SHIPPED', 'PENDING_REVIEW', 'COMPLETED'].includes(status)
+    if (shouldTrackWxShipping) {
+      const wxKey = rowWxStatusRaw === 'SYNCED' || rowWxStatusRaw === 'PENDING' || rowWxStatusRaw === 'UNSUPPORTED'
+        ? rowWxStatusRaw
+        : 'UNRECORDED'
+      if (!byWechatShipping.has(wxKey)) {
+        byWechatShipping.set(wxKey, { status: wxKey, orders: 0 })
+      }
+      byWechatShipping.get(wxKey).orders += 1
+      if (wxKey === 'SYNCED') wechatShippingSynced += 1
+      else if (wxKey === 'PENDING') wechatShippingPending += 1
+      else if (wxKey === 'UNSUPPORTED') wechatShippingUnsupported += 1
+      else wechatShippingUnrecorded += 1
+    }
+
+    const rowGifts = normalizeArchiveGifts(row.giftsJson)
+    if (rowGifts.length > 0) {
+      giftOrders += 1
+      const seenGiftKeys = new Set()
+      for (const g of rowGifts) {
+        const gKey = g.productId || g.name || g.label || 'unknown_gift'
+        if (!byGift.has(gKey)) {
+          byGift.set(gKey, {
+            name: g.name || g.label || '未命名赠品',
+            category: g.category || '',
+            qty: 0,
+            orders: 0,
+          })
+        }
+        const gb = byGift.get(gKey)
+        const gQty = Number(g.qty || 0)
+        gb.qty += gQty
+        giftQtyTotal += gQty
+        if (!seenGiftKeys.has(gKey)) {
+          gb.orders += 1
+          seenGiftKeys.add(gKey)
+        }
+      }
+    }
+
+    const rowPickupDate = String(row.pickupDate || '').trim()
+    let pickupBucket = null
+    if (dType === 'pickup' || rowPickupDate) {
+      pickupOrders += 1
+      const pdKey = rowPickupDate || '未记录自提日'
+      if (!byPickupDate.has(pdKey)) {
+        byPickupDate.set(pdKey, { pickupDate: pdKey, orders: 0, paidOrders: 0, paidCents: 0 })
+      }
+      pickupBucket = byPickupDate.get(pdKey)
+      pickupBucket.orders += 1
+    }
+
     goodsCents += Number(row.goodsCents || 0)
     const rowShipping = Number(row.shippingCents || 0)
     shippingCents += rowShipping
@@ -1319,6 +1412,11 @@ function aggregateArchivePeriod(archiveRows = []) {
     if (status === 'CANCELLED') {
       cancelled += 1
       dayBucket.cancelled += 1
+      const reason = String(row.cancelReason || '').trim() || '用户主动取消/未记录'
+      if (!byCancelReason.has(reason)) {
+        byCancelReason.set(reason, { reason, orders: 0 })
+      }
+      byCancelReason.get(reason).orders += 1
     }
 
     const rowRefund = Number(row.refundCents || 0)
@@ -1358,6 +1456,16 @@ function aggregateArchivePeriod(archiveRows = []) {
       dBucket.paidCents += net
       storeBucket.paidCents += net
       carrierBucket.paidCents += net
+      if (couponBucket) {
+        couponPaidOrders += 1
+        couponDrivenRevenueCents += net
+        couponBucket.paidOrders += 1
+        couponBucket.drivenRevenueCents += net
+      }
+      if (pickupBucket) {
+        pickupBucket.paidOrders += 1
+        pickupBucket.paidCents += net
+      }
 
       const items = Array.isArray(row.items) ? row.items : []
       for (const item of items) {
@@ -1387,6 +1495,7 @@ function aggregateArchivePeriod(archiveRows = []) {
       goodsCents,
       shippingCents,
       totalCents,
+      discountCents,
       grossCents,
       paidCents,
       refundCents,
@@ -1395,12 +1504,37 @@ function aggregateArchivePeriod(archiveRows = []) {
       avgOrderCents,
       freeShippingOrders,
       paidShippingOrders,
+      couponOrders,
+      couponPaidOrders,
+      couponDrivenRevenueCents,
+      giftOrders,
+      giftQtyTotal,
     },
     fulfillmentSummary: {
       shippedOrders,
       receivedOrders,
       cancelledOrders: cancelled,
       avgShipHours,
+    },
+    couponOverview: {
+      couponOrders,
+      couponPaidOrders,
+      discountCents,
+      drivenRevenueCents: couponDrivenRevenueCents,
+    },
+    wechatShippingSummary: {
+      synced: wechatShippingSynced,
+      pending: wechatShippingPending,
+      unsupported: wechatShippingUnsupported,
+      unrecorded: wechatShippingUnrecorded,
+    },
+    giftOverview: {
+      giftOrders,
+      giftQtyTotal,
+    },
+    pickupSummary: {
+      pickupOrders,
+      codedOrders: 0,
     },
     byDay,
     byProduct,
@@ -1409,6 +1543,11 @@ function aggregateArchivePeriod(archiveRows = []) {
     byDelivery,
     byStore,
     byCarrier,
+    byCoupon,
+    byCancelReason,
+    byWechatShipping,
+    byGift,
+    byPickupDate,
   }
 }
 
@@ -1431,7 +1570,10 @@ export async function buildOnlineCatalogDrilldown(user, {
 } = {}, db = prisma) {
   requireConsole(user, 'data')
 
-  const validGroup = ['summary', 'day', 'product', 'status', 'refund', 'delivery', 'store', 'carrier'].includes(groupBy) ? groupBy : 'summary'
+  const validGroup = [
+    'summary', 'day', 'product', 'status', 'refund', 'delivery', 'store', 'carrier',
+    'coupon', 'cancel_reason', 'wechat_shipping', 'gift', 'pickup',
+  ].includes(groupBy) ? groupBy : 'summary'
   const validDelivery = ['all', 'pickup', 'delivery', 'unknown'].includes(deliveryType) ? deliveryType : 'all'
   const rawStatus = String(status || 'all').trim()
   const validStatus = rawStatus === 'all' || Object.prototype.hasOwnProperty.call(ARCHIVE_STATE_LABEL, rawStatus) ? rawStatus : 'all'
@@ -1457,6 +1599,7 @@ export async function buildOnlineCatalogDrilldown(user, {
   const rangeStart = shanghaiStartOfDayUtc(startStr)
   const rangeEnd = new Date(shanghaiStartOfDayUtc(addDaysToDateStr(endStr, 1)).getTime() - 1)
 
+  // 纵深防御：严禁在 select 中读取 pickupCode / raw / 收件人 PII / 运单号 / 交易号。
   const archiveSelect = {
     createdAt: true,
     status: true,
@@ -1466,6 +1609,13 @@ export async function buildOnlineCatalogDrilldown(user, {
     goodsCents: true,
     shippingCents: true,
     totalCents: true,
+    discountCents: true,
+    couponName: true,
+    couponTemplateId: true,
+    cancelReason: true,
+    wechatShippingStatus: true,
+    giftsJson: true,
+    pickupDate: true,
     paidAt: true,
     paidCents: true,
     refundCents: true,
@@ -1502,6 +1652,9 @@ export async function buildOnlineCatalogDrilldown(user, {
       take: 3000,
     }),
     db.onlineOrderArchive.aggregate({ _max: { importedAt: true } }),
+    db.onlineOrderArchive.count
+      ? db.onlineOrderArchive.count({ where: { ...buildArchiveWhere(rangeStart, rangeEnd), pickupCode: { not: '' } } })
+      : Promise.resolve(0),
   ]
 
   let prevRange = null
@@ -1556,10 +1709,14 @@ export async function buildOnlineCatalogDrilldown(user, {
     queries.push(Promise.resolve([]))
   }
 
-  const [archiveRows, archiveMeta, prevArchiveRows, settlementRefundRows, anomalyRows] = await Promise.all(queries)
+  const [archiveRows, archiveMeta, codedPickupOrders, prevArchiveRows, settlementRefundRows, anomalyRows] = await Promise.all(queries)
   const latestImported = archiveMeta?._max?.importedAt || null
 
   const current = aggregateArchivePeriod(archiveRows)
+  const pickupSummary = {
+    ...current.pickupSummary,
+    codedOrders: Number(codedPickupOrders) || 0,
+  }
   const deliverySummary = [...current.byDelivery.values()].sort(
     (a, b) => (DELIVERY_SORT_ORDER[a.deliveryType] ?? 9) - (DELIVERY_SORT_ORDER[b.deliveryType] ?? 9),
   )
@@ -1579,6 +1736,10 @@ export async function buildOnlineCatalogDrilldown(user, {
     totals: current.totals,
     fulfillmentSummary: current.fulfillmentSummary,
     deliverySummary,
+    couponOverview: current.couponOverview,
+    wechatShippingSummary: current.wechatShippingSummary,
+    giftOverview: current.giftOverview,
+    pickupSummary,
   }
 
   if (comparePrev && prevRange) {
@@ -1609,6 +1770,22 @@ export async function buildOnlineCatalogDrilldown(user, {
     result.storeBreakdown = [...current.byStore.values()].sort((a, b) => b.orders - a.orders || b.paidCents - a.paidCents)
   } else if (validGroup === 'carrier') {
     result.carrierBreakdown = [...current.byCarrier.values()].sort((a, b) => b.orders - a.orders || b.paidCents - a.paidCents)
+  } else if (validGroup === 'coupon') {
+    result.couponBreakdown = [...current.byCoupon.values()]
+      .sort((a, b) => b.drivenRevenueCents - a.drivenRevenueCents || b.orders - a.orders)
+      .slice(0, safeLimit)
+  } else if (validGroup === 'cancel_reason') {
+    result.cancelReasonBreakdown = [...current.byCancelReason.values()].sort((a, b) => b.orders - a.orders)
+  } else if (validGroup === 'wechat_shipping') {
+    result.wechatShippingBreakdown = [...current.byWechatShipping.values()].sort((a, b) => b.orders - a.orders)
+  } else if (validGroup === 'gift') {
+    result.giftBreakdown = [...current.byGift.values()]
+      .sort((a, b) => b.qty - a.qty || b.orders - a.orders)
+      .slice(0, safeLimit)
+  } else if (validGroup === 'pickup') {
+    result.pickupDateBreakdown = [...current.byPickupDate.values()]
+      .sort((a, b) => b.pickupDate.localeCompare(a.pickupDate))
+      .slice(0, safeLimit)
   } else if (validGroup === 'refund') {
     const reasonMap = new Map()
     const settleStatusMap = new Map()
@@ -1730,6 +1907,11 @@ export async function listOnlineArchiveOrdersSafe(user, { state = '', search = '
         goodsCents: true,
         shippingCents: true,
         totalCents: true,
+        discountCents: true,
+        couponName: true,
+        cancelReason: true,
+        wechatShippingStatus: true,
+        pickupDate: true,
         refundCents: true,
         items: true,
         carrier: true,
@@ -1758,6 +1940,11 @@ export async function listOnlineArchiveOrdersSafe(user, { state = '', search = '
       deliveryLabel: row.deliveryType === 'pickup' ? '门店自提' : row.deliveryType === 'delivery' ? '快递配送' : '—',
       storeName: row.storeName || '',
       paidCents: String(row.paidCents || 0),
+      discountCents: String(row.discountCents || 0),
+      couponName: row.couponName || '',
+      cancelReason: row.cancelReason || '',
+      wechatShippingStatus: row.wechatShippingStatus || '',
+      pickupDate: row.pickupDate || '',
       refundCents: String(row.refundCents || 0),
       carrier: row.carrier || '',
       createdAt: row.createdAt,
@@ -2764,19 +2951,26 @@ export function serializeArchiveOrder(row) {
     totalCents: String(row.totalCents),
     paidCents: String(row.paidCents),
     refundCents: String(row.refundCents),
-    // 券抵扣：归档表没有独立列，从 raw 快照取。缺了这行，商品+运费≠实付会被当成算错。
+    // 优先读结构化列，旧记录兜底 raw 快照（确保 BigInt 转字符串无序列化异常）。
     discountCents: String(
-      Number(((row.raw && row.raw.amountCent && row.raw.amountCent.discountCent) ||
-        Math.round(Number((row.raw && row.raw.discountTotal) || 0) * 100)) || 0)
+      Number(row.discountCents || 0) > 0
+        ? Number(row.discountCents)
+        : Number(((row.raw && row.raw.amountCent && row.raw.amountCent.discountCent) ||
+          Math.round(Number((row.raw && row.raw.discountTotal) || 0) * 100)) || 0)
     ),
-    couponName: String((row.raw && row.raw.coupon && row.raw.coupon.name) || ''),
+    couponName: String(row.couponName || (row.raw && row.raw.coupon && row.raw.coupon.name) || ''),
+    couponTemplateId: String(row.couponTemplateId || (row.raw && row.raw.coupon && row.raw.coupon.templateId) || ''),
+    cancelReason: String(row.cancelReason || (row.raw && row.raw.cancelReason) || ''),
+    gifts: normalizeArchiveGifts(row.giftsJson && row.giftsJson.length ? row.giftsJson : row.raw?.gifts, row.raw?.gift),
+    pickupCode: String(row.pickupCode || (row.raw && row.raw.pickupCode) || ''),
+    pickupDate: String(row.pickupDate || (row.raw && row.raw.pickupDate) || ''),
     deliveryType: row.deliveryType,
     deliveryLabel: row.deliveryType === 'pickup' ? '门店自提' : row.deliveryType === 'delivery' ? '快递配送' : '—',
     storeName: row.storeName,
     carrier: row.carrier,
     trackingNo: row.trackingNo,
     transactionId: row.transactionId,
-    wechatShippingStatus: String((row.raw && row.raw.wechatShippingStatus) || ''),
+    wechatShippingStatus: String(row.wechatShippingStatus || (row.raw && row.raw.wechatShippingStatus) || ''),
     customer: { name: row.recipientName, phone: row.recipientPhone, address: row.recipientAddress },
     lines: items.map((item) => ({
       id: item.productId || '',

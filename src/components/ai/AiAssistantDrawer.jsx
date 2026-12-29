@@ -10,13 +10,17 @@ import {
   File,
   FileSpreadsheet,
   FileText,
+  History,
   Image as ImageIcon,
   ImagePlus,
   Loader2,
+  MessageSquarePlus,
+  Pencil,
+  Pin,
   Plus,
-  RotateCcw,
   Send,
   Square,
+  Trash2,
   X,
 } from 'lucide-react'
 import youbaiOrbImg from '../../assets/youbai-orb.png'
@@ -42,6 +46,51 @@ const MAX_FILE_BYTES = 5 * 1024 * 1024
 const ALLOWED_DOC_EXTS = new Set(['xlsx', 'xls', 'csv', 'tsv', 'txt'])
 const MAX_RECORD_SECONDS = 60
 const EXIT_DURATION_MS = 220
+const AUTO_RESUME_MAX_MS = 12 * 60 * 60 * 1000
+
+function getShanghaiDateKey(value) {
+  const dt = value ? new Date(value) : new Date()
+  if (Number.isNaN(dt.getTime())) return ''
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Shanghai',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(dt)
+  } catch {
+    return new Date(dt.getTime() + 8 * 3600 * 1000).toISOString().slice(0, 10)
+  }
+}
+
+function formatConversationTime(iso) {
+  if (!iso) return ''
+  const dt = new Date(iso)
+  if (Number.isNaN(dt.getTime())) return ''
+  const todayKey = getShanghaiDateKey(Date.now())
+  const targetKey = getShanghaiDateKey(dt)
+  const hhmm = dt.toLocaleTimeString('zh-CN', {
+    timeZone: 'Asia/Shanghai',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+  if (targetKey === todayKey) return hhmm
+  const md = dt.toLocaleDateString('zh-CN', {
+    timeZone: 'Asia/Shanghai',
+    month: '2-digit',
+    day: '2-digit',
+  })
+  return `${md} ${hhmm}`
+}
+
+function shouldAutoResumeConversation(conv, nowMs = Date.now()) {
+  if (!conv?.id || !conv?.lastMessageAt) return false
+  const lastMs = new Date(conv.lastMessageAt).getTime()
+  if (!Number.isFinite(lastMs)) return false
+  if (nowMs - lastMs > AUTO_RESUME_MAX_MS) return false
+  return getShanghaiDateKey(lastMs) === getShanghaiDateKey(nowMs)
+}
 
 function getFileExt(name) {
   const s = String(name || '').trim()
@@ -196,16 +245,26 @@ function blobToDataUrl(blob) {
 function GeneratedFileCard({ file, onPreview }) {
   const [downloading, setDownloading] = useState(false)
   const [cardError, setCardError] = useState('')
+  const [runtimeExpired, setRuntimeExpired] = useState(Boolean(file?.expired))
   const isPdf = file?.format === 'pdf'
   const url = toExportApiPath(file?.downloadPath)
+  const isExpired = runtimeExpired || Boolean(file?.expired)
+
+  useEffect(() => {
+    setRuntimeExpired(Boolean(file?.expired))
+  }, [file?.id, file?.expired])
 
   const handleDownload = async () => {
-    if (!url || downloading) return
+    if (!url || downloading || isExpired) return
     setDownloading(true)
     setCardError('')
     try {
       const res = await fetch(url, { credentials: 'same-origin' })
       if (!res.ok) {
+        if (res.status === 404) {
+          setRuntimeExpired(true)
+          return
+        }
         let msg = `下载失败（${res.status}）`
         try {
           const j = await res.json()
@@ -230,12 +289,17 @@ function GeneratedFileCard({ file, onPreview }) {
   return (
     <div
       data-testid="generated-file-card"
-      className="rounded-xl border border-slate-200/90 bg-white p-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.04)]"
+      data-expired={isExpired ? 'true' : 'false'}
+      className={`rounded-xl border p-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.04)] ${
+        isExpired ? 'border-slate-200/80 bg-slate-50/90 opacity-85' : 'border-slate-200/90 bg-white'
+      }`}
     >
       <div className="flex items-start gap-2.5">
         <span
           className={`grid h-8 w-8 shrink-0 place-items-center rounded-lg ${
-            isPdf ? 'bg-rose-50 text-rose-600' : 'bg-emerald-50 text-emerald-600'
+            isExpired
+              ? 'bg-slate-200/70 text-slate-500'
+              : (isPdf ? 'bg-rose-50 text-rose-600' : 'bg-emerald-50 text-emerald-600')
           }`}
         >
           {isPdf ? <FileText className="h-4 w-4" /> : <FileSpreadsheet className="h-4 w-4" />}
@@ -253,7 +317,11 @@ function GeneratedFileCard({ file, onPreview }) {
           </p>
         </div>
       </div>
-      {url && (
+      {isExpired ? (
+        <p className="mt-2 rounded-lg bg-slate-100 px-2.5 py-1.5 text-[11px] text-ink-tertiary">
+          文件已过期，请让柚白重新生成。
+        </p>
+      ) : url ? (
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
           <button
             type="button"
@@ -273,7 +341,7 @@ function GeneratedFileCard({ file, onPreview }) {
             {downloading ? '加载中…' : '下载'}
           </button>
         </div>
-      )}
+      ) : null}
       {cardError && <p className="mt-1.5 text-[11px] text-rose-600">{cardError}</p>}
     </div>
   )
@@ -930,6 +998,18 @@ export default function AiAssistantDrawer({
   ]
   const { effectivePrivacy } = usePrivacyMode()
   const [messages, setMessages] = useState([])
+  const [conversations, setConversations] = useState([])
+  const [conversationsLoading, setConversationsLoading] = useState(false)
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [activeConversationId, setActiveConversationId] = useState(null)
+  const [activeConversationTitle, setActiveConversationTitle] = useState('')
+  const [resumeCandidate, setResumeCandidate] = useState(null)
+  const [messagesLoading, setMessagesLoading] = useState(false)
+  const [hasMoreMessages, setHasMoreMessages] = useState(false)
+  const [oldestSeq, setOldestSeq] = useState(null)
+  const [renamingId, setRenamingId] = useState(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [deletingId, setDeletingId] = useState(null)
   const [pendingProposals, setPendingProposals] = useState([])
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
@@ -952,6 +1032,7 @@ export default function AiAssistantDrawer({
   const menuWrapRef = useRef(null)
   const scrollEndRef = useRef(null)
   const textareaRef = useRef(null)
+  const bootCheckedRef = useRef(false)
 
   const totalPendingAttachments = pendingImages.length + pendingFiles.length
 
@@ -1043,6 +1124,10 @@ export default function AiAssistantDrawer({
           setMenuOpen(false)
           return
         }
+        if (historyOpen) {
+          setHistoryOpen(false)
+          return
+        }
         abortInFlight()
         onClose?.()
       }
@@ -1051,7 +1136,7 @@ export default function AiAssistantDrawer({
     return () => {
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [open, onClose, previewCard, previewExportFile, menuOpen])
+  }, [open, onClose, previewCard, previewExportFile, menuOpen, historyOpen])
 
   useEffect(() => {
     if (!menuOpen) return undefined
@@ -1073,9 +1158,57 @@ export default function AiAssistantDrawer({
 
   useEffect(() => () => abortInFlight(), [])
 
-  // 跨刷新/重开抽屉自动恢复本人未过期的待确认提案卡
+  // 跨刷新/重开抽屉自动恢复本人未过期的待确认提案卡，并按懒创建规则初始化会话列表
+  const loadConversationsList = async () => {
+    setConversationsLoading(true)
+    try {
+      const res = await api('/v2/ai/conversations?limit=30')
+      const rows = Array.isArray(res?.conversations) ? res.conversations : []
+      setConversations(rows)
+      return rows
+    } catch {
+      return []
+    } finally {
+      setConversationsLoading(false)
+    }
+  }
+
+  const loadConversationMessages = async (convId, { beforeSeq = null, appendOlder = false } = {}) => {
+    if (!convId) return
+    setMessagesLoading(true)
+    setError('')
+    try {
+      const qs = beforeSeq ? `?limit=30&beforeSeq=${encodeURIComponent(String(beforeSeq))}` : '?limit=30'
+      const res = await api(`/v2/ai/conversations/${encodeURIComponent(convId)}/messages${qs}`)
+      const loaded = Array.isArray(res?.messages) ? res.messages : []
+      if (res?.conversation) {
+        setActiveConversationId(res.conversation.id)
+        setActiveConversationTitle(res.conversation.title || '新对话')
+      }
+      setHasMoreMessages(Boolean(res?.hasMore))
+      setOldestSeq(res?.oldestSeq ?? null)
+      setMessages((prev) => {
+        if (!appendOlder) return loaded
+        const existingIds = new Set(prev.map((m) => m.id))
+        const older = loaded.filter((m) => !existingIds.has(m.id))
+        return [...older, ...prev]
+      })
+    } catch (err) {
+      if (!appendOlder) {
+        setActiveConversationId(null)
+        setActiveConversationTitle('')
+      }
+      setError(err?.message || '加载历史消息失败')
+    } finally {
+      setMessagesLoading(false)
+    }
+  }
+
   useEffect(() => {
-    if (!open || !allowed || !serviceEnabled) return undefined
+    if (!open || !allowed || !serviceEnabled) {
+      if (!open) bootCheckedRef.current = false
+      return undefined
+    }
     let cancelled = false
     api('/v2/ai/actions?status=PENDING')
       .then((res) => {
@@ -1086,6 +1219,26 @@ export default function AiAssistantDrawer({
       .catch(() => {
         /* 静默失败：不影响正常对话查询 */
       })
+
+    if (!bootCheckedRef.current) {
+      bootCheckedRef.current = true
+      loadConversationsList().then((rows) => {
+        if (cancelled || rows.length === 0) return
+        // 按 lastMessageAt 找真正最近活跃的会话（非按置顶排序第一条）
+        const latest = [...rows].sort((a, b) => new Date(b.lastMessageAt || 0).getTime() - new Date(a.lastMessageAt || 0).getTime())[0]
+        if (!latest?.id) return
+        if (shouldAutoResumeConversation(latest)) {
+          setResumeCandidate(null)
+          void loadConversationMessages(latest.id)
+        } else {
+          // 懒创建：默认停在新对话态，不调 POST 创建空壳会话
+          setActiveConversationId(null)
+          setActiveConversationTitle('')
+          setMessages([])
+          setResumeCandidate(latest)
+        }
+      })
+    }
     return () => {
       cancelled = true
     }
@@ -1332,11 +1485,12 @@ export default function AiAssistantDrawer({
       id: `u-${Date.now()}`,
       role: 'user',
       content,
-      ...(imageUrls.length > 0 ? { images: imageUrls } : {}),
-      ...(fileMetas.length > 0 ? { files: fileMetas } : {}),
+      ...(imageUrls.length > 0 ? { images: imageUrls, attachments: { imageCount: imageUrls.length, files: fileMetas } } : {}),
+      ...(imageUrls.length === 0 && fileMetas.length > 0 ? { files: fileMetas, attachments: { imageCount: 0, files: fileMetas } } : {}),
     }
     const nextHistory = [...messages, userMsg]
     setMessages(nextHistory)
+    setResumeCandidate(null)
     setLoading(true)
 
     const controller = new AbortController()
@@ -1344,8 +1498,10 @@ export default function AiAssistantDrawer({
     const timeoutId = window.setTimeout(() => controller.abort(), CLIENT_TIMEOUT_MS)
 
     try {
-      // 历史 messages 仅发送纯文本，不重复回传旧图 base64 或原文件。
+      // 历史 messages 仅发送纯文本（后端有 conversationId 时以 DB 历史为权威），不重复回传旧图 base64 或原文件。
       const payload = {
+        ...(activeConversationId ? { conversationId: activeConversationId } : {}),
+        message: content,
         messages: nextHistory.slice(-10).map((m) => ({
           role: m.role,
           content: m.role === 'assistant' && m.content.length > MAX_HISTORY_ASSISTANT_CHARS
@@ -1363,10 +1519,23 @@ export default function AiAssistantDrawer({
       if (typeof data?.remainingToday === 'number') {
         onRemainingChange?.(data.remainingToday)
       }
+      if (data?.conversationId) {
+        setActiveConversationId(data.conversationId)
+        if (data.conversationTitle) setActiveConversationTitle(data.conversationTitle)
+        const nowIso = new Date().toISOString()
+        setConversations((prev) => {
+          const exists = prev.find((c) => c.id === data.conversationId)
+          const updatedItem = exists
+            ? { ...exists, title: data.conversationTitle || exists.title, lastMessageAt: nowIso, messageCount: (exists.messageCount || 0) + 2 }
+            : { id: data.conversationId, title: data.conversationTitle || content.slice(0, 24), pinned: false, messageCount: 2, lastMessageAt: nowIso }
+          const rest = prev.filter((c) => c.id !== data.conversationId)
+          return [updatedItem, ...rest].sort((a, b) => (Number(b.pinned) - Number(a.pinned)) || (new Date(b.lastMessageAt || 0).getTime() - new Date(a.lastMessageAt || 0).getTime()))
+        })
+      }
       setMessages((prev) => [
         ...prev,
         {
-          id: `a-${Date.now()}`,
+          id: data?.assistantMessageId || `a-${Date.now()}`,
           role: 'assistant',
           content: String(data?.reply || '暂无可展示的结果'),
           toolsUsed: Array.isArray(data?.toolsUsed) ? data.toolsUsed : [],
@@ -1390,18 +1559,78 @@ export default function AiAssistantDrawer({
 
   const handleClose = () => {
     abortInFlight()
+    setHistoryOpen(false)
     onClose?.()
   }
 
-  const handleClear = () => {
+  // 懒创建：新建对话仅置空 activeConversationId，不调 POST 创建空壳记录
+  const handleNewConversation = () => {
     abortInFlight()
+    setActiveConversationId(null)
+    setActiveConversationTitle('')
     setMessages([])
+    setHasMoreMessages(false)
+    setOldestSeq(null)
     setPendingImages([])
     setPendingFiles([])
     setMenuOpen(false)
+    setHistoryOpen(false)
     setInput('')
     setError('')
     setLoading(false)
+  }
+
+  const handleTogglePin = async (conv) => {
+    if (!conv?.id) return
+    try {
+      const res = await api(`/v2/ai/conversations/${encodeURIComponent(conv.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ pinned: !conv.pinned }),
+      })
+      if (res?.conversation) {
+        setConversations((prev) => prev
+          .map((c) => (c.id === conv.id ? res.conversation : c))
+          .sort((a, b) => (Number(b.pinned) - Number(a.pinned)) || (new Date(b.lastMessageAt || 0).getTime() - new Date(a.lastMessageAt || 0).getTime())))
+      }
+    } catch (err) {
+      setError(err?.message || '更新置顶状态失败')
+    }
+  }
+
+  const handleSaveRename = async (convId) => {
+    const clean = renameDraft.trim()
+    if (!clean) {
+      setRenamingId(null)
+      return
+    }
+    try {
+      const res = await api(`/v2/ai/conversations/${encodeURIComponent(convId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ title: clean }),
+      })
+      if (res?.conversation) {
+        setConversations((prev) => prev.map((c) => (c.id === convId ? res.conversation : c)))
+        if (activeConversationId === convId) setActiveConversationTitle(res.conversation.title)
+        if (resumeCandidate?.id === convId) setResumeCandidate(res.conversation)
+      }
+      setRenamingId(null)
+    } catch (err) {
+      setError(err?.message || '重命名失败')
+    }
+  }
+
+  const handleDeleteConversation = async (convId) => {
+    try {
+      await api(`/v2/ai/conversations/${encodeURIComponent(convId)}`, { method: 'DELETE' })
+      setConversations((prev) => prev.filter((c) => c.id !== convId))
+      if (resumeCandidate?.id === convId) setResumeCandidate(null)
+      if (activeConversationId === convId) {
+        handleNewConversation()
+      }
+      setDeletingId(null)
+    } catch (err) {
+      setError(err?.message || '删除对话失败')
+    }
   }
 
   const handleKeyDown = (event) => {
@@ -1478,26 +1707,47 @@ export default function AiAssistantDrawer({
                 />
               </span>
               <div className="min-w-0">
-                <h2 className="truncate text-sm font-bold text-ink">柚白</h2>
+                <h2 className="truncate text-sm font-bold text-ink">
+                  {activeConversationTitle || '柚白'}
+                </h2>
                 <p className="truncate text-[11px] text-ink-tertiary">
-                  budu 经营中枢
+                  {activeConversationTitle ? '柚白 · ' : 'budu 经营中枢'}
                   {allowed && typeof remainingToday === 'number' && typeof dailyLimit === 'number'
-                    ? ` · 今日剩余 ${remainingToday}/${dailyLimit}`
-                    : ''}
+                    ? (activeConversationTitle ? `今日剩余 ${remainingToday}/${dailyLimit}` : ` · 今日剩余 ${remainingToday}/${dailyLimit}`)
+                    : (activeConversationTitle ? 'budu 经营中枢' : '')}
                 </p>
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-1">
-              {messages.length > 0 && (
-                <button
-                  type="button"
-                  onClick={handleClear}
-                  className="grid h-9 w-9 place-items-center rounded-lg text-ink-secondary transition hover:bg-slate-100 hover:text-ink"
-                  aria-label="清空对话"
-                  title="清空对话"
-                >
-                  <RotateCcw className="h-4 w-4" />
-                </button>
+              {allowed && serviceEnabled && (
+                <>
+                  <button
+                    type="button"
+                    data-testid="ai-history-toggle-btn"
+                    onClick={() => {
+                      const next = !historyOpen
+                      setHistoryOpen(next)
+                      if (next) void loadConversationsList()
+                    }}
+                    className={`grid h-9 w-9 place-items-center rounded-lg transition ${
+                      historyOpen ? 'bg-budu-50 text-budu-700' : 'text-ink-secondary hover:bg-slate-100 hover:text-ink'
+                    }`}
+                    aria-label="历史对话"
+                    title="历史对话"
+                  >
+                    <History className="h-4 w-4" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="ai-new-conversation-btn"
+                    onClick={handleNewConversation}
+                    className="grid h-9 w-9 place-items-center rounded-lg text-ink-secondary transition hover:bg-slate-100 hover:text-ink"
+                    aria-label="新对话"
+                    title="新对话"
+                  >
+                    <MessageSquarePlus className="h-4 w-4" />
+                  </button>
+                </>
               )}
               <button
                 type="button"
@@ -1540,6 +1790,154 @@ export default function AiAssistantDrawer({
                 当前服务端尚未开启或完成配置，请稍后再试。
               </p>
             </div>
+          ) : historyOpen ? (
+            <div data-testid="ai-history-panel" className="flex flex-1 flex-col gap-2.5">
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-semibold text-ink-secondary">历史对话</p>
+                <button
+                  type="button"
+                  onClick={handleNewConversation}
+                  className="inline-flex items-center gap-1 rounded-lg bg-budu-500 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-budu-600"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  新对话
+                </button>
+              </div>
+              {conversationsLoading ? (
+                <p className="py-10 text-center text-xs text-ink-tertiary">正在加载会话…</p>
+              ) : conversations.length === 0 ? (
+                <p className="py-10 text-center text-xs text-ink-tertiary">暂无历史对话，发送首条消息后会自动保存。</p>
+              ) : (
+                <div className="flex flex-col gap-1.5">
+                  {conversations.map((conv) => {
+                    const isActive = conv.id === activeConversationId
+                    const isRenaming = renamingId === conv.id
+                    const isDeleting = deletingId === conv.id
+                    return (
+                      <div
+                        key={conv.id}
+                        className={`rounded-xl border px-3 py-2 transition ${
+                          isActive
+                            ? 'border-budu-300 bg-budu-50/70'
+                            : 'border-slate-200/80 bg-white hover:border-slate-300'
+                        }`}
+                      >
+                        {isRenaming ? (
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={renameDraft}
+                              maxLength={40}
+                              autoFocus
+                              onChange={(e) => setRenameDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') void handleSaveRename(conv.id)
+                                if (e.key === 'Escape') setRenamingId(null)
+                              }}
+                              className="h-8 min-w-0 flex-1 rounded-lg border border-budu-300 bg-white px-2 text-xs text-ink outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => void handleSaveRename(conv.id)}
+                              className="rounded-lg bg-budu-500 px-2 py-1 text-[11px] font-medium text-white"
+                            >
+                              保存
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setRenamingId(null)}
+                              className="rounded-lg px-1.5 py-1 text-[11px] text-ink-secondary"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="flex items-start justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setHistoryOpen(false)
+                                setResumeCandidate(null)
+                                void loadConversationMessages(conv.id)
+                              }}
+                              className="min-w-0 flex-1 text-left"
+                            >
+                              <p className="flex items-center gap-1 truncate text-[12.5px] font-semibold text-ink">
+                                {conv.pinned && <Pin className="h-3 w-3 shrink-0 text-budu-600" />}
+                                <span className="truncate">{conv.title || '新对话'}</span>
+                              </p>
+                              <p className="mt-0.5 text-[10.5px] text-ink-tertiary tabular-nums">
+                                {formatConversationTime(conv.lastMessageAt)}
+                                {typeof conv.messageCount === 'number' && conv.messageCount > 0 ? ` · ${conv.messageCount} 条` : ''}
+                              </p>
+                            </button>
+                            <div className="flex shrink-0 items-center gap-0.5">
+                              {isDeleting ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDeleteConversation(conv.id)}
+                                    className="rounded-md bg-rose-600 px-2 py-1 text-[10.5px] font-semibold text-white"
+                                  >
+                                    删除
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setDeletingId(null)}
+                                    className="rounded-md px-1.5 py-1 text-[10.5px] text-ink-secondary"
+                                  >
+                                    取消
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleTogglePin(conv)}
+                                    aria-label={conv.pinned ? '取消置顶' : '置顶'}
+                                    title={conv.pinned ? '取消置顶' : '置顶'}
+                                    className={`grid h-7 w-7 place-items-center rounded-lg transition hover:bg-slate-100 ${
+                                      conv.pinned ? 'text-budu-600' : 'text-ink-tertiary'
+                                    }`}
+                                  >
+                                    <Pin className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setDeletingId(null)
+                                      setRenamingId(conv.id)
+                                      setRenameDraft(conv.title || '')
+                                    }}
+                                    aria-label="重命名"
+                                    title="重命名"
+                                    className="grid h-7 w-7 place-items-center rounded-lg text-ink-tertiary transition hover:bg-slate-100 hover:text-ink"
+                                  >
+                                    <Pencil className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setRenamingId(null)
+                                      setDeletingId(conv.id)
+                                    }}
+                                    aria-label="删除对话"
+                                    title="删除对话"
+                                    className="grid h-7 w-7 place-items-center rounded-lg text-ink-tertiary transition hover:bg-rose-50 hover:text-rose-600"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
           ) : (
             <>
               {recoveredPendingProposals.length > 0 && (
@@ -1551,16 +1949,57 @@ export default function AiAssistantDrawer({
                     待确认录入（{recoveredPendingProposals.filter((p) => p.status === 'PENDING').length}）
                   </p>
                   {recoveredPendingProposals.map((proposal) => (
-                    <AiActionProposalCard
-                      key={proposal.id}
-                      proposal={proposal}
-                      onStatusChange={handleProposalStatusChange}
-                    />
+                    <div key={proposal.id} className="space-y-1">
+                      <AiActionProposalCard
+                        proposal={proposal}
+                        onStatusChange={handleProposalStatusChange}
+                      />
+                      {proposal.conversationId && proposal.conversationId !== activeConversationId && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setResumeCandidate(null)
+                            void loadConversationMessages(proposal.conversationId)
+                          }}
+                          className="px-1 text-[10.5px] font-medium text-budu-700 hover:underline"
+                        >
+                          查看所属对话 →
+                        </button>
+                      )}
+                    </div>
                   ))}
                 </div>
               )}
-              {messages.length === 0 ? (
+              {hasMoreMessages && oldestSeq && (
+                <div className="flex justify-center">
+                  <button
+                    type="button"
+                    disabled={messagesLoading}
+                    onClick={() => void loadConversationMessages(activeConversationId, { beforeSeq: oldestSeq, appendOlder: true })}
+                    className="rounded-full border border-slate-200 bg-white px-3 py-1 text-[11px] font-medium text-ink-secondary transition hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    {messagesLoading ? '加载中…' : '加载更早消息'}
+                  </button>
+                </div>
+              )}
+              {messagesLoading && messages.length === 0 ? (
+                <p className="py-12 text-center text-xs text-ink-tertiary">正在恢复对话…</p>
+              ) : messages.length === 0 ? (
             <div className="flex flex-1 flex-col justify-center gap-4 py-4">
+              {resumeCandidate?.id && (
+                <button
+                  type="button"
+                  data-testid="ai-resume-last-btn"
+                  onClick={() => {
+                    const targetId = resumeCandidate.id
+                    setResumeCandidate(null)
+                    void loadConversationMessages(targetId)
+                  }}
+                  className="rounded-xl border border-budu-200/90 bg-budu-50/70 px-3.5 py-2.5 text-left text-xs font-medium text-budu-800 transition hover:bg-budu-100/70"
+                >
+                  继续上次对话：《{resumeCandidate.title || '新对话'}》
+                </button>
+              )}
               <div className="text-center">
                 <p className="text-sm font-semibold text-ink">想先看哪项经营数据？</p>
                 <p className="mt-1 text-xs text-ink-tertiary">
@@ -1606,6 +2045,12 @@ export default function AiAssistantDrawer({
                         />
                       ))}
                     </div>
+                  )}
+                  {msg.role === 'user' && (!Array.isArray(msg.images) || msg.images.length === 0) && Number(msg.attachments?.imageCount) > 0 && (
+                    <p className="mb-1 inline-flex items-center gap-1 rounded-md bg-white/20 px-2 py-0.5 text-[10.5px] font-medium text-white">
+                      <ImageIcon className="h-3 w-3" />
+                      已附图片 ×{msg.attachments.imageCount}
+                    </p>
                   )}
                   {msg.role === 'user' && Array.isArray(msg.files) && msg.files.length > 0 && (
                     <div className="mb-1.5 flex flex-wrap gap-1.5">

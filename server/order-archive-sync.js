@@ -21,6 +21,91 @@ function toInt(value) {
   return Number.isFinite(n) ? Math.round(n) : 0
 }
 
+/**
+ * 归一化买赠赠品列表：兼容新数组 `doc.gifts` 与旧单对象 `doc.gift`。
+ * 输出严格固定键序对象数组，避免 PostgreSQL jsonb 重排键序导致判重抖动。
+ */
+export function normalizeArchiveGifts(rawGifts, rawGift = null) {
+  const makeEntry = (item, fallbackQty = 0) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null
+    const productId = String(item.productId || '').trim()
+    const name = String(item.name || item.productName || item.label || '').trim()
+    const category = String(item.category || '').trim()
+    const qty = toInt(item.qty ?? item.quantity ?? fallbackQty)
+    const label = String(item.label || item.giftLabel || '').trim()
+    if (!productId && !name && !label && qty <= 0) return null
+    return {
+      productId,
+      name,
+      category,
+      qty: qty > 0 ? qty : 0,
+      label,
+    }
+  }
+
+  if (Array.isArray(rawGifts) && rawGifts.length > 0) {
+    return rawGifts.map((g) => makeEntry(g, 0)).filter(Boolean)
+  }
+  if (rawGift && typeof rawGift === 'object' && !Array.isArray(rawGift)) {
+    const entry = makeEntry(rawGift, 1)
+    return entry ? [entry] : []
+  }
+  return []
+}
+
+/** 固定键序序列化赠品列表，用于增量判重（免疫 PostgreSQL jsonb 对象键序重排）。 */
+export function canonicalizeGiftsJson(rawGifts, rawGift = null) {
+  const normalized = normalizeArchiveGifts(rawGifts, rawGift)
+  return JSON.stringify(
+    normalized.map((g) => ({
+      productId: g.productId,
+      name: g.name,
+      category: g.category,
+      qty: g.qty,
+      label: g.label,
+    })),
+  )
+}
+
+/** 从 CloudBase orders 文档（或本地归档 raw 快照）抽取 C 类结构化字段。 */
+export function extractArchiveExtendedFields(doc) {
+  const source = doc && typeof doc === 'object' ? doc : {}
+  const amount = source.amountCent && typeof source.amountCent === 'object' ? source.amountCent : {}
+  const coupon = source.coupon && typeof source.coupon === 'object' ? source.coupon : null
+  const rawDiscountCent = amount.discountCent !== undefined && amount.discountCent !== null && amount.discountCent !== ''
+    ? toInt(amount.discountCent)
+    : Math.round((Number(source.discountTotal) || 0) * 100)
+  return {
+    discountCents: BigInt(Math.max(0, Number.isFinite(rawDiscountCent) ? rawDiscountCent : 0)),
+    couponName: String(coupon?.name || '').trim(),
+    couponTemplateId: String(coupon?.templateId || '').trim(),
+    cancelReason: String(source.cancelReason || '').trim(),
+    wechatShippingStatus: String(source.wechatShippingStatus || '').trim(),
+    giftsJson: normalizeArchiveGifts(source.gifts, source.gift),
+    pickupCode: String(source.pickupCode || '').trim(),
+    pickupDate: String(source.pickupDate || '').trim(),
+  }
+}
+
+/** 判断归档行与新拉取 payload 是否完全一致（含 C 类扩展字段与 jsonb 归一化判重）。 */
+export function isArchiveRowUnchanged(existing, payload) {
+  if (!existing || !payload) return false
+  return existing.status === payload.status
+    && BigInt(existing.paidCents ?? 0) === BigInt(payload.paidCents ?? 0)
+    && String(existing.shippedAt || '') === String(payload.shippedAt || '')
+    && String(existing.receivedAt || '') === String(payload.receivedAt || '')
+    && String(existing.cancelledAt || '') === String(payload.cancelledAt || '')
+    && String(existing.trackingNo || '') === String(payload.trackingNo || '')
+    && BigInt(existing.discountCents ?? 0) === BigInt(payload.discountCents ?? 0)
+    && String(existing.couponName || '') === String(payload.couponName || '')
+    && String(existing.couponTemplateId || '') === String(payload.couponTemplateId || '')
+    && String(existing.cancelReason || '') === String(payload.cancelReason || '')
+    && String(existing.wechatShippingStatus || '') === String(payload.wechatShippingStatus || '')
+    && canonicalizeGiftsJson(existing.giftsJson) === canonicalizeGiftsJson(payload.giftsJson)
+    && String(existing.pickupCode || '') === String(payload.pickupCode || '')
+    && String(existing.pickupDate || '') === String(payload.pickupDate || '')
+}
+
 /** 拉取全部订单文档（分页 100，最多 2 万条防御） */
 async function scanOrders(db) {
   const docs = []
@@ -62,6 +147,7 @@ export function mapOrderDoc(doc) {
     shippedAt: toDate(doc.shippedAt),
     receivedAt: toDate(doc.receivedAt),
     cancelledAt: toDate(doc.cancelledAt),
+    ...extractArchiveExtendedFields(doc),
     raw: doc,
   }
 }
@@ -74,7 +160,23 @@ export async function syncOrderArchive({ client = null } = {}) {
 
   const docs = await scanOrders(db)
   const existingRows = await prisma.onlineOrderArchive.findMany({
-    select: { payNo: true, status: true, paidCents: true, shippedAt: true, receivedAt: true, cancelledAt: true, trackingNo: true },
+    select: {
+      payNo: true,
+      status: true,
+      paidCents: true,
+      shippedAt: true,
+      receivedAt: true,
+      cancelledAt: true,
+      trackingNo: true,
+      discountCents: true,
+      couponName: true,
+      couponTemplateId: true,
+      cancelReason: true,
+      wechatShippingStatus: true,
+      giftsJson: true,
+      pickupCode: true,
+      pickupDate: true,
+    },
   })
   const known = new Map(existingRows.map((row) => [row.payNo, row]))
 
@@ -95,14 +197,8 @@ export async function syncOrderArchive({ client = null } = {}) {
       created += 1
       continue
     }
-    // 只写真正变化的行：页面每次打开都会同步，避免无谓的全量写库
-    const same = existing.status === payload.status
-      && existing.paidCents === payload.paidCents
-      && String(existing.shippedAt || '') === String(payload.shippedAt || '')
-      && String(existing.receivedAt || '') === String(payload.receivedAt || '')
-      && String(existing.cancelledAt || '') === String(payload.cancelledAt || '')
-      && existing.trackingNo === payload.trackingNo
-    if (same) { unchanged += 1; continue }
+    // 只写真正变化的行：页面每次打开都会同步，避免无谓的全量写库（giftsJson 经固定键序归一化）
+    if (isArchiveRowUnchanged(existing, payload)) { unchanged += 1; continue }
     await prisma.onlineOrderArchive.update({ where: { payNo }, data: payload })
     updated += 1
   }

@@ -908,3 +908,103 @@ test('现金点钞：仅报总额强制 NEEDS_BREAKDOWN、非零差额缺原因�
     assert.ok(h.state.cashAudits[1].reason.startsWith('[柚白] '))
   })
 })
+
+test('现金管理员修正 revise：缺 targetShift 强制 NEEDS_TARGET_SHIFT 反问，指定早/晚班严格单边修正且绑定会话/消息ID', async () => {
+  const h = createHarness({ timeStr: '10:30' })
+  const dev = { id: 'dev-1', username: 'owner', role: 'developer', status: 'active' }
+  const todayObj = new Date('2026-12-28T00:00:00.000Z')
+  h.state.cashCounts.set('dcc-seed', {
+    id: 'dcc-seed',
+    storeKey: 'tongying',
+    date: todayObj,
+    openingCents: 50000,
+    openingBreakdownJson: { '100': 5, '50': 0, '20': 0, '10': 0, '5': 0, '1': 0 },
+    openingUserId: 's1',
+    openingUserName: '早班小张',
+    openingSubmittedAt: new Date(),
+    closingCents: 60000,
+    closingBreakdownJson: { '100': 6, '50': 0, '20': 0, '10': 0, '5': 0, '1': 0 },
+    closingUserId: 's2',
+    closingUserName: '晚班小李',
+    closingSubmittedAt: new Date(),
+    diffCents: 10000,
+    diffReason: '当日现金收款',
+    version: 2,
+  })
+
+  // 1. revise 缺失 targetShift 必须强制反问，严禁默认早班且不落提案
+  const missingTarget = JSON.parse(await h.toolRegistry.execute('propose_daily_cash_count', {
+    storeName: '通盈',
+    shift: 'revise',
+    breakdown: { '100': 7 },
+  }, dev, { actionProposals: [], conversationId: 'conv_1', messageId: 'msg_1' }))
+  assert.equal(missingTarget.ok, false)
+  assert.equal(missingTarget.code, 'NEEDS_TARGET_SHIFT')
+  assert.equal(missingTarget.needsClarification, true)
+  assert.equal(missingTarget.proposalCreated, false)
+  assert.equal(h.state.proposals.size, 0)
+
+  // 2. revise + targetShift: 'closing' 仅改晚班、早班保持 ¥500 不变、关联 conversationId/messageId
+  const ctxClosing = { actionProposals: [], conversationId: 'conv_revise', messageId: 'msg_revise_close' }
+  const closeRevise = JSON.parse(await h.toolRegistry.execute('propose_daily_cash_count', {
+    storeName: '通盈',
+    shift: 'revise',
+    targetShift: 'closing',
+    breakdown: { '100': 7, '50': 0, '20': 0, '10': 0, '5': 0, '1': 0 },
+    reason: '晚班复点修正',
+  }, dev, ctxClosing))
+  assert.equal(closeRevise.ok, true)
+  assert.equal(closeRevise.targetShift, 'closing')
+  assert.equal(ctxClosing.actionProposals[0].conversationId, 'conv_revise')
+  assert.equal(ctxClosing.actionProposals[0].messageId, 'msg_revise_close')
+  assert.equal(ctxClosing.actionProposals[0].preview.shiftLabel, '管理员修正（晚班）')
+  assert.equal(ctxClosing.actionProposals[0].preview.oldTotalText, '¥600')
+  assert.equal(ctxClosing.actionProposals[0].preview.expectedDiffText, '+¥200')
+
+  const router = createAiAssistantRouter({
+    env: { AI_ASSISTANT_ENABLED: 'true', DEEPSEEK_API_KEY: FAKE_KEY, AI_ASSISTANT_ALLOW_MANAGER: 'true' },
+    actionStore: h.actionStore,
+    actionExecutors: h.actionExecutors,
+    toolRegistry: h.toolRegistry,
+    getShanghaiNow: h.getShanghaiNow,
+    nowMs: h.nowMs,
+    emitAudit: () => {},
+  })
+  await withServer(router, { dev }, async (baseUrl) => {
+    const confirmClose = await fetch(`${baseUrl}/api/v2/ai/actions/${closeRevise.actionId}/confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-user': 'dev' },
+      body: JSON.stringify({ reviseReason: '复点晚班现金纠正' }),
+    })
+    assert.equal(confirmClose.status, 200)
+    const confirmCloseJson = await confirmClose.json()
+    assert.equal(confirmCloseJson.result.targetShift, 'closing')
+
+    const afterClose = h.state.cashCounts.get('dcc-seed')
+    assert.equal(afterClose.openingCents, 50000) // 早班未被覆盖
+    assert.equal(afterClose.closingCents, 70000) // 晚班更新为 ¥700
+    assert.equal(afterClose.diffCents, 20000)
+
+    // 3. revise + targetShift: 'opening' 仅改早班、晚班保持 ¥700 不变
+    const openRevise = JSON.parse(await h.toolRegistry.execute('propose_daily_cash_count', {
+      storeName: '通盈',
+      shift: 'revise',
+      targetShift: 'opening',
+      breakdown: { '100': 5, '50': 1 },
+      reason: '早班补录50元',
+    }, dev, { actionProposals: [], conversationId: 'conv_revise', messageId: 'msg_revise_open' }))
+    assert.equal(openRevise.ok, true)
+    assert.equal(openRevise.targetShift, 'opening')
+
+    const confirmOpen = await fetch(`${baseUrl}/api/v2/ai/actions/${openRevise.actionId}/confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-user': 'dev' },
+      body: JSON.stringify({ reviseReason: '早班漏数50元修正' }),
+    })
+    assert.equal(confirmOpen.status, 200)
+    const afterOpen = h.state.cashCounts.get('dcc-seed')
+    assert.equal(afterOpen.openingCents, 55000)
+    assert.equal(afterOpen.closingCents, 70000) // 晚班未被覆盖
+    assert.equal(afterOpen.diffCents, 15000)
+  })
+})

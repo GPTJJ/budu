@@ -69,6 +69,33 @@ export function parseReductionCents(value) {
   throw httpError('减免金额必须是非负整数（单位：分）')
 }
 
+export const FULL_REDUCTION_THRESHOLD_CENTS = 10000n
+export const FULL_REDUCTION_AMOUNT_CENTS = 600n
+export const REDUCTION_CODES = Object.freeze({
+  FULL_100_MINUS_6: 'FULL_100_MINUS_6',
+  CUSTOM: 'CUSTOM',
+})
+
+/**
+ * 规范化并强校验定额减免类型码。
+ * 门店真实收银规则（PosPage.jsx）：单笔折后满 ¥100 封顶减 ¥6（600 分），并非每满 100 减 6。
+ */
+export function normalizeReductionCode(rawCode, { afterPercentAmount = 0n, reductionCents = 0n } = {}) {
+  const code = String(rawCode ?? '').trim().toUpperCase()
+  if (code !== '' && code !== REDUCTION_CODES.FULL_100_MINUS_6 && code !== REDUCTION_CODES.CUSTOM) {
+    throw httpError('减免类型无效')
+  }
+  if (reductionCents === 0n) return ''
+  if (code === REDUCTION_CODES.FULL_100_MINUS_6) {
+    if (afterPercentAmount < FULL_REDUCTION_THRESHOLD_CENTS || reductionCents !== FULL_REDUCTION_AMOUNT_CENTS) {
+      throw httpError('满100减6条件不满足，请重新核算')
+    }
+    return REDUCTION_CODES.FULL_100_MINUS_6
+  }
+  if (code === REDUCTION_CODES.CUSTOM) return REDUCTION_CODES.CUSTOM
+  return ''
+}
+
 export function buildOrderSnapshot(products, items, options = {}) {
   const discountPercent = Number(options.discountPercent ?? 100)
   if (!Number.isInteger(discountPercent) || discountPercent < 1 || discountPercent > 100) {
@@ -120,6 +147,7 @@ export function buildOrderSnapshot(products, items, options = {}) {
   if (reductionCents > 0n && payableAmount <= 0n) {
     throw httpError('实收金额需大于 ¥0.00')
   }
+  const reductionCode = normalizeReductionCode(options.reductionCode, { afterPercentAmount, reductionCents })
   const discountAmount = subtotal - payableAmount
   const paidLines = lines.filter((line) => !line.isGift)
   let percentAllocated = 0n
@@ -166,7 +194,7 @@ export function buildOrderSnapshot(products, items, options = {}) {
     const actualAmount = lineAfterPercent - lineReduction
     return { ...line, discountAmount: grossAmount - actualAmount, actualAmount }
   })
-  return { lines: finalizedLines, subtotal, discountAmount, payableAmount, discountPercent, reductionCents, remark }
+  return { lines: finalizedLines, subtotal, discountAmount, payableAmount, discountPercent, reductionCents, reductionCode, remark }
 }
 
 export function httpError(message, status = 400) {
