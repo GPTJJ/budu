@@ -484,19 +484,19 @@ function canWrite(user) {
 
 const uid = (prefix) => `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 
-async function maybeAlertLowStock(storeKey) {
+export async function maybeAlertLowStock(storeKey, db = prisma) {
   try {
     const day = new Date().toISOString().slice(0, 10)
-    const rows = await prisma.stockBalance.findMany({
+    const rows = await db.stockBalance.findMany({
       where: { storeKey, minQty: { gt: 0 } },
       include: { item: true },
     })
     for (const r of rows.filter((x) => x.quantity <= x.minQty)) {
-      const exists = await prisma.alertLog.findUnique({
+      const exists = await db.alertLog.findUnique({
         where: { storeKey_itemId_day: { storeKey: r.storeKey, itemId: r.itemId, day } },
       })
       if (exists) continue
-      await prisma.alertLog.create({
+      await db.alertLog.create({
         data: { id: uid('al'), storeKey: r.storeKey, itemId: r.itemId, day },
       })
       await broadcast(
@@ -1489,6 +1489,52 @@ v2Router.put('/suppliers/:id', wrap(async (req, res) => {
   res.json({ ok: true, supplier: row })
 }))
 
+export async function commitStockWasteItemsInTx(tx, { storeKey, items, operator }) {
+  const records = []
+  await assertOperatingStore(tx, storeKey, { lock: true })
+  for (const it of items) {
+    const quantity = Number(it.quantity)
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 999999) throw bad('报损数量应为正整数')
+    const reason = String(it.reason || '').trim().slice(0, 100)
+    const item = it.itemId
+      ? await tx.inventoryItem.findUnique({ where: { id: it.itemId } })
+      : await tx.inventoryItem.upsert({
+          where: { name: String(it.name || '').trim() },
+          update: {},
+          create: { id: uid('it'), name: String(it.name || '').trim() },
+        })
+    if (!item) throw bad('货品不存在')
+    const bal = await tx.stockBalance.findUnique({ where: { storeKey_itemId: { storeKey, itemId: item.id } } })
+    const cur = bal ? bal.quantity : 0
+    if (cur < quantity) {
+      const e = new Error(`「${item.name}」库存不足（当前 ${cur}）`)
+      e.status = 400
+      throw e
+    }
+    await tx.stockBalance.update({
+      where: { storeKey_itemId: { storeKey, itemId: item.id } },
+      data: { quantity: cur - quantity, updatedAt: new Date() },
+    })
+    await tx.stockLedger.create({
+      data: {
+        id: uid('sl'),
+        storeKey,
+        itemId: item.id,
+        change: -quantity,
+        balance: cur - quantity,
+        type: 'waste',
+        refId: `waste-${Date.now().toString(36)}`,
+        operator,
+      },
+    })
+    const wr = await tx.wasteRecord.create({
+      data: { id: uid('wr'), storeKey, itemId: item.id, quantity, reason, operator },
+    })
+    records.push({ id: wr.id, storeKey, itemId: item.id, name: item.name, quantity, reason, operator })
+  }
+  return records
+}
+
 v2Router.post('/stock/waste', wrap(async (req, res) => {
   if (!dbReady()) throw bad('数据库未配置', 503)
   const { storeKey, items } = req.body || {}
@@ -1498,37 +1544,7 @@ v2Router.post('/stock/waste', wrap(async (req, res) => {
   await assertOperatingStore(prisma, storeKey)
   await ensureStore(storeKey)
   const operator = req.user.username
-  const records = []
-  await prisma.$transaction(async (tx) => {
-    await assertOperatingStore(tx, storeKey, { lock: true })
-    for (const it of items) {
-      const quantity = Number(it.quantity)
-      if (!Number.isInteger(quantity) || quantity < 1 || quantity > 999999) throw bad('报损数量应为正整数')
-      const reason = String(it.reason || '').trim().slice(0, 100)
-      const item = it.itemId
-        ? await tx.inventoryItem.findUnique({ where: { id: it.itemId } })
-        : await tx.inventoryItem.upsert({
-            where: { name: String(it.name || '').trim() },
-            update: {},
-            create: { id: uid('it'), name: String(it.name || '').trim() },
-          })
-      if (!item) throw bad('货品不存在')
-      const bal = await tx.stockBalance.findUnique({ where: { storeKey_itemId: { storeKey, itemId: item.id } } })
-      const cur = bal ? bal.quantity : 0
-      if (cur < quantity) {
-        const e = new Error(`「${item.name}」库存不足（当前 ${cur}）`)
-        e.status = 400
-        throw e
-      }
-      await tx.stockBalance.update({
-        where: { storeKey_itemId: { storeKey, itemId: item.id } },
-        data: { quantity: cur - quantity, updatedAt: new Date() },
-      })
-      await tx.stockLedger.create({ id: uid('sl'), storeKey, itemId: item.id, change: -quantity, balance: cur - quantity, type: 'waste', refId: `waste-${Date.now().toString(36)}`, operator })
-      const wr = await tx.wasteRecord.create({ data: { id: uid('wr'), storeKey, itemId: item.id, quantity, reason, operator } })
-      records.push({ id: wr.id, storeKey, itemId: item.id, name: item.name, quantity, reason, operator })
-    }
-  })
+  const records = await prisma.$transaction((tx) => commitStockWasteItemsInTx(tx, { storeKey, items, operator }))
   maybeAlertLowStock(storeKey).catch(() => {})
   res.json({ ok: true, records })
 }))

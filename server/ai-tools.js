@@ -23,6 +23,10 @@ import {
 import { STORE_EARLIEST_TIMES } from './daily-inventory-seed.js'
 import {
   ACTION_TYPES,
+  canStoreWasteAccessStore,
+  formatStoreWasteAuditReason,
+  hasStoreWasteModuleAccess,
+  isStoreWasteManager,
   serializeActionProposalForClient,
 } from './ai-actions.js'
 import { listApprovalRequests as defaultListApprovalRequests } from './approvals.js'
@@ -717,6 +721,55 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
           },
         },
         required: ['shift'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'propose_store_waste',
+      description: '为「门店报损」生成待确认提案卡（绝不直接扣减库存！）。仅限店长、管理员或开发者且拥有库存/调拨/采购模块权限使用。严禁自动新建货品：仅匹配该店当前 StockBalance.quantity > 0 的存量货品；若存在重名/模糊命中、库存为 0、未找到货品、库存不足或缺少报损原因，工具会返回 needsClarification=true 与候选项，你必须先向用户反问确认，严禁猜测。报损不可撤销，生成提案卡后必须提醒用户在下方卡片核对「当前库存 → 扣减后库存」与原因并点击「确认报损」才会扣库，严禁声称已报损或已扣库。',
+      parameters: {
+        type: 'object',
+        properties: {
+          storeName: {
+            type: 'string',
+            description: '门店名称或 key（例如 北京官舍店 / 通盈中心店）。若账号仅绑定 1 家门店可省略；绑定多家门店且未指定时工具会返回候选列表供反问。',
+          },
+          reason: {
+            type: 'string',
+            description: '整单默认报损原因（最多 95 字，写入时系统自动加 [柚白] 前缀）。若某行未单独传 reason，则使用该原因；最终每项均必须有明确非空原因。',
+          },
+          items: {
+            type: 'array',
+            description: '待报损货品明细（1–50 项）。',
+            minItems: 1,
+            maxItems: 50,
+            items: {
+              type: 'object',
+              properties: {
+                itemName: {
+                  type: 'string',
+                  description: '货品名称（必须匹配该店当前库存 > 0 的存量货品，严禁猜测或新建）。',
+                },
+                quantity: {
+                  type: 'integer',
+                  minimum: 1,
+                  maximum: 999999,
+                  description: '报损数量（正整数 1–999999，且不得大于当前库存）。',
+                },
+                reason: {
+                  type: 'string',
+                  description: '可选，单行报损原因（覆盖整单 reason）。',
+                },
+              },
+              required: ['itemName', 'quantity'],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ['items'],
         additionalProperties: false,
       },
     },
@@ -3936,6 +3989,297 @@ export function createAiToolRegistry({
         expectedDiffText: previewJson.expectedDiffText,
         requiresDiffReason,
         hint: '仅已生成现金盘点待确认卡，尚未写入数据库。请提醒用户逐档核对（尤其标「补0」的面额）并点击下方「确认录入」才会落库，严禁声称已录入。',
+      }
+    },
+
+    async propose_store_waste(user, args = {}, context = null) {
+      if (!hasStoreWasteModuleAccess(user)) {
+        return { ok: false, status: 403, code: 'MODULE_FORBIDDEN', error: '当前账号无门店库存/报损模块权限' }
+      }
+      if (!isStoreWasteManager(user)) {
+        return { ok: false, status: 403, code: 'MANAGER_REQUIRED', error: '仅店长/管理员/开发者可执行门店报损' }
+      }
+      if (!actionStore) {
+        return { ok: false, status: 503, error: '提案服务尚未就绪' }
+      }
+
+      const rawItems = Array.isArray(args.items) ? args.items : []
+      if (rawItems.length === 0 || rawItems.length > 50) {
+        return { ok: false, status: 400, error: '请提供 1–50 项待报损货品明细' }
+      }
+
+      const operatingStores = await listDailyInventoryOperatingStores(db)
+      const accessibleStores = operatingStores.filter((s) => canStoreWasteAccessStore(user, s.key))
+      if (accessibleStores.length === 0) {
+        return { ok: false, status: 403, code: 'STORE_FORBIDDEN', error: '当前账号无权操作任何运营中门店的库存报损' }
+      }
+
+      const rawStoreName = String(args.storeName || '').trim()
+      let store = null
+      if (!rawStoreName) {
+        if (accessibleStores.length === 1) {
+          store = accessibleStores[0]
+        } else {
+          return {
+            ok: false,
+            proposalCreated: false,
+            needsClarification: true,
+            error: '请先说明要为哪家门店办理报损',
+            storeCandidates: accessibleStores.map((s) => ({ key: s.key, name: s.name })),
+          }
+        }
+      } else {
+        const sToken = normalizeInventoryMatchToken(rawStoreName)
+        const exactAcc = accessibleStores.filter((s) => (
+          normalizeInventoryMatchToken(s.key) === sToken
+          || normalizeInventoryMatchToken(s.name) === sToken
+        ))
+        if (exactAcc.length === 1) {
+          store = exactAcc[0]
+        } else {
+          const fuzzyAcc = accessibleStores.filter((s) => (
+            normalizeInventoryMatchToken(s.name).includes(sToken)
+            || normalizeInventoryMatchToken(s.key).includes(sToken)
+            || (sToken.length >= 2 && sToken.includes(normalizeInventoryMatchToken(s.name)))
+          ))
+          if (fuzzyAcc.length === 1) {
+            store = fuzzyAcc[0]
+          } else if (fuzzyAcc.length > 1) {
+            return {
+              ok: false,
+              proposalCreated: false,
+              needsClarification: true,
+              error: `门店「${rawStoreName}」匹配到多家门店，请确认具体门店`,
+              storeCandidates: fuzzyAcc.map((s) => ({ key: s.key, name: s.name })),
+            }
+          } else {
+            const matchedOther = operatingStores.find((s) => (
+              normalizeInventoryMatchToken(s.key) === sToken
+              || normalizeInventoryMatchToken(s.name) === sToken
+              || normalizeInventoryMatchToken(s.name).includes(sToken)
+            ))
+            if (matchedOther) {
+              return { ok: false, status: 403, code: 'STORE_FORBIDDEN', error: `当前账号无权操作「${matchedOther.name}」的库存报损` }
+            }
+            return {
+              ok: false,
+              proposalCreated: false,
+              needsClarification: true,
+              error: `未找到门店「${rawStoreName}」，请从以下运营中门店选择`,
+              storeCandidates: accessibleStores.map((s) => ({ key: s.key, name: s.name })),
+            }
+          }
+        }
+      }
+
+      const allBalances = await db.stockBalance.findMany({
+        where: { storeKey: store.key },
+        include: { item: true },
+      })
+      const positiveBalances = allBalances.filter((b) => b?.item && Number(b.quantity) > 0)
+      const zeroOrNegBalances = allBalances.filter((b) => b?.item && Number(b.quantity) <= 0)
+
+      const defaultReason = String(args.reason || '').trim()
+      const resolvedItems = []
+      const ambiguousItems = []
+      const unmatchedItems = []
+      const invalidItems = []
+      const seenItemIds = new Set()
+
+      for (const entry of rawItems) {
+        const queryName = String(entry?.itemName || '').trim()
+        if (!queryName) {
+          invalidItems.push({ queryName: '', reason: '货品名称不能为空' })
+          continue
+        }
+
+        const quantity = Number(entry?.quantity)
+        if (!Number.isInteger(quantity) || quantity < 1 || quantity > 999999) {
+          invalidItems.push({ queryName, reason: '报损数量必须为 1–999999 的正整数' })
+          continue
+        }
+
+        const rawReason = entry?.reason !== undefined && entry?.reason !== null && String(entry.reason).trim() !== ''
+          ? String(entry.reason)
+          : defaultReason
+        const cleanReason = rawReason.replace(/^\s*\[柚白\]\s*/g, '').trim()
+        const auditReason = formatStoreWasteAuditReason(cleanReason)
+        if (!auditReason) {
+          invalidItems.push({ queryName, code: 'WASTE_REASON_REQUIRED', reason: '报损原因不能为空，请说明损坏/过期/试吃等具体原因' })
+          continue
+        }
+
+        const qToken = normalizeInventoryMatchToken(queryName)
+        const exactHits = positiveBalances.filter((b) => normalizeInventoryMatchToken(b.item.name) === qToken)
+        let matched = null
+        if (exactHits.length === 1) {
+          matched = exactHits[0]
+        } else if (exactHits.length > 1) {
+          ambiguousItems.push({
+            queryName,
+            reason: '存在多个同名存量货品，请明确具体名称',
+            candidates: exactHits.slice(0, 8).map((b) => ({
+              itemId: b.item.id,
+              itemName: b.item.name,
+              currentQty: Number(b.quantity),
+            })),
+          })
+          continue
+        } else {
+          const fuzzyHits = positiveBalances.filter((b) => {
+            const itToken = normalizeInventoryMatchToken(b.item.name)
+            return itToken.includes(qToken) || (qToken.length >= 2 && qToken.includes(itToken))
+          })
+          if (fuzzyHits.length === 1) {
+            matched = fuzzyHits[0]
+          } else if (fuzzyHits.length > 1) {
+            ambiguousItems.push({
+              queryName,
+              reason: `匹配到 ${fuzzyHits.length} 个相近存量货品，请确认具体哪一项`,
+              candidates: fuzzyHits.slice(0, 8).map((b) => ({
+                itemId: b.item.id,
+                itemName: b.item.name,
+                currentQty: Number(b.quantity),
+              })),
+            })
+            continue
+          } else {
+            const zeroHit = zeroOrNegBalances.find((b) => {
+              const itToken = normalizeInventoryMatchToken(b.item.name)
+              return itToken === qToken || itToken.includes(qToken)
+            })
+            unmatchedItems.push({
+              queryName,
+              reason: zeroHit
+                ? `「${zeroHit.item.name}」在${store.name}当前库存为 ${Number(zeroHit.quantity)}，不可报损`
+                : `在${store.name}当前库存 > 0 的存量货品中未找到「${queryName}」（严禁自动新建货品）`,
+            })
+            continue
+          }
+        }
+
+        if (seenItemIds.has(matched.item.id)) {
+          invalidItems.push({ queryName: matched.item.name, reason: '同一报损提案内重复出现该货品，请合并数量后重试' })
+          continue
+        }
+        seenItemIds.add(matched.item.id)
+
+        const currentQty = Number(matched.quantity)
+        if (quantity > currentQty) {
+          invalidItems.push({
+            queryName: matched.item.name,
+            reason: `「${matched.item.name}」当前库存仅 ${currentQty}，无法报损 ${quantity}`,
+          })
+          continue
+        }
+
+        resolvedItems.push({
+          item: matched.item,
+          currentQty,
+          minQty: Number(matched.minQty || 0),
+          updatedAt: matched.updatedAt || null,
+          quantity,
+          cleanReason: cleanReason.slice(0, 95),
+          auditReason,
+        })
+      }
+
+      if (ambiguousItems.length > 0 || unmatchedItems.length > 0 || invalidItems.length > 0) {
+        const onlyMissingReason = ambiguousItems.length === 0
+          && unmatchedItems.length === 0
+          && invalidItems.length > 0
+          && invalidItems.every((it) => it.code === 'WASTE_REASON_REQUIRED')
+        return {
+          ok: false,
+          proposalCreated: false,
+          needsClarification: true,
+          ...(onlyMissingReason ? { code: 'WASTE_REASON_REQUIRED' } : {}),
+          storeName: store.name,
+          ambiguousItems,
+          unmatchedItems,
+          invalidItems,
+          error: onlyMissingReason
+            ? '请先补充报损原因（如损坏、过期、耗损等），报损必须留存原因且不可撤销。'
+            : '存在需确认或无法报损的货品明细，请向用户反问澄清后再重新生成报损提案卡。',
+        }
+      }
+
+      if (resolvedItems.length === 0) {
+        return { ok: false, proposalCreated: false, status: 400, error: '未解析出有效报损货品明细' }
+      }
+
+      const todayStr = getShanghaiNow().dateStr
+      const totalQuantity = resolvedItems.reduce((sum, r) => sum + r.quantity, 0)
+      const baseVersion = resolvedItems.reduce((sum, r) => sum + r.currentQty, 0)
+
+      const baseSnapshotJson = {
+        storeKey: store.key,
+        items: resolvedItems.map((r) => ({
+          itemId: r.item.id,
+          itemName: r.item.name,
+          expectedQuantity: r.currentQty,
+          expectedUpdatedAt: r.updatedAt ? new Date(r.updatedAt).toISOString() : null,
+        })),
+      }
+
+      const payloadJson = {
+        storeKey: store.key,
+        items: resolvedItems.map((r) => ({
+          itemId: r.item.id,
+          itemName: r.item.name,
+          quantity: r.quantity,
+          reason: r.cleanReason,
+          auditReason: r.auditReason,
+        })),
+      }
+
+      const previewJson = {
+        title: '门店报损确认',
+        irreversible: true,
+        itemCount: resolvedItems.length,
+        totalQuantity,
+        warnings: ['报损确认后将立即扣减门店库存且不可撤销，请逐项核对货品、扣减前后库存与报损原因。'],
+        items: resolvedItems.map((r) => ({
+          itemId: r.item.id,
+          itemName: r.item.name,
+          currentQty: r.currentQty,
+          wasteQty: r.quantity,
+          projectedQty: r.currentQty - r.quantity,
+          reason: r.cleanReason,
+          auditReason: r.auditReason,
+          lowStockAfter: r.minQty > 0 && (r.currentQty - r.quantity) <= r.minQty,
+        })),
+      }
+
+      const proposal = await actionStore.createProposal({
+        actionType: ACTION_TYPES.STORE_WASTE,
+        user,
+        storeKey: store.key,
+        storeName: store.name,
+        businessDate: todayStr,
+        baseVersion,
+        baseSnapshotJson,
+        payloadJson,
+        previewJson,
+        conversationId: context?.conversationId || null,
+        messageId: context?.messageId || null,
+      })
+
+      const card = serializeActionProposalForClient(proposal)
+      if (context && Array.isArray(context.actionProposals) && card) {
+        context.actionProposals.push(card)
+      }
+
+      return {
+        ok: true,
+        proposalCreated: true,
+        persisted: false,
+        actionId: card.id,
+        storeName: store.name,
+        date: todayStr,
+        itemCount: resolvedItems.length,
+        totalQuantity,
+        hint: '仅已生成门店报损待确认卡，尚未扣减库存。报损不可撤销，请提醒用户核对下方卡片的「当前库存 → 扣减后库存」与原因并点击「确认报损」才会扣库，严禁声称已报损或已扣库。',
       }
     },
   }

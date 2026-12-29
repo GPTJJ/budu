@@ -13,8 +13,10 @@ import {
   History,
   Image as ImageIcon,
   ImagePlus,
+  Keyboard,
   Loader2,
   MessageSquarePlus,
+  Mic,
   Pencil,
   Pin,
   Plus,
@@ -1037,9 +1039,14 @@ export default function AiAssistantDrawer({
   const [menuOpen, setMenuOpen] = useState(false)
   const [compressingImages, setCompressingImages] = useState(false)
   const [readingFiles, setReadingFiles] = useState(false)
-  const [recording, setRecording] = useState(false)
+  const [voiceQuickCountMode, setVoiceQuickCountMode] = useState(false)
+  const [voicePhase, setVoicePhase] = useState('idle') // 'idle' | 'requesting_permission' | 'recording' | 'transcribing'
   const [recordingSeconds, setRecordingSeconds] = useState(0)
-  const [transcribing, setTranscribing] = useState(false)
+  const [holdCancelIntent, setHoldCancelIntent] = useState(false)
+  const [holdHint, setHoldHint] = useState('')
+  const requestingMic = voicePhase === 'requesting_permission'
+  const recording = voicePhase === 'recording'
+  const transcribing = voicePhase === 'transcribing'
   const [briefingMode, setBriefingMode] = useState('t1')
   const [briefing, setBriefing] = useState(null)
   const [briefingLoading, setBriefingLoading] = useState(false)
@@ -1050,6 +1057,13 @@ export default function AiAssistantDrawer({
   const requestGenRef = useRef(0)
   const transcribeAbortRef = useRef(null)
   const recorderRef = useRef(null)
+  const voicePhaseRef = useRef('idle')
+  const holdSessionIdRef = useRef(0)
+  const holdPointerIdRef = useRef(null)
+  const holdStartYRef = useRef(0)
+  const holdCancelIntentRef = useRef(false)
+  const holdReleasedDuringAuthRef = useRef(false)
+  const openRef = useRef(open)
   const fileInputRef = useRef(null)
   const docInputRef = useRef(null)
   const menuWrapRef = useRef(null)
@@ -1059,7 +1073,21 @@ export default function AiAssistantDrawer({
 
   const totalPendingAttachments = pendingImages.length + pendingFiles.length
 
+  const updateVoicePhase = (next) => {
+    voicePhaseRef.current = next
+    setVoicePhase(next)
+  }
+
+  useEffect(() => {
+    openRef.current = open
+  }, [open])
+
   const cancelActiveMedia = () => {
+    holdSessionIdRef.current += 1
+    holdPointerIdRef.current = null
+    holdReleasedDuringAuthRef.current = true
+    holdCancelIntentRef.current = false
+    setHoldCancelIntent(false)
     if (recorderRef.current) {
       const active = recorderRef.current
       recorderRef.current = null
@@ -1069,10 +1097,31 @@ export default function AiAssistantDrawer({
       transcribeAbortRef.current.abort()
       transcribeAbortRef.current = null
     }
-    setRecording(false)
+    updateVoicePhase('idle')
     setRecordingSeconds(0)
-    setTranscribing(false)
   }
+
+  useEffect(() => {
+    const forceReleaseIfActive = () => {
+      const phase = voicePhaseRef.current
+      if (phase === 'requesting_permission' || phase === 'recording') {
+        cancelActiveMedia()
+      }
+    }
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        forceReleaseIfActive()
+      }
+    }
+    window.addEventListener('blur', forceReleaseIfActive)
+    window.addEventListener('pagehide', forceReleaseIfActive)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      window.removeEventListener('blur', forceReleaseIfActive)
+      window.removeEventListener('pagehide', forceReleaseIfActive)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [])
 
   const abortInFlight = () => {
     if (abortRef.current) {
@@ -1451,12 +1500,14 @@ export default function AiAssistantDrawer({
     setPendingFiles((prev) => prev.filter((file) => file.id !== id))
   }
 
-  const uploadWavAndFillInput = async (blob) => {
+  const uploadWavAndFillInput = async (blob, { autoSendQuickCount = false } = {}) => {
     const controller = new AbortController()
     transcribeAbortRef.current = controller
     const timeoutId = window.setTimeout(() => controller.abort(), TRANSCRIBE_TIMEOUT_MS)
-    setTranscribing(true)
+    updateVoicePhase('transcribing')
+    setHoldHint('')
     setError('')
+    let quickPromptToSend = ''
     try {
       const formData = new FormData()
       formData.append('file', blob, 'recording.wav')
@@ -1480,6 +1531,14 @@ export default function AiAssistantDrawer({
         setError('未识别到清晰语音，请靠近麦克风重试')
         return
       }
+      if (autoSendQuickCount) {
+        if (!openRef.current) return
+        const prefix = /盘点|现金/.test(text)
+          ? `【极速盘点】${text}`
+          : `【极速盘点】请按以下口述生成今日每日盘点待确认卡：${text}`
+        quickPromptToSend = prefix.slice(0, MAX_INPUT_CHARS)
+        return
+      }
       setInput((prev) => {
         const merged = prev.trim() ? `${prev.trim()} ${text}` : text
         return merged.slice(0, MAX_INPUT_CHARS)
@@ -1494,72 +1553,220 @@ export default function AiAssistantDrawer({
     } finally {
       window.clearTimeout(timeoutId)
       if (transcribeAbortRef.current === controller) transcribeAbortRef.current = null
-      setTranscribing(false)
+      updateVoicePhase('idle')
+    }
+    if (quickPromptToSend && openRef.current) {
+      // 避开 React state 异步刷新导致的旧 transcribing 闭包拦截；后端仍必走 propose_* 审批卡，严禁直写库存。
+      await sendMessage(quickPromptToSend, { bypassTranscribingCheck: true })
     }
   }
 
-  const stopRecordingAndTranscribe = async () => {
+  const stopRecordingAndTranscribe = async ({ autoSendQuickCount = false } = {}) => {
     const active = recorderRef.current
     if (!active) return
     recorderRef.current = null
-    setRecording(false)
+    holdPointerIdRef.current = null
+    holdCancelIntentRef.current = false
+    setHoldCancelIntent(false)
+    updateVoicePhase('idle')
     setRecordingSeconds(0)
     try {
       const result = await active.stop()
       if (!result?.blob) return
-      await uploadWavAndFillInput(result.blob)
+      await uploadWavAndFillInput(result.blob, { autoSendQuickCount })
     } catch (err) {
       setError(err?.message || '录音失败，请重试')
     }
   }
 
   const cancelRecording = () => {
+    holdSessionIdRef.current += 1
+    holdPointerIdRef.current = null
+    holdReleasedDuringAuthRef.current = true
+    holdCancelIntentRef.current = false
+    setHoldCancelIntent(false)
     const active = recorderRef.current
-    if (!active) return
     recorderRef.current = null
-    setRecording(false)
+    updateVoicePhase('idle')
     setRecordingSeconds(0)
-    void active.cancel()
+    if (active) {
+      void active.cancel()
+    }
+  }
+
+  const finishHoldRecording = async (sessionId, cancelled) => {
+    if (holdSessionIdRef.current !== sessionId) return
+    if (cancelled) {
+      cancelRecording()
+      setHoldHint('已取消本次语音')
+      return
+    }
+    await stopRecordingAndTranscribe({ autoSendQuickCount: true })
+  }
+
+  const handleHoldPointerDown = async (event) => {
+    if (event.button !== undefined && event.button !== 0) return
+    if (loading || compressingImages || readingFiles || voicePhaseRef.current !== 'idle') return
+    if (!isAudioRecordingSupported()) {
+      setError('当前浏览器不支持按住录音，请改用文字输入或轻点麦克风兼容模式')
+      return
+    }
+    event.preventDefault()
+    try {
+      event.currentTarget?.setPointerCapture?.(event.pointerId)
+    } catch {
+      /* 部分 WebView 不支持 pointer capture */
+    }
+    const sessionId = ++holdSessionIdRef.current
+    holdPointerIdRef.current = event.pointerId
+    holdStartYRef.current = event.clientY
+    holdCancelIntentRef.current = false
+    setHoldCancelIntent(false)
+    holdReleasedDuringAuthRef.current = false
+    setHoldHint('')
+    setError('')
+    updateVoicePhase('requesting_permission')
+
+    const recorder = createWavRecorder({
+      maxSeconds: MAX_RECORD_SECONDS,
+      onTick: (sec) => {
+        if (holdSessionIdRef.current === sessionId) setRecordingSeconds(sec)
+      },
+      onAutoStop: () => {
+        void finishHoldRecording(sessionId, false)
+      },
+    })
+    recorderRef.current = recorder
+
+    try {
+      const startRes = await recorder.start()
+      if (holdSessionIdRef.current !== sessionId || startRes?.aborted) {
+        if (recorderRef.current === recorder) recorderRef.current = null
+        await recorder.cancel()
+        if (holdSessionIdRef.current === sessionId) {
+          updateVoicePhase('idle')
+          setRecordingSeconds(0)
+        }
+        return
+      }
+      // iOS Safari / 微信首次弹出麦克风授权窗时会打断按住手势并触发 pointercancel/pointerup：
+      // 授权落地后立刻释放音轨并回到 idle，避免死循环或幽灵录音。
+      if (holdReleasedDuringAuthRef.current) {
+        if (recorderRef.current === recorder) recorderRef.current = null
+        await recorder.cancel()
+        updateVoicePhase('idle')
+        setRecordingSeconds(0)
+        setHoldHint('麦克风已就绪，请再次按住说话')
+        return
+      }
+      updateVoicePhase('recording')
+      setRecordingSeconds(0)
+    } catch (err) {
+      if (recorderRef.current === recorder) recorderRef.current = null
+      if (holdSessionIdRef.current === sessionId) {
+        holdPointerIdRef.current = null
+        updateVoicePhase('idle')
+        setRecordingSeconds(0)
+        setError(err?.message || '无法开启麦克风，请重试或改用轻点录音')
+      }
+    }
+  }
+
+  const handleHoldPointerMove = (event) => {
+    if (voicePhaseRef.current !== 'recording') return
+    if (holdPointerIdRef.current !== null && holdPointerIdRef.current !== event.pointerId) return
+    const shouldCancel = (holdStartYRef.current - event.clientY) >= 56
+    if (shouldCancel !== holdCancelIntentRef.current) {
+      holdCancelIntentRef.current = shouldCancel
+      setHoldCancelIntent(shouldCancel)
+    }
+  }
+
+  const handleHoldPointerUp = (event) => {
+    if (holdPointerIdRef.current !== null && holdPointerIdRef.current !== event.pointerId) return
+    holdPointerIdRef.current = null
+    if (voicePhaseRef.current === 'requesting_permission') {
+      holdReleasedDuringAuthRef.current = true
+      return
+    }
+    if (voicePhaseRef.current === 'recording') {
+      void finishHoldRecording(holdSessionIdRef.current, holdCancelIntentRef.current)
+    }
+  }
+
+  const handleHoldPointerCancel = (event) => {
+    if (holdPointerIdRef.current !== null && holdPointerIdRef.current !== event.pointerId) return
+    holdPointerIdRef.current = null
+    if (voicePhaseRef.current === 'requesting_permission') {
+      // 首次权限弹窗触发的 pointercancel 仅标记松开，不重入、不弹报错死循环。
+      holdReleasedDuringAuthRef.current = true
+      return
+    }
+    if (voicePhaseRef.current === 'recording') {
+      cancelRecording()
+      setHoldHint('录音已中断，请重试')
+    }
   }
 
   const handleMicClick = async () => {
-    if (loading || transcribing) return
-    if (recording) {
-      await stopRecordingAndTranscribe()
+    if (loading || voicePhaseRef.current === 'transcribing' || voicePhaseRef.current === 'requesting_permission') return
+    if (voicePhaseRef.current === 'recording') {
+      await stopRecordingAndTranscribe({ autoSendQuickCount: false })
       return
     }
     if (!isAudioRecordingSupported()) {
       setError('当前浏览器不支持录音，请改用文字输入')
       return
     }
+    const sessionId = ++holdSessionIdRef.current
+    holdPointerIdRef.current = null
+    holdReleasedDuringAuthRef.current = false
+    setHoldHint('')
     setError('')
+    updateVoicePhase('requesting_permission')
     const recorder = createWavRecorder({
       maxSeconds: MAX_RECORD_SECONDS,
-      onTick: (sec) => setRecordingSeconds(sec),
+      onTick: (sec) => {
+        if (holdSessionIdRef.current === sessionId) setRecordingSeconds(sec)
+      },
       onAutoStop: () => {
-        void stopRecordingAndTranscribe()
+        if (holdSessionIdRef.current === sessionId) {
+          void stopRecordingAndTranscribe({ autoSendQuickCount: false })
+        }
       },
     })
     recorderRef.current = recorder
     try {
-      await recorder.start()
-      setRecording(true)
+      const startRes = await recorder.start()
+      if (holdSessionIdRef.current !== sessionId || startRes?.aborted) {
+        if (recorderRef.current === recorder) recorderRef.current = null
+        await recorder.cancel()
+        if (holdSessionIdRef.current === sessionId) {
+          updateVoicePhase('idle')
+          setRecordingSeconds(0)
+        }
+        return
+      }
+      updateVoicePhase('recording')
       setRecordingSeconds(0)
     } catch (err) {
-      recorderRef.current = null
-      setRecording(false)
-      setRecordingSeconds(0)
-      setError(err?.message || '无法开启麦克风，请重试')
+      if (recorderRef.current === recorder) recorderRef.current = null
+      if (holdSessionIdRef.current === sessionId) {
+        updateVoicePhase('idle')
+        setRecordingSeconds(0)
+        setError(err?.message || '无法开启麦克风，请重试')
+      }
     }
   }
 
-  const sendMessage = async (rawText) => {
+  const sendMessage = async (rawText, { bypassTranscribingCheck = false } = {}) => {
     const isQuickPrompt = typeof rawText === 'string'
     const rawImages = isQuickPrompt ? [] : pendingImages
     const rawFiles = isQuickPrompt ? [] : pendingFiles
     const trimmed = String(rawText ?? input).trim()
-    if ((!trimmed && rawImages.length === 0 && rawFiles.length === 0) || loading || transcribing || compressingImages || readingFiles) return
-    if (recording) return
+    const voiceBusy = bypassTranscribingCheck ? false : (transcribing || requestingMic)
+    if ((!trimmed && rawImages.length === 0 && rawFiles.length === 0) || loading || voiceBusy || compressingImages || readingFiles) return
+    if (!bypassTranscribingCheck && recording) return
     if (trimmed.length > MAX_INPUT_CHARS) {
       setError(`单条提问不能超过 ${MAX_INPUT_CHARS} 字`)
       return
@@ -2434,10 +2641,15 @@ export default function AiAssistantDrawer({
             </div>
           )}
 
-          {(recording || transcribing) && (
+          {(requestingMic || recording || transcribing) && !voiceQuickCountMode && (
             <div className="mb-2 flex items-center justify-between gap-2 rounded-2xl border border-budu-200/80 bg-budu-50/70 px-3 py-1.5 text-xs text-budu-800">
               <div className="flex min-w-0 items-center gap-2">
-                {recording ? (
+                {requestingMic ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-budu-600" />
+                    <span className="truncate font-medium">正在请求麦克风权限…</span>
+                  </>
+                ) : recording ? (
                   <>
                     <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-rose-500" />
                     <span className="truncate font-medium tabular-nums">
@@ -2473,13 +2685,143 @@ export default function AiAssistantDrawer({
           )}
 
           <div
+            data-testid="ai-voice-mode-bar"
+            className="mb-1.5 flex items-center justify-between gap-2 px-1"
+          >
+            <button
+              type="button"
+              data-testid="ai-quick-count-toggle"
+              disabled={loading || requestingMic || recording || transcribing}
+              onClick={() => {
+                setVoiceQuickCountMode((prev) => !prev)
+                setHoldHint('')
+                setError('')
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-50 ${
+                voiceQuickCountMode
+                  ? 'border-budu-300 bg-budu-50 text-budu-700'
+                  : 'border-slate-200/90 bg-white text-ink-secondary hover:bg-slate-50 hover:text-ink'
+              }`}
+              title="切换按住说话极速盘点模式（松手直发生成确认卡，需人工确认后才会入库）"
+            >
+              <Mic className="h-3 w-3" />
+              <span>{voiceQuickCountMode ? '极速盘点 · 松手发确认卡' : '极速盘点'}</span>
+            </button>
+            {holdHint && (
+              <span className="truncate text-[10.5px] font-medium text-ink-tertiary">{holdHint}</span>
+            )}
+          </div>
+
+          {voiceQuickCountMode ? (
+            <div
+              data-testid="ai-input-capsule"
+              className="relative flex items-center gap-1.5 rounded-[24px] border border-slate-200/90 bg-white px-2 py-1.5 shadow-[0_2px_10px_rgba(15,23,42,0.06)]"
+            >
+              <button
+                type="button"
+                disabled={loading || requestingMic || recording || transcribing}
+                onClick={() => {
+                  setVoiceQuickCountMode(false)
+                  setHoldHint('')
+                }}
+                className="grid h-10 w-10 shrink-0 place-items-center rounded-full text-ink-secondary transition hover:bg-slate-100 hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+                aria-label="切回文字对话"
+                title="切回文字对话"
+              >
+                <Keyboard className="h-5 w-5" />
+              </button>
+
+              <button
+                type="button"
+                data-testid="ai-hold-to-talk-btn"
+                disabled={loading || transcribing || compressingImages || readingFiles}
+                onContextMenu={(event) => event.preventDefault()}
+                onPointerDown={(event) => void handleHoldPointerDown(event)}
+                onPointerMove={handleHoldPointerMove}
+                onPointerUp={handleHoldPointerUp}
+                onPointerCancel={handleHoldPointerCancel}
+                style={{
+                  touchAction: 'none',
+                  userSelect: 'none',
+                  WebkitUserSelect: 'none',
+                  WebkitTouchCallout: 'none',
+                }}
+                className={`flex h-10 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-full border text-[13px] font-semibold transition select-none disabled:cursor-not-allowed disabled:opacity-50 ${
+                  requestingMic
+                    ? 'border-amber-200 bg-amber-50 text-amber-800'
+                    : recording && holdCancelIntent
+                      ? 'border-rose-300 bg-rose-500 text-white'
+                      : recording
+                        ? 'border-budu-300 bg-budu-500 text-white shadow-inner'
+                        : transcribing
+                          ? 'border-budu-200 bg-budu-50 text-budu-700'
+                          : 'border-slate-200 bg-slate-50 text-ink active:bg-slate-100'
+                }`}
+              >
+                {requestingMic ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                    <span className="truncate">正在请求麦克风权限…</span>
+                  </>
+                ) : recording && holdCancelIntent ? (
+                  <span className="truncate">松开手指，取消发送</span>
+                ) : recording ? (
+                  <>
+                    <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-white" />
+                    <span className="truncate tabular-nums">
+                      松开发送，上滑取消 · {formatRecordTimer(recordingSeconds)}
+                    </span>
+                  </>
+                ) : transcribing ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                    <span className="truncate">转写中并生成确认卡…</span>
+                  </>
+                ) : (
+                  <>
+                    <Mic className="h-4 w-4 shrink-0" />
+                    <span className="truncate">按住说话，松手直发盘点</span>
+                  </>
+                )}
+              </button>
+
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  disabled={loading || requestingMic || transcribing || compressingImages || readingFiles}
+                  onClick={() => void handleMicClick()}
+                  className={`grid h-10 w-10 place-items-center rounded-full transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                    recording
+                      ? 'bg-rose-50 text-rose-600 hover:bg-rose-100'
+                      : 'text-ink-secondary hover:bg-slate-100 hover:text-ink'
+                  }`}
+                  aria-label={recording ? '停止录音并回填文字' : '轻点录音回填文字'}
+                  title={recording ? '停止录音并回填文字' : '轻点录音回填文字（兼容兜底）'}
+                >
+                  {recording ? <Square className="h-3.5 w-3.5 fill-current" /> : <AudioLines className="h-5 w-5" />}
+                </button>
+                {loading && (
+                  <button
+                    type="button"
+                    onClick={abortInFlight}
+                    className="grid h-10 w-10 place-items-center rounded-full bg-rose-50 text-rose-600 transition hover:bg-rose-100"
+                    aria-label="停止生成"
+                    title="停止"
+                  >
+                    <Square className="h-3.5 w-3.5 fill-current" />
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+          <div
             data-testid="ai-input-capsule"
             className="relative flex items-end gap-1 rounded-[24px] border border-slate-200/90 bg-white px-2 py-1.5 shadow-[0_2px_10px_rgba(15,23,42,0.06)] transition focus-within:border-slate-300 focus-within:shadow-[0_4px_14px_rgba(15,23,42,0.09)]"
           >
             <div ref={menuWrapRef} className="relative shrink-0">
               <button
                 type="button"
-                disabled={loading || recording || transcribing || compressingImages || readingFiles}
+                disabled={loading || requestingMic || recording || transcribing || compressingImages || readingFiles}
                 onClick={() => setMenuOpen((prev) => !prev)}
                 className={`grid h-10 w-10 place-items-center rounded-full text-ink-secondary transition hover:bg-slate-100 hover:text-ink disabled:cursor-not-allowed disabled:opacity-40 ${
                   menuOpen ? 'bg-slate-100 text-ink' : ''
@@ -2546,7 +2888,7 @@ export default function AiAssistantDrawer({
             <div className="flex shrink-0 items-center gap-1">
               <button
                 type="button"
-                disabled={loading || transcribing || compressingImages || readingFiles}
+                disabled={loading || requestingMic || transcribing || compressingImages || readingFiles}
                 onClick={() => void handleMicClick()}
                 className={`grid h-10 w-10 place-items-center rounded-full transition disabled:cursor-not-allowed disabled:opacity-40 ${
                   recording
@@ -2571,10 +2913,10 @@ export default function AiAssistantDrawer({
               ) : (
                 <button
                   type="button"
-                  disabled={(!input.trim() && totalPendingAttachments === 0) || recording || transcribing || compressingImages || readingFiles}
+                  disabled={(!input.trim() && totalPendingAttachments === 0) || requestingMic || recording || transcribing || compressingImages || readingFiles}
                   onClick={() => void sendMessage()}
                   className={`grid h-10 w-10 place-items-center rounded-full transition disabled:cursor-not-allowed ${
-                    (input.trim() || totalPendingAttachments > 0) && !recording && !transcribing && !compressingImages && !readingFiles
+                    (input.trim() || totalPendingAttachments > 0) && !requestingMic && !recording && !transcribing && !compressingImages && !readingFiles
                       ? 'bg-[#EA0029] text-white shadow-sm hover:opacity-90'
                       : 'bg-slate-100 text-ink-tertiary opacity-70'
                   }`}
@@ -2586,6 +2928,7 @@ export default function AiAssistantDrawer({
               )}
             </div>
           </div>
+          )}
         </OverlayFooter>
         )}
         </section>

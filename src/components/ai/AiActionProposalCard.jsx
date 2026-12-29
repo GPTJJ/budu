@@ -8,6 +8,7 @@ import {
   ClipboardCheck,
   Clock,
   Loader2,
+  Trash2,
   XCircle,
 } from 'lucide-react'
 import { api } from '../../utils/api'
@@ -49,6 +50,7 @@ export default function AiActionProposalCard({ proposal, onStatusChange }) {
   const preview = proposal?.preview || {}
   const isCash = proposal?.actionType === 'daily_cash_count'
   const isInventory = proposal?.actionType === 'daily_inventory_count'
+  const isWaste = proposal?.actionType === 'store_waste'
   const status = String(proposal?.status || 'PENDING').toUpperCase()
 
   const [nowMs, setNowMs] = useState(() => Date.now())
@@ -94,6 +96,8 @@ export default function AiActionProposalCard({ proposal, onStatusChange }) {
 
   const inventoryItems = Array.isArray(preview.items) ? preview.items : []
   const visibleInventoryItems = expandedItems ? inventoryItems : inventoryItems.slice(0, 6)
+  const wasteItems = isWaste && Array.isArray(preview.items) ? preview.items : []
+  const visibleWasteItems = expandedItems ? wasteItems : wasteItems.slice(0, 6)
   const cashDenominations = Array.isArray(preview.denominations) ? preview.denominations : []
   const warnings = Array.isArray(preview.warnings) ? preview.warnings : []
 
@@ -185,7 +189,7 @@ export default function AiActionProposalCard({ proposal, onStatusChange }) {
   const statusBadge = (() => {
     if (effectiveStatus === 'CONFIRMED') {
       return {
-        label: '已录入',
+        label: isWaste ? '已报损' : '已录入',
         cls: 'border-emerald-200 bg-emerald-50 text-emerald-700',
       }
     }
@@ -215,8 +219,8 @@ export default function AiActionProposalCard({ proposal, onStatusChange }) {
     }
     if (effectiveStatus === 'EXECUTING') {
       return {
-        label: '录入中…',
-        cls: 'border-budu-200 bg-budu-50 text-budu-700',
+        label: isWaste ? '报损中…' : '录入中…',
+        cls: isWaste ? 'border-rose-200 bg-rose-50 text-rose-700' : 'border-budu-200 bg-budu-50 text-budu-700',
       }
     }
     const cd = formatCountdown(proposal?.expiresAt, nowMs)
@@ -229,6 +233,9 @@ export default function AiActionProposalCard({ proposal, onStatusChange }) {
   const confirmResult = proposal?.result || null
   const resultActionLabel = (() => {
     if (!confirmResult) return ''
+    if (confirmResult.action === 'store_waste') {
+      return confirmResult.totalQuantity ? `已报损扣减（共 ${confirmResult.totalQuantity} 件）` : '已报损并扣减库存'
+    }
     if (confirmResult.mode === 'draft') return '已存草稿'
     if (confirmResult.action === 'same_day_edit') return '已执行当日修改'
     if (confirmResult.action === 'admin_revise') {
@@ -244,7 +251,7 @@ export default function AiActionProposalCard({ proposal, onStatusChange }) {
   const cardBorderCls = effectiveStatus === 'CONFIRMED'
     ? 'border-emerald-200/90 bg-emerald-50/95'
     : effectiveStatus === 'PENDING'
-      ? 'border-budu-200/90 bg-white'
+      ? (isWaste ? 'border-rose-200/90 bg-white' : 'border-budu-200/90 bg-white')
       : 'border-slate-200/90 bg-slate-50/95'
 
   return (
@@ -259,14 +266,18 @@ export default function AiActionProposalCard({ proposal, onStatusChange }) {
         <div className="flex min-w-0 items-start gap-2">
           <span
             className={`mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-lg ${
-              isCash ? 'bg-amber-50 text-amber-700' : 'bg-budu-50 text-budu-600'
+              isWaste
+                ? 'bg-rose-50 text-rose-600'
+                : isCash
+                  ? 'bg-amber-50 text-amber-700'
+                  : 'bg-budu-50 text-budu-600'
             }`}
           >
-            {isCash ? <Banknote className="h-4 w-4" /> : <ClipboardCheck className="h-4 w-4" />}
+            {isWaste ? <Trash2 className="h-4 w-4" /> : isCash ? <Banknote className="h-4 w-4" /> : <ClipboardCheck className="h-4 w-4" />}
           </span>
           <div className="min-w-0">
             <p className="text-[12.5px] font-bold leading-snug text-ink">
-              {preview.title || (isCash ? '现金盘点录入' : '每日盘点录入')}
+              {preview.title || (isWaste ? '门店报损确认' : isCash ? '现金盘点录入' : '每日盘点录入')}
             </p>
             <p className="mt-0.5 break-words text-[10.5px] leading-snug text-ink-tertiary">
               {proposal?.storeName || proposal?.storeKey} · {proposal?.businessDate}
@@ -322,7 +333,18 @@ export default function AiActionProposalCard({ proposal, onStatusChange }) {
       )}
 
       {/* 警示提示区 */}
-      {warnings.length > 0 && isPending && (
+      {isWaste && isPending && (
+        <div
+          data-testid="proposal-waste-irreversible-warning"
+          className="mt-2.5 flex items-start gap-1.5 rounded-xl border border-rose-200 bg-rose-50/90 px-2.5 py-2 text-[11px] font-medium leading-snug text-rose-800"
+        >
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600" />
+          <span className="min-w-0 break-words">
+            {warnings[0] || '报损不可撤销：确认后将立即扣减门店库存并写入库存台账与报损记录，请核对明细与原因。'}
+          </span>
+        </div>
+      )}
+      {!isWaste && warnings.length > 0 && isPending && (
         <div className="mt-2.5 space-y-1 rounded-xl border border-amber-200/80 bg-amber-50/75 px-2.5 py-2 text-[11px] leading-snug text-amber-900">
           {warnings.map((w, idx) => (
             <p key={idx} className="flex items-start gap-1.5">
@@ -330,6 +352,63 @@ export default function AiActionProposalCard({ proposal, onStatusChange }) {
               <span className="min-w-0 break-words">{w}</span>
             </p>
           ))}
+        </div>
+      )}
+
+      {/* 门店报损明细 */}
+      {isWaste && wasteItems.length > 0 && (
+        <div className="mt-2.5 overflow-hidden rounded-xl border border-rose-200/70 bg-rose-50/30">
+          <div className="flex items-center justify-between border-b border-rose-200/60 bg-white/85 px-2.5 py-1.5 text-[10.5px] font-semibold text-ink-tertiary">
+            <span>本次报损 {preview.itemCount || wasteItems.length} 项</span>
+            <span className="tabular-nums text-rose-700">
+              合计扣减 -{preview.totalQuantity || wasteItems.reduce((s, it) => s + Number(it.wasteQty || 0), 0)} 件
+            </span>
+          </div>
+          <div className="divide-y divide-rose-100/80">
+            {visibleWasteItems.map((it) => (
+              <div key={it.itemId || it.itemName} className="flex items-center justify-between gap-2 px-2.5 py-2 text-[11.5px]">
+                <div className="min-w-0 flex-1">
+                  <p className="truncate font-semibold text-ink">{it.itemName}</p>
+                  <p className="mt-0.5 break-words text-[10.5px] text-ink-secondary">
+                    原因：{it.reason}
+                    <span className="ml-1 rounded bg-slate-100 px-1 py-0.5 text-[9.5px] font-medium text-ink-tertiary">[柚白]</span>
+                  </p>
+                </div>
+                <div className="flex shrink-0 flex-col items-end gap-0.5 tabular-nums">
+                  <div className="flex items-center gap-1">
+                    <span className="text-[11px] text-ink-tertiary">{it.currentQty}</span>
+                    <span className="text-[10px] text-slate-400">→</span>
+                    <span className="font-bold text-rose-700">{it.projectedQty}</span>
+                    <span className="rounded bg-rose-100 px-1 py-0.5 text-[10px] font-bold text-rose-700">
+                      -{it.wasteQty}
+                    </span>
+                  </div>
+                  {it.lowStockAfter && (
+                    <span className="rounded bg-amber-100 px-1 py-0.5 text-[9.5px] font-semibold text-amber-800">
+                      将触发低库存
+                    </span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+          {wasteItems.length > 6 && (
+            <button
+              type="button"
+              onClick={() => setExpandedItems((prev) => !prev)}
+              className="flex w-full items-center justify-center gap-1 border-t border-rose-200/60 bg-white/85 py-1.5 text-[11px] font-medium text-ink-secondary hover:text-ink"
+            >
+              {expandedItems ? (
+                <>
+                  收起明细 <ChevronUp className="h-3.5 w-3.5" />
+                </>
+              ) : (
+                <>
+                  展开其余 {wasteItems.length - 6} 项 <ChevronDown className="h-3.5 w-3.5" />
+                </>
+              )}
+            </button>
+          )}
         </div>
       )}
 
@@ -568,15 +647,19 @@ export default function AiActionProposalCard({ proposal, onStatusChange }) {
             disabled={Boolean(busy)}
             data-testid="proposal-confirm-btn"
             onClick={() => void handleConfirm()}
-            className="inline-flex min-h-[38px] flex-[1.7] items-center justify-center gap-1.5 rounded-xl bg-budu-500 px-3 text-[12px] font-bold text-white shadow-sm transition hover:bg-budu-600 active:scale-[0.99] disabled:opacity-55"
+            className={`inline-flex min-h-[38px] flex-[1.7] items-center justify-center gap-1.5 rounded-xl px-3 text-[12px] font-bold text-white shadow-sm transition active:scale-[0.99] disabled:opacity-55 ${
+              isWaste
+                ? 'bg-rose-600 hover:bg-rose-700'
+                : 'bg-budu-500 hover:bg-budu-600'
+            }`}
           >
             {busy === 'confirm' ? (
               <>
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                录入中…
+                {isWaste ? '报损中…' : '录入中…'}
               </>
             ) : (
-              '确认录入'
+              isWaste ? '确认报损' : '确认录入'
             )}
           </button>
         </div>

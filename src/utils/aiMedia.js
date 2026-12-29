@@ -144,12 +144,23 @@ export function createWavRecorder({ maxSeconds = DEFAULT_MAX_SECONDS, onTick, on
   }
 
   const start = async () => {
+    if (stopped) return { aborted: true }
     if (!isAudioRecordingSupported()) {
       throw new Error('当前浏览器不支持录音，请改用文字输入')
     }
     const AudioCtx = window.AudioContext || window.webkitAudioContext
+    // 同步手势内预先创建并唤醒 AudioContext，避免 iOS Safari 经过异步授权弹窗后丢失手势上下文。
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
+      audioCtx = new AudioCtx()
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {})
+      }
+    } catch {
+      audioCtx = null
+    }
+    let acquiredStream = null
+    try {
+      acquiredStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
           echoCancellation: true,
@@ -157,6 +168,7 @@ export function createWavRecorder({ maxSeconds = DEFAULT_MAX_SECONDS, onTick, on
         },
       })
     } catch (err) {
+      await release()
       if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
         throw new Error('未获得麦克风权限，请在系统设置中允许访问麦克风')
       }
@@ -166,13 +178,33 @@ export function createWavRecorder({ maxSeconds = DEFAULT_MAX_SECONDS, onTick, on
       throw new Error('无法启动麦克风，请重试')
     }
 
-    audioCtx = new AudioCtx()
+    // 若等待授权期间外部已取消（如 iOS 首次授权弹窗引发 pointercancel / 关抽屉 / 切后台），立刻停止音轨防红点泄露。
+    if (stopped) {
+      acquiredStream.getTracks().forEach((track) => {
+        try {
+          track.stop()
+        } catch {
+          /* 忽略 */
+        }
+      })
+      await release()
+      return { aborted: true }
+    }
+
+    stream = acquiredStream
+    if (!audioCtx || audioCtx.state === 'closed') {
+      audioCtx = new AudioCtx()
+    }
     if (audioCtx.state === 'suspended') {
       try {
         await audioCtx.resume()
       } catch {
         /* 忽略 */
       }
+    }
+    if (stopped) {
+      await release()
+      return { aborted: true }
     }
     inputSampleRate = audioCtx.sampleRate || TARGET_SAMPLE_RATE
     sourceNode = audioCtx.createMediaStreamSource(stream)
@@ -182,7 +214,6 @@ export function createWavRecorder({ maxSeconds = DEFAULT_MAX_SECONDS, onTick, on
 
     chunks = []
     totalSamples = 0
-    stopped = false
     startedAt = Date.now()
 
     processorNode.onaudioprocess = (event) => {
@@ -205,6 +236,7 @@ export function createWavRecorder({ maxSeconds = DEFAULT_MAX_SECONDS, onTick, on
     autoStopTimer = window.setTimeout(() => {
       if (!stopped) onAutoStop?.()
     }, maxSeconds * 1000)
+    return { aborted: false }
   }
 
   const stop = async () => {

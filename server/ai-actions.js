@@ -7,7 +7,9 @@
 import { Router } from 'express'
 import crypto from 'node:crypto'
 import { prisma, dbReady } from './pg.js'
-import { canUseAiAssistant, hasModuleAccess, MODULE_KEYS } from '../shared/accountPermissions.js'
+import { canUseAiAssistant, hasModuleAccess, isSuperUser, MODULE_KEYS } from '../shared/accountPermissions.js'
+import { assertOperatingStore as defaultAssertOperatingStore } from './store-operation-policy.js'
+import { maybeAlertLowStock as defaultMaybeAlertLowStock } from './v2.js'
 import {
   assertDailyInventoryStoreAccess,
   commitDailyCashClosing,
@@ -23,11 +25,36 @@ import {
 export const ACTION_TYPES = Object.freeze({
   DAILY_INVENTORY_COUNT: 'daily_inventory_count',
   DAILY_CASH_COUNT: 'daily_cash_count',
+  STORE_WASTE: 'store_waste',
 })
 
 export const DEFAULT_PROPOSAL_TTL_MS = 15 * 60 * 1000
 export const EXECUTING_STALE_MS = 60 * 1000
 export const YOUBAI_AUDIT_PREFIX = '[柚白] '
+
+export function hasStoreWasteModuleAccess(user) {
+  if (!user || user.status === 'disabled' || user.role === 'public') return false
+  return hasModuleAccess(user, MODULE_KEYS.INVENTORY_TRANSFER) || hasModuleAccess(user, MODULE_KEYS.INVENTORY_PURCHASE)
+}
+
+export function isStoreWasteManager(user) {
+  return Boolean(user && user.status !== 'disabled' && (isSuperUser(user) || user.role === 'manager'))
+}
+
+export function canStoreWasteAccessStore(user, storeKey) {
+  const cleanKey = String(storeKey || '').trim()
+  if (!cleanKey || !user || user.status === 'disabled' || user.role === 'public') return false
+  if (isSuperUser(user)) return true
+  return Array.isArray(user.storeKeys) && user.storeKeys.includes(cleanKey)
+}
+
+export function formatStoreWasteAuditReason(rawReason) {
+  const clean = String(rawReason ?? '')
+    .replace(/^\s*\[柚白\]\s*/g, '')
+    .trim()
+  if (!clean) return ''
+  return `${YOUBAI_AUDIT_PREFIX}${clean}`.slice(0, 100)
+}
 
 export const RECOVERABLE_CONFIRM_ERROR_CODES = Object.freeze(new Set([
   'EARLY_CONFIRM_REQUIRED',
@@ -397,6 +424,8 @@ export function createDefaultActionExecutors({
   db = prisma,
   getShanghaiNow = defaultGetShanghaiNow,
   ensureTemplates = undefined,
+  assertOperatingStore = defaultAssertOperatingStore,
+  nowMs = () => Date.now(),
 } = {}) {
   return {
     async [ACTION_TYPES.DAILY_INVENTORY_COUNT]({ tx, user, proposal, confirmInput }) {
@@ -613,6 +642,151 @@ export function createDefaultActionExecutors({
         source: 'youbai',
       }
     },
+
+    async [ACTION_TYPES.STORE_WASTE]({ tx, user, proposal }) {
+      if (!hasStoreWasteModuleAccess(user)) {
+        throw makeHttpError('当前账号无门店库存/报损模块权限', 403, 'MODULE_FORBIDDEN')
+      }
+      if (!isStoreWasteManager(user)) {
+        throw makeHttpError('仅店长/管理员/开发者可执行门店报损', 403, 'MANAGER_REQUIRED')
+      }
+      const storeKey = String(proposal.storeKey || '').trim()
+      if (!canStoreWasteAccessStore(user, storeKey)) {
+        throw makeHttpError('当前账号无权操作该门店库存', 403, 'STORE_FORBIDDEN')
+      }
+      const payload = proposal.payloadJson || {}
+      if (payload.storeKey && payload.storeKey !== storeKey) {
+        throw makeHttpError('提案门店信息异常', 400, 'INVALID_PROPOSAL_PAYLOAD')
+      }
+      const items = Array.isArray(payload.items) ? payload.items : []
+      if (items.length === 0 || items.length > 50) {
+        throw makeHttpError('报损货品明细无效', 400, 'INVALID_PROPOSAL_PAYLOAD')
+      }
+
+      const snapItems = Array.isArray(proposal.baseSnapshotJson?.items) ? proposal.baseSnapshotJson.items : []
+      const snapMap = new Map(snapItems.map((s) => [String(s.itemId || '').trim(), s]))
+      for (const it of items) {
+        const itemId = String(it?.itemId || '').trim()
+        const snap = snapMap.get(itemId)
+        if (!itemId || !snap || !Number.isInteger(Number(snap.expectedQuantity))) {
+          throw makeHttpError('报损提案缺少库存快照，请重新生成报损提案', 409, 'CONFLICT_STALE_DATA')
+        }
+      }
+
+      await assertOperatingStore(tx, storeKey, { lock: true })
+
+      const sortedItems = [...items].sort((a, b) => String(a.itemId).localeCompare(String(b.itemId)))
+      const seenIds = new Set()
+      const operator = String(user?.username || user?.id || '')
+      const now = new Date(nowMs())
+      const records = []
+      let totalQuantity = 0
+
+      for (const it of sortedItems) {
+        const itemId = String(it.itemId || '').trim()
+        if (seenIds.has(itemId)) {
+          throw makeHttpError('报损提案存在重复货品', 400, 'INVALID_PROPOSAL_PAYLOAD')
+        }
+        seenIds.add(itemId)
+
+        const quantity = Number(it.quantity)
+        if (!Number.isInteger(quantity) || quantity < 1 || quantity > 999999) {
+          throw makeHttpError('报损数量应为正整数', 400, 'INVALID_WASTE_QUANTITY')
+        }
+        const auditReason = formatStoreWasteAuditReason(it.reason)
+        if (!auditReason) {
+          throw makeHttpError('报损原因不能为空', 400, 'WASTE_REASON_REQUIRED')
+        }
+
+        const snap = snapMap.get(itemId)
+        const expectedQuantity = Number(snap.expectedQuantity)
+        const expectedUpdatedAtIso = snap.expectedUpdatedAt ? toIso(snap.expectedUpdatedAt) : null
+        const itemName = String(it.itemName || snap.itemName || itemId)
+
+        const bal = await tx.stockBalance.findUnique({ where: { storeKey_itemId: { storeKey, itemId } } })
+        const currentQty = bal ? Number(bal.quantity) : null
+        const currentUpdatedAtIso = bal?.updatedAt ? toIso(bal.updatedAt) : null
+        if (
+          !bal
+          || currentQty !== expectedQuantity
+          || (expectedUpdatedAtIso && currentUpdatedAtIso !== expectedUpdatedAtIso)
+        ) {
+          throw makeHttpError(
+            `「${itemName}」库存已发生变化（提案时 ${expectedQuantity}，当前 ${bal ? bal.quantity : 0}），已拦截防误扣，请重新向柚白发起报损提案`,
+            409,
+            'CONFLICT_STALE_DATA',
+          )
+        }
+        if (currentQty < quantity) {
+          throw makeHttpError(`「${itemName}」当前库存不足（${currentQty}），无法报损 ${quantity}`, 409, 'CONFLICT_STALE_DATA')
+        }
+
+        const newQuantity = currentQty - quantity
+        const casWhere = {
+          storeKey,
+          itemId,
+          quantity: expectedQuantity,
+          ...(expectedUpdatedAtIso ? { updatedAt: new Date(expectedUpdatedAtIso) } : {}),
+        }
+        const updated = await tx.stockBalance.updateMany({
+          where: casWhere,
+          data: { quantity: newQuantity, updatedAt: now },
+        })
+        if (updated.count !== 1) {
+          throw makeHttpError(
+            `「${itemName}」库存正被其他操作更新，已拦截防误扣，请重新向柚白发起报损提案`,
+            409,
+            'CONFLICT_STALE_DATA',
+          )
+        }
+
+        const wrId = `wr-${crypto.randomUUID().slice(0, 12)}`
+        const slId = `sl-${crypto.randomUUID().slice(0, 12)}`
+        await tx.wasteRecord.create({
+          data: {
+            id: wrId,
+            storeKey,
+            itemId,
+            quantity,
+            reason: auditReason,
+            operator,
+          },
+        })
+        await tx.stockLedger.create({
+          data: {
+            id: slId,
+            storeKey,
+            itemId,
+            change: -quantity,
+            balance: newQuantity,
+            type: 'waste',
+            refId: wrId,
+            operator,
+          },
+        })
+
+        totalQuantity += quantity
+        records.push({
+          id: wrId,
+          itemId,
+          itemName,
+          oldQuantity: currentQty,
+          quantity,
+          newQuantity,
+          reason: auditReason,
+        })
+      }
+
+      return {
+        action: 'store_waste',
+        storeKey,
+        storeName: proposal.storeName || storeKey,
+        itemCount: records.length,
+        totalQuantity,
+        records,
+        source: 'youbai',
+      }
+    },
   }
 }
 
@@ -620,6 +794,7 @@ export function createAiActionsRouter({
   getConfig,
   actionStore,
   executors,
+  alertLowStock = defaultMaybeAlertLowStock,
   emitAudit = () => {},
   nowMs = () => Date.now(),
 } = {}) {
@@ -753,6 +928,13 @@ export function createAiActionsRouter({
         status: 'confirmed',
         startedAt,
       })
+
+      // 事务已成功提交，低库存告警异步执行且失败不得影响或回滚报损结果。
+      if (claimedProposal.actionType === ACTION_TYPES.STORE_WASTE && typeof alertLowStock === 'function') {
+        Promise.resolve()
+          .then(() => alertLowStock(claimedProposal.storeKey))
+          .catch(() => {})
+      }
 
       return res.json({
         ok: true,
