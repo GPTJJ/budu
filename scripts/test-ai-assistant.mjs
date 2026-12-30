@@ -5,7 +5,7 @@ import express from 'express'
 import http from 'node:http'
 import { canUseAiAssistant, canUseAiPayrollTool } from '../shared/accountPermissions.js'
 import { createAiToolRegistry, loadStoreDisplayNameMap, resolveStoreDisplayName } from '../server/ai-tools.js'
-import { createAiAssistantRouter, sanitizeChatImages, sanitizeChatMessages, stripLeakedDsmlTags } from '../server/ai-assistant.js'
+import { createAiAssistantRouter, filterArchiveCardsByUserIntent, sanitizeChatImages, sanitizeChatMessages, stripLeakedDsmlTags } from '../server/ai-assistant.js'
 import { sanitizeAndParseChatFiles } from '../server/ai-file-parser.js'
 import { createAiExportStore } from '../server/ai-export.js'
 import * as XLSX from 'xlsx'
@@ -4489,4 +4489,144 @@ test('批次 2 返修 P1：callDeepSeekStream 非 2xx 与 streamAiChat 降级前
     },
   })
   assert.equal(fallbackSourceCancelled, true)
+})
+
+test('档案馆卡片按用户意图收敛：单证照只出1张、多证照/全量/泛查仍出多张（非流式 + 流式）', async () => {
+  const guansheCards = [
+    { id: 'gs-biz', name: '北京官舍店-营业执照', categoryLabel: '企业证照' },
+    { id: 'gs-food', name: '北京官舍店-食品经营许可证', categoryLabel: '企业证照' },
+  ]
+  const tongyingCards = [
+    { id: 'ty-biz', name: '通盈营业执照', categoryLabel: '企业证照' },
+    { id: 'ty-food', name: '通盈食品经营许可证', categoryLabel: '企业证照' },
+  ]
+
+  // 1) 纯函数断言：单证照请求精准收敛
+  assert.deepEqual(
+    filterArchiveCardsByUserIntent(guansheCards, '给我官舍店的食品经营许可证').map((c) => c.id),
+    ['gs-food'],
+  )
+  assert.deepEqual(
+    filterArchiveCardsByUserIntent(tongyingCards, '通盈店的营业执照').map((c) => c.id),
+    ['ty-biz'],
+  )
+  // 2) 纯函数断言：多证照 / 全量 / 未指定具体种类保留全部
+  for (const query of [
+    '给我官舍店的全部证照',
+    '官舍店两张证照都给我',
+    '给我官舍店的营业执照和食品经营许可证',
+    '查一下官舍店的证照资料',
+    '官舍店营业执照，顺便把另一张也一并给我',
+  ]) {
+    assert.equal(filterArchiveCardsByUserIntent(guansheCards, query).length, 2, `query should keep both: ${query}`)
+  }
+  // 3) 纯函数断言：卡片无直接命中时不误清空
+  assert.equal(filterArchiveCardsByUserIntent(guansheCards, '给我官舍店的消防许可证').length, 2)
+  // 4) 纯函数断言：单卡或空数组原样返回
+  assert.equal(filterArchiveCardsByUserIntent([guansheCards[0]], '给我官舍店的食品经营许可证').length, 1)
+  assert.deepEqual(filterArchiveCardsByUserIntent([], '给我官舍店的食品经营许可证'), [])
+
+  // 5) 路由端到端（非流式 + 流式）：工具按门店检索返回同店 2 张证照
+  const devUser = { id: 'u-dev-intent', username: 'dev_intent', role: 'developer', status: 'active' }
+  const makeRegistryFor = (cards) => ({
+    definitions: [
+      {
+        type: 'function',
+        function: {
+          name: 'get_archive_assets_summary',
+          description: 'mock archive summary',
+          parameters: { type: 'object', properties: { search: { type: 'string' } }, additionalProperties: false },
+        },
+      },
+    ],
+    execute: async (_name, _args, _user, ctx) => {
+      if (ctx && Array.isArray(ctx.archiveCards)) {
+        for (const c of cards) ctx.archiveCards.push(c)
+      }
+      return JSON.stringify({ items: cards.map((c) => ({ name: c.name, categoryLabel: c.categoryLabel, hasFile: true })) })
+    },
+  })
+
+  const runChatCheck = async (cards, message, expectedIds) => {
+    let callIdx = 0
+    const router = createAiAssistantRouter({
+      env: { AI_ASSISTANT_ENABLED: '1', DEEPSEEK_API_KEY: FAKE_KEY },
+      toolRegistry: makeRegistryFor(cards),
+      fetchImpl: async () => {
+        callIdx += 1
+        if (callIdx === 1) {
+          return new Response(JSON.stringify({
+            choices: [{
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [{ id: 'tc-1', type: 'function', function: { name: 'get_archive_assets_summary', arguments: '{"search":"官舍"}' } }],
+              },
+            }],
+          }), { status: 200 })
+        }
+        return new Response(JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: '已为您找到所需证照，同店另有另一张证照可一并取用，如需请告诉我。' } }],
+        }), { status: 200 })
+      },
+    })
+    await withServer(router, () => devUser, async (baseUrl) => {
+      const res = await fetch(`${baseUrl}/api/v2/ai/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messages: [{ role: 'user', content: message }] }),
+      })
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.deepEqual(body.archiveCards.map((c) => c.id), expectedIds, `chat mismatch for: ${message}`)
+    })
+  }
+
+  await runChatCheck(guansheCards, '给我官舍店的食品经营许可证', ['gs-food'])
+  await runChatCheck(tongyingCards, '通盈店的营业执照', ['ty-biz'])
+  await runChatCheck(guansheCards, '给我官舍店的全部证照', ['gs-biz', 'gs-food'])
+  await runChatCheck(guansheCards, '官舍店两张证照都给我', ['gs-biz', 'gs-food'])
+  await runChatCheck(guansheCards, '给我官舍店的营业执照和食品经营许可证', ['gs-biz', 'gs-food'])
+  await runChatCheck(guansheCards, '查一下官舍店的证照资料', ['gs-biz', 'gs-food'])
+
+  // 6) 流式 SSE /api/v2/ai/chat/stream side_channel 验证
+  let streamCallIdx = 0
+  const sseChunk = (obj) => `data: ${JSON.stringify(obj)}\n\n`
+  const streamRouter = createAiAssistantRouter({
+    env: { AI_ASSISTANT_ENABLED: '1', DEEPSEEK_API_KEY: FAKE_KEY },
+    toolRegistry: makeRegistryFor(guansheCards),
+    fetchImpl: async () => {
+      streamCallIdx += 1
+      if (streamCallIdx === 1) {
+        const body = sseChunk({
+          choices: [{
+            index: 0,
+            delta: {
+              role: 'assistant',
+              tool_calls: [{ index: 0, id: 'tc-s1', type: 'function', function: { name: 'get_archive_assets_summary', arguments: '{"search":"官舍"}' } }],
+            },
+            finish_reason: null,
+          }],
+        }) + sseChunk({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }) + 'data: [DONE]\n\n'
+        return new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+      }
+      const body = sseChunk({
+        choices: [{ index: 0, delta: { content: '已为您找到官舍店食品经营许可证。' }, finish_reason: null }],
+      }) + sseChunk({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }) + 'data: [DONE]\n\n'
+      return new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+    },
+  })
+  await withServer(streamRouter, () => devUser, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/api/v2/ai/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messages: [{ role: 'user', content: '给我官舍店的食品经营许可证' }] }),
+    })
+    assert.equal(res.status, 200)
+    const rawSse = await res.text()
+    const match = rawSse.match(/event:\s*side_channel\s*\ndata:\s*(\{[^\n]+\})/)
+    assert.ok(match, 'stream should emit side_channel event')
+    const sideChannel = JSON.parse(match[1])
+    assert.deepEqual(sideChannel.archiveCards.map((c) => c.id), ['gs-food'])
+  })
 })

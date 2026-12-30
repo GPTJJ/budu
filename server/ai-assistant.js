@@ -86,6 +86,63 @@ function parsePositiveInt(value, fallback, min = 1, max = Number.MAX_SAFE_INTEGE
   return n
 }
 
+const ARCHIVE_DOC_TYPE_RULES = Object.freeze([
+  { type: 'food_license', re: /食品(?:经营|生产)?许可(?:证)?|食品证|食药监/i },
+  { type: 'business_license', re: /营业执照|工商执照/i },
+  { type: 'health_cert', re: /健康证/i },
+  { type: 'hygiene_license', re: /卫生许可(?:证)?/i },
+  { type: 'fire_cert', re: /消防(?:许可|验收|安全|备案|证)/i },
+  { type: 'trademark', re: /商标(?:注册)?证/i },
+  { type: 'quality_report', re: /(?:质检|检验|检测|检疫)(?:报告|证明|单)/i },
+  { type: 'lease_contract', re: /(?:租赁|租房|商铺|场地)合同/i },
+  { type: 'bank_permit', re: /开户许可(?:证)?|基本户/i },
+])
+
+const ARCHIVE_ALL_INTENT_RE = /(全部|所有|两张|俩张|几张|都给我|都发|一并|全套|清单|汇总|列表|有哪些|全都要|一起发|全部资料|全部证照)/i
+
+/**
+ * 按本轮用户消息明确请求的证照/材料类型收敛档案馆卡片：
+ * - 用户显式要求全部/多张，或未指定具体种类 -> 保留全部卡片；
+ * - 用户明确请求特定种类且卡片中存在直接命中 -> 滤除明确属于其他互斥种类的卡片，泛命名卡片保留不误杀；
+ * - 无直接命中或过滤结果为空 -> 安全回退原数组。
+ */
+export function filterArchiveCardsByUserIntent(cards, userMessage = '') {
+  if (!Array.isArray(cards)) return []
+  if (cards.length <= 1) return cards
+  const msg = String(userMessage || '').trim()
+  if (!msg || ARCHIVE_ALL_INTENT_RE.test(msg)) return cards
+
+  const requestedTypes = new Set(
+    ARCHIVE_DOC_TYPE_RULES.filter((rule) => rule.re.test(msg)).map((rule) => rule.type),
+  )
+  if (requestedTypes.size === 0) return cards
+
+  const annotated = cards.map((card) => {
+    const hay = [card?.name, card?.categoryLabel].filter(Boolean).join(' ')
+    const cardTypes = ARCHIVE_DOC_TYPE_RULES.filter((rule) => rule.re.test(hay)).map((rule) => rule.type)
+    const directHit = cardTypes.some((t) => requestedTypes.has(t))
+    return { card, cardTypes, directHit }
+  })
+
+  if (!annotated.some((item) => item.directHit)) return cards
+  const filtered = annotated
+    .filter((item) => item.directHit || item.cardTypes.length === 0)
+    .map((item) => item.card)
+  return filtered.length > 0 ? filtered : cards
+}
+
+function finalizeArchiveCardsForUser(rawCards, user, userMessage = '') {
+  if (!canUseAiAssetCenterTool(user)) return []
+  const deduped = Array.from(
+    new Map(
+      (Array.isArray(rawCards) ? rawCards : [])
+        .filter((card) => card && typeof card === 'object' && card.id)
+        .map((card) => [String(card.id), card]),
+    ).values(),
+  )
+  return filterArchiveCardsByUserIntent(deduped, userMessage).slice(0, 6)
+}
+
 export function readAiAssistantConfig(env = process.env) {
   const apiKey = String(env.DEEPSEEK_API_KEY || '').trim()
   const rawBaseUrl = String(env.DEEPSEEK_BASE_URL || DEFAULT_BASE_URL).trim().replace(/\/+$/, '')
@@ -1494,15 +1551,7 @@ export function createAiAssistantRouter({
         }
       }
 
-      const archiveCards = canUseAiAssetCenterTool(req.user)
-        ? Array.from(
-            new Map(
-              sideChannel.archiveCards
-                .filter((card) => card && typeof card === 'object' && card.id)
-                .map((card) => [String(card.id), card]),
-            ).values(),
-          ).slice(0, 6)
-        : []
+      const archiveCards = finalizeArchiveCardsForUser(sideChannel.archiveCards, req.user, sideChannel.latestUserContent)
 
       const generatedFiles = Array.isArray(sideChannel.generatedFiles)
         ? sideChannel.generatedFiles.slice(0, 3)
@@ -1608,15 +1657,7 @@ export function createAiAssistantRouter({
                 .map((p) => [String(p.id), p]),
             ).values(),
           ).slice(0, 3)
-          const orphanArchiveCards = canUseAiAssetCenterTool(req.user)
-            ? Array.from(
-                new Map(
-                  sideChannel.archiveCards
-                    .filter((card) => card && typeof card === 'object' && card.id)
-                    .map((card) => [String(card.id), card]),
-                ).values(),
-              ).slice(0, 6)
-            : []
+          const orphanArchiveCards = finalizeArchiveCardsForUser(sideChannel.archiveCards, req.user, sideChannel.latestUserContent)
           await activeConversationStore.appendMessage({
             conversationId: activeConversationId,
             userId,
@@ -2011,15 +2052,7 @@ export function createAiAssistantRouter({
         }
       }
 
-      const archiveCards = canUseAiAssetCenterTool(req.user)
-        ? Array.from(
-            new Map(
-              sideChannel.archiveCards
-                .filter((card) => card && typeof card === 'object' && card.id)
-                .map((card) => [String(card.id), card]),
-            ).values(),
-          ).slice(0, 6)
-        : []
+      const archiveCards = finalizeArchiveCardsForUser(sideChannel.archiveCards, req.user, sideChannel.latestUserContent)
 
       const generatedFiles = Array.isArray(sideChannel.generatedFiles)
         ? sideChannel.generatedFiles.slice(0, 3)
@@ -2107,15 +2140,7 @@ export function createAiAssistantRouter({
                 .map((p) => [String(p.id), p]),
             ).values(),
           ).slice(0, 3)
-          const orphanArchiveCards = canUseAiAssetCenterTool(req.user)
-            ? Array.from(
-                new Map(
-                  sideChannel.archiveCards
-                    .filter((card) => card && typeof card === 'object' && card.id)
-                    .map((card) => [String(card.id), card]),
-                ).values(),
-              ).slice(0, 6)
-            : []
+          const orphanArchiveCards = finalizeArchiveCardsForUser(sideChannel.archiveCards, req.user, sideChannel.latestUserContent)
           await activeConversationStore.appendMessage({
             conversationId: activeConversationId,
             userId,
@@ -2421,9 +2446,7 @@ export function createAiAssistantRouter({
       finalReply = stripLeakedDsmlTags(finalReply)
       if (!finalReply) finalReply = '已完成查询，但未生成有效回答，请换一种问法重试。'
 
-      const archiveCards = canUseAiAssetCenterTool(user)
-        ? Array.from(new Map(sideChannel.archiveCards.filter((c) => c && c.id).map((c) => [String(c.id), c])).values()).slice(0, 6)
-        : []
+      const archiveCards = finalizeArchiveCardsForUser(sideChannel.archiveCards, user, sideChannel.latestUserContent)
       const generatedFiles = Array.from(new Map(sideChannel.generatedFiles.filter((f) => f && f.id).map((f) => [String(f.id), f])).values()).slice(0, 3)
       const actionProposals = Array.from(new Map(sideChannel.actionProposals.filter((p) => p && p.id).map((p) => [String(p.id), p])).values()).slice(0, 3)
       const persistedChartCards = filterChartCardsForUser(sideChannel.chartCards, user, { stripAcl: false })
