@@ -44,3 +44,27 @@ test('验签或状态处理失败时 callback 返回 failure，绝不伪装成�
     assert.equal(await response.text(), 'failure')
   })
 })
+
+test('现金支付公开回调必须 fail-closed 返回 404，绝不调用 handleCallback', async () => {
+  let called = 0
+  const service = {
+    async handleCallback() {
+      called += 1
+      return { payment: { id: 'pay-cash', status: 'success' } }
+    },
+  }
+  await withServer(service, async (base) => {
+    const response = await fetch(`${base}/api/payments/callback/cash`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        signature: 'cash-valid',
+        paymentNo: 'PAY-1',
+        merchantTradeNo: 'MT-1',
+        status: 'success',
+      }),
+    })
+    assert.equal(response.status, 404)
+    assert.equal(called, 0)
+  })
+})

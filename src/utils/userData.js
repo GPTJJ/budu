@@ -154,7 +154,6 @@ export async function loadUserData(options = {}) {
     api('/v2/pos/daily-summary'),
     api('/v2/pos/product-sales'),
     api('/v2/transfer-requests'),
-    api('/v2/purchase-requests'),
     api('/v2/stock'),
     api('/v2/big-bonuses'),
     api('/v2/staff-list'),
@@ -208,7 +207,7 @@ export async function loadUserData(options = {}) {
   }
 
   // DA-2.2：员工名单权威 = PG /v2/staff-list
-  const staffRes = result(8)
+  const staffRes = result(7)
   if (staffRes && Array.isArray(staffRes.rows)) {
     nextCache.staff = staffRes.rows
   } else {
@@ -218,7 +217,7 @@ export async function loadUserData(options = {}) {
 
   // DA-2.3：PG 门店目录。收银账号仍按原权限不能访问 /v2/stores；
   // /userdata 只有服务器明确标记的 PG 授权投影可补充该读取，旧 KV 不能回退。
-  const storesRes = result(9)
+  const storesRes = result(8)
   const projectedStores = data?.storesAuthority === 'postgresql'
     && isStoreDirectoryRows(data.stores)
     ? data.stores : null
@@ -255,15 +254,14 @@ export async function loadUserData(options = {}) {
     nextCache.posProductSales = (posProductSales && Array.isArray(posProductSales.rows)) ? posProductSales.rows : []
   }
 
-  // v2（PostgreSQL）为申请单/库存数据源
+  // v2（PostgreSQL）为申请单/库存数据源（旧 /v2/purchase-requests 已退役，不再请求）
   const transfers = result(4)
-  const purchases = result(5)
-  const stock = result(6)
+  const stock = result(5)
   // Each PG domain refreshes independently; failures retain its last successful
   // in-memory snapshot, never legacy /userdata inventoryRequests.
   const previousRequests = cached.inventoryRequests
   let transferRequests = previousRequests.filter((r) => r.type === 'transfer')
-  let purchaseRequests = previousRequests.filter((r) => r.type === 'purchase')
+  const purchaseRequests = previousRequests.filter((r) => r.type === 'purchase')
   if (transfers && Array.isArray(transfers.rows)) {
     transferRequests = []
     for (const r of transfers.rows) {
@@ -311,34 +309,6 @@ export async function loadUserData(options = {}) {
       })
     }
   }
-  if (purchases && Array.isArray(purchases.rows)) {
-    purchaseRequests = []
-    for (const r of purchases.rows) {
-      purchaseRequests.push({
-        id: r.id,
-        type: 'purchase',
-        storeKey: r.storeKey,
-        storeName: r.storeName || '',
-        status: r.status === 'received' ? 'done' : r.status,
-        supplier: r.supplier || '',
-        expectedAt: r.expectedAt || null,
-        note: r.note,
-        createdBy: r.createdBy,
-        createdAt: r.createdAt,
-        updatedAt: r.updatedAt,
-        history: [],
-        items: (r.items || []).map((it) => ({
-          category: it.category,
-          productName: it.productName,
-          quantity: it.quantity,
-          receivedQty: it.receivedQty,
-          unit: it.unit || '',
-          note: it.note,
-          itemId: it.itemId,
-        })),
-      })
-    }
-  }
   nextCache.inventoryRequests = [
     ...transferRequests, ...purchaseRequests,
     ...previousRequests.filter((r) => r.type !== 'transfer' && r.type !== 'purchase'),
@@ -354,7 +324,7 @@ export async function loadUserData(options = {}) {
     }))
   }
 
-  const bb = result(7)
+  const bb = result(6)
   if (bb && Array.isArray(bb.rows)) {
     nextCache.bigBonuses = ((bb && bb.rows) || []).map((r) => ({
       id: r.id,
@@ -367,7 +337,7 @@ export async function loadUserData(options = {}) {
       bonusCents: Number(r.bonusCents) || 0,
     }))
   }
-  for (const [domain, index] of [['entries', 0], ['staff', 8], ['stores', 9], ['dailyPayAdjustments', 1], ['bigBonuses', 7]]) {
+  for (const [domain, index] of [['entries', 0], ['staff', 7], ['stores', 8], ['dailyPayAdjustments', 1], ['bigBonuses', 6]]) {
     if (domain === 'stores' && storeSequence !== storeDirectoryRequestSequence) continue
     const value = domain === 'stores' ? (storeDirectoryRows ? { rows: storeDirectoryRows } : null) : result(index)
     finishPersonnelRead(domain, !!value && Array.isArray(value.rows), value?.rows?.length || 0, sequence)

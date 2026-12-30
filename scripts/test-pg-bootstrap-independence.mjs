@@ -21,7 +21,6 @@ const pgPaths = [
   '/api/v2/pos/daily-summary',
   '/api/v2/pos/product-sales',
   '/api/v2/transfer-requests',
-  '/api/v2/purchase-requests',
   '/api/v2/stock',
   '/api/v2/big-bonuses',
   '/api/v2/staff-list',

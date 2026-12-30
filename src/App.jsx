@@ -139,7 +139,7 @@ function AuthenticatedApp() {
       }
       void syncStores()
     }
-    const id = window.setInterval(sync, 3000)
+    const id = window.setInterval(sync, 30000)
     const onVisible = () => {
       if (document.visibilityState === 'visible') { sync(); void syncStores(true) }
     }

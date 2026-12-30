@@ -21,10 +21,10 @@ const mode = process.argv[2] === 'critical' ? 'critical' : 'all'
 // node:test 框架（自动发现断言，失败非 0）
 const NODE_TEST_SUITE = [
   'test-transfer-lifecycle-cas.mjs', // Transfer生命周期：真实PG + 确定性HTTP并发，终态/删除/权限保护
-  'test-wechat-access-token.mjs', // 微信小程序 access_token 唯一权威：单 cache、过期重取、失效重取、失败不抛
-  'test-wechat-logistics.mjs', // 传运单客户端：无 trans_id 不上报、错误分类、token 不泄漏、不伪造 waybill_token
-  'test-online-logistics.mjs', // 物流上报状态：发货前不注册、幂等、自提不进入、失败不阻断发货、upsert 后不重复上报
-  'test-legacy-waybill-register.mjs', // 旧链运单注册：网关签名、商家身份、参数边界、无 trans_id 不上报、失败不造 token
+  'tests/test-wechat-access-token.mjs', // 微信小程序 access_token 唯一权威：单 cache、过期重取、失效重取、失败不抛
+  'tests/test-wechat-logistics.mjs', // 传运单客户端：无 trans_id 不上报、错误分类、token 不泄漏、不伪造 waybill_token
+  'tests/test-online-logistics.mjs', // 物流上报状态：发货前不注册、幂等、自提不进入、失败不阻断发货、upsert 后不重复上报
+  'tests/test-legacy-waybill-register.mjs', // 旧链运单注册：网关签名、商家身份、参数边界、无 trans_id 不上报、失败不造 token
   'test-transaction-conflict.mjs',
   'test-partner-replenishment-gate9a.mjs',
   'test-partner-replenishment-gate3.mjs',
@@ -117,7 +117,12 @@ const NODE_TEST_SUITE = [
   'test-data-authority-migration.mjs', // Data Authority：legacy DailyEntry 按业务唯一键幂等回填 → critical
   'test-daily-entry-authority.mjs', // Data Authority 1.0 DA-4：DailyEntry 读/写权威 = PG，禁止 KV 回退 → critical
   'test-schedule-authority.mjs', // Data Authority 1.0 DA-3：Schedule 读/写权威 = PG，前端禁 KV
-  'test-identity-authority.mjs', // Data Authority 1.0 DA-2：账号/登录/鉴权权威 = PG，禁 KV users → critical 
+  'test-identity-authority.mjs', // Data Authority 1.0 DA-2：账号/登录/鉴权权威 = PG，禁 KV users → critical
+  'test-tech-debt-batch1.mjs', // 技术债批次 1：cash 回调 404、退役 purchase-requests、30s 轮询、并发锁与异常处理回归
+  'test-ai-wecom-bot.mjs', // 企微 1v1 机器人验签/去重/权限/只发提案回归（纯内存隔离）
+  'test-ai-actions.mjs', // 柚白可控写入权限/幂等/并发回归（内存事务仿真）
+  'test-ai-store-waste.mjs', // 报损提案与 commitStockWasteItemsInTx 回归（内存事务仿真）
+  'tests/test-online-wechat-shipping-sync.mjs', // 微信发货同步状态机回归（纯隔离）
 ]
 // 直接执行脚本（自带断言与退出码；与原 npm 命令 node scripts/xxx 一致）
 const DIRECT_SUITE = [
@@ -268,8 +273,9 @@ const CRITICAL_NODE_TEST = [
 // - test-startup-performance.mjs：断言 sw.js 缓存名应为 budu-shell-v12，当前代码为 v15（既有测试过时）
 // - test-item-category-integration.mjs：依赖 DATABASE_URL（外部数据库），本地不可重复运行
 
-const directFiles = (mode === 'critical' ? CRITICAL_DIRECT : DIRECT_SUITE).map((f) => path.join('scripts', f))
-const nodeTestFiles = (mode === 'critical' ? CRITICAL_NODE_TEST : NODE_TEST_SUITE).map((f) => path.join('scripts', f))
+const toRepoPath = (f) => (f.includes('/') ? f : path.join('scripts', f))
+const directFiles = (mode === 'critical' ? CRITICAL_DIRECT : DIRECT_SUITE).map(toRepoPath)
+const nodeTestFiles = (mode === 'critical' ? CRITICAL_NODE_TEST : NODE_TEST_SUITE).map(toRepoPath)
 
 // ---------------- 隔离测试环境 ----------------
 // 生产/外部服务凭证变量黑名单：测试子进程一律不继承（fail-safe，不依赖开发者机器是否干净）

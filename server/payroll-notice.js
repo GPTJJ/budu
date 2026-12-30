@@ -236,10 +236,22 @@ payrollNoticeRouter.post('/payroll-notices/:id/confirm', wrap(async (req, res) =
   if (row.status === 'confirmed') {
     return res.json({ ok: true, row: serialize(row) })
   }
-  const updated = await prisma.payrollNotice.update({
-    where: { id: row.id },
+  const claimed = await prisma.payrollNotice.updateMany({
+    where: { id: row.id, status: 'pending' },
     data: { status: 'confirmed', confirmedAt: new Date(), confirmedBy: req.user.username },
   })
+  if (claimed.count !== 1) {
+    const latest = await prisma.payrollNotice.findUnique({ where: { id: row.id } })
+    if (!latest) throw httpError('工资条不存在', 404)
+    if (latest.status === 'confirmed') return res.json({ ok: true, row: serialize(latest) })
+    throw httpError(
+      latest.status === 'recalled' ? '该工资条已被撤回，无法签收'
+        : latest.status === 'deleted' ? '该工资条已被删除'
+        : '工资条状态已变化，请刷新后重试',
+      409,
+    )
+  }
+  const updated = await prisma.payrollNotice.findUnique({ where: { id: row.id } })
   // 通知中心：签收留痕通知发放人（开发者/管理员/财务）
   const period = periodText(row)
   if (row.createdBy) {
@@ -268,10 +280,22 @@ payrollNoticeRouter.post('/payroll-notices/:id/recall', wrap(async (req, res) =>
   if (row.status === 'confirmed') throw httpError('该工资条已被员工签收，无法撤回', 409)
   if (row.status === 'recalled') throw httpError('该工资条已撤回', 400)
   if (row.status === 'deleted') throw httpError('该工资条已删除', 400)
-  const updated = await prisma.payrollNotice.update({
-    where: { id: row.id },
+  const claimed = await prisma.payrollNotice.updateMany({
+    where: { id: row.id, status: 'pending' },
     data: { status: 'recalled', recalledAt: new Date(), recalledBy: req.user.username },
   })
+  if (claimed.count !== 1) {
+    const latest = await prisma.payrollNotice.findUnique({ where: { id: row.id } })
+    if (!latest) throw httpError('工资条不存在', 404)
+    throw httpError(
+      latest.status === 'confirmed' ? '该工资条已被员工签收，无法撤回'
+        : latest.status === 'recalled' ? '该工资条已撤回'
+        : latest.status === 'deleted' ? '该工资条已删除'
+        : '工资条状态已变化，请刷新后重试',
+      409,
+    )
+  }
+  const updated = await prisma.payrollNotice.findUnique({ where: { id: row.id } })
   // 通知员工：工资条已撤回
   if (row.targetUsername) {
     notify({
@@ -294,10 +318,12 @@ payrollNoticeRouter.post('/payroll-notices/:id/delete', wrap(async (req, res) =>
   const row = await prisma.payrollNotice.findUnique({ where: { id: req.params.id } })
   if (!row) throw httpError('工资条不存在', 404)
   if (row.status === 'deleted') throw httpError('该工资条已删除', 400)
-  const updated = await prisma.payrollNotice.update({
-    where: { id: row.id },
+  const claimed = await prisma.payrollNotice.updateMany({
+    where: { id: row.id, status: { not: 'deleted' } },
     data: { status: 'deleted', deletedAt: new Date(), deletedBy: req.user.username },
   })
+  if (claimed.count !== 1) throw httpError('该工资条已删除', 409)
+  const updated = await prisma.payrollNotice.findUnique({ where: { id: row.id } })
   // 通知员工：工资条记录已删除
   if (row.targetUsername) {
     notify({

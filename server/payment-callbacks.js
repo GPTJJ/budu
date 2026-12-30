@@ -18,6 +18,10 @@ const handle = async (service, req, res, rawProvider) => {
     if (provider === 'wechat_pay') {
       return res.status(404).json({ error: '微信支付回调未启用（当前为 MICROPAY 查询/撤销阶段）' })
     }
+    // 现金支付仅在收银台同步确认完成，绝不接受外部公开 HTTP 回调（fail closed）。
+    if (provider === 'cash') {
+      return res.status(404).json({ error: '现金支付不支持外部回调' })
+    }
     if (provider === 'mock' && process.env.ENABLE_MOCK_CALLBACK_API !== '1' && process.env.NODE_ENV !== 'test') {
       return res.status(404).json({ error: '接口不存在' })
     }

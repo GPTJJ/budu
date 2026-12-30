@@ -1229,16 +1229,21 @@ v2Router.post('/transfer-requests/:id/ship', wrap(async (req, res) => {
   })
   const serialized = serializeTransfer(final)
   if (isTestOrderPurpose(final.purpose)) return res.json({ ok: true, request: serialized })
-  await notify({
-    username: t.createdBy,
-    templateKey: 'transfer_shipped',
-    data: { fromStore: serialized.fromStoreName, toStore: serialized.storeName, count: serialized.items.length, operator: req.user.username },
-    title: `调拨已发货：${serialized.fromStoreName} → ${serialized.storeName}`,
-    content: `${serialized.items.length} 种货品 · 发货人 ${req.user.username}`,
-    target: 'inventory-transfer',
-    refType: 'transfer',
-    refId: t.id,
-  })
+  try {
+    await notify({
+      username: t.createdBy,
+      templateKey: 'transfer_shipped',
+      data: { fromStore: serialized.fromStoreName, toStore: serialized.storeName, count: serialized.items.length, operator: req.user.username },
+      title: `调拨已发货：${serialized.fromStoreName} → ${serialized.storeName}`,
+      content: `${serialized.items.length} 种货品 · 发货人 ${req.user.username}`,
+      target: 'inventory-transfer',
+      refType: 'transfer',
+      refId: t.id,
+    })
+  } catch (err) {
+    // 发货事实已落库提交，通知发送失败绝不可伪装成发货 500 诱发重复操作。
+    console.warn('[transfer-ship-notify-failed]', t.id, err?.message || err)
+  }
   res.json({ ok: true, request: serialized })
 }))
 
@@ -1395,6 +1400,15 @@ v2Router.get('/stock', wrap(async (req, res) => {
   res.json({ rows: rows.map((r) => ({ storeKey: r.storeKey, itemId: r.itemId, name: r.item.name, unit: r.item.unit, quantity: r.quantity, minQty: r.minQty, updatedAt: r.updatedAt })) })
 }))
 
+// 事务内按 itemId 字典序加锁，兼顾首次 upsert 并发安全与已有行排他锁，避免死锁。
+async function lockStockBalanceRowsInTx(tx, storeKey, itemIds) {
+  const uniqueSorted = [...new Set(itemIds.filter(Boolean))].sort()
+  for (const itemId of uniqueSorted) {
+    await tx.$queryRawUnsafe('SELECT pg_advisory_xact_lock(hashtext($1))', `stock-balance:${storeKey}:${itemId}`)
+    await tx.$queryRawUnsafe('SELECT id FROM "StockBalance" WHERE "storeKey" = $1 AND "itemId" = $2 FOR UPDATE', storeKey, itemId)
+  }
+}
+
 v2Router.post('/stock/adjust', wrap(async (req, res) => {
   if (!dbReady()) throw bad('数据库未配置', 503)
   const { storeKey, items } = req.body || {}
@@ -1406,6 +1420,7 @@ v2Router.post('/stock/adjust', wrap(async (req, res) => {
   const operator = req.user.username
   await prisma.$transaction(async (tx) => {
     await assertOperatingStore(tx, storeKey, { lock: true })
+    const resolved = []
     for (const it of items) {
       const quantity = Number(it.quantity)
       if (!Number.isInteger(quantity) || quantity < 0 || quantity > 99999999) throw bad('盘点数量应为非负整数')
@@ -1420,6 +1435,10 @@ v2Router.post('/stock/adjust', wrap(async (req, res) => {
             create: { id: `it-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, name: String(it.name || '').trim() },
           })
       if (!item) throw bad('货品不存在')
+      resolved.push({ item, quantity, nextMin })
+    }
+    await lockStockBalanceRowsInTx(tx, storeKey, resolved.map((r) => r.item.id))
+    for (const { item, quantity, nextMin } of resolved) {
       const bal = await tx.stockBalance.findUnique({ where: { storeKey_itemId: { storeKey, itemId: item.id } } })
       const cur = bal ? bal.quantity : 0
       await tx.stockBalance.upsert({
@@ -1428,14 +1447,16 @@ v2Router.post('/stock/adjust', wrap(async (req, res) => {
         create: { id: `sb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, storeKey, itemId: item.id, quantity, minQty: nextMin ?? 0 },
       })
       await tx.stockLedger.create({
-        id: `sl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
-        storeKey,
-        itemId: item.id,
-        change: quantity - cur,
-        balance: quantity,
-        type: 'adjust',
-        refId: 'manual',
-        operator,
+        data: {
+          id: `sl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+          storeKey,
+          itemId: item.id,
+          change: quantity - cur,
+          balance: quantity,
+          type: 'adjust',
+          refId: 'manual',
+          operator,
+        },
       })
     }
   })
@@ -1590,6 +1611,7 @@ v2Router.put('/suppliers/:id', wrap(async (req, res) => {
 export async function commitStockWasteItemsInTx(tx, { storeKey, items, operator }) {
   const records = []
   await assertOperatingStore(tx, storeKey, { lock: true })
+  const resolved = []
   for (const it of items) {
     const quantity = Number(it.quantity)
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > 999999) throw bad('报损数量应为正整数')
@@ -1602,6 +1624,10 @@ export async function commitStockWasteItemsInTx(tx, { storeKey, items, operator 
           create: { id: uid('it'), name: String(it.name || '').trim() },
         })
     if (!item) throw bad('货品不存在')
+    resolved.push({ item, quantity, reason })
+  }
+  await lockStockBalanceRowsInTx(tx, storeKey, resolved.map((r) => r.item.id))
+  for (const { item, quantity, reason } of resolved) {
     const bal = await tx.stockBalance.findUnique({ where: { storeKey_itemId: { storeKey, itemId: item.id } } })
     const cur = bal ? bal.quantity : 0
     if (cur < quantity) {
@@ -1991,7 +2017,8 @@ v2Router.post('/ocr/general', wrap(async (req, res) => {
 v2Router.delete('/invoices/companies/:id', wrap(async (req, res) => {
   if (!dbReady()) throw bad('数据库未配置', 503)
   if (!isSuperUser(req.user)) throw bad('无权限', 403)
-  await prisma.invoiceCompany.delete({ where: { id: req.params.id } }).catch(() => {})
+  const deleted = await prisma.invoiceCompany.deleteMany({ where: { id: req.params.id } })
+  if (deleted.count === 0) throw bad('开票抬头不存在', 404)
   res.json({ ok: true })
 }))
 
@@ -2582,13 +2609,18 @@ v2Router.post('/members/:id/consumptions', wrap(async (req, res) => {
   const member = await prisma.member.findUnique({ where: { id: req.params.id } })
   if (!member) throw bad('会员不存在', 404)
   const points = Math.floor(cents / 100)
-  const row = await prisma.$transaction(async (tx) => {
+  const result = await prisma.$transaction(async (tx) => {
     await assertOperatingStore(tx, storeKey, { lock: true })
     const c = await tx.memberConsumption.create({
       data: { id: uid('mc'), memberId: member.id, storeKey, date: dateOnly(date), amountCents: BigInt(cents), note: String(note || '').trim().slice(0, 200) },
     })
-    await tx.member.update({ where: { id: member.id }, data: { points: member.points + points } })
-    return c
+    const updatedMember = await tx.member.update({
+      where: { id: member.id },
+      data: { points: { increment: points } },
+      select: { points: true },
+    })
+    return { consumption: c, points: updatedMember.points }
   })
-  res.json({ ok: true, points: member.points + points, consumption: { id: row.id, storeKey: row.storeKey, date: isoDate(row.date), amountCents: row.amountCents.toString(), note: row.note } })
+  const row = result.consumption
+  res.json({ ok: true, points: result.points, consumption: { id: row.id, storeKey: row.storeKey, date: isoDate(row.date), amountCents: row.amountCents.toString(), note: row.note } })
 }))
