@@ -3,7 +3,14 @@ import {
   commissionRate,
   isHoliday,
   monthlyPayrollFromEntries,
+  HOLIDAYS_2026,
+  WORKDAYS_2026,
+  HOLIDAYS_2027,
+  WORKDAYS_2027,
+  STATUTORY_HOLIDAYS,
+  MAKEUP_WORKDAYS,
 } from '../src/utils/payroll.js'
+import { buildIssueSnapshot } from '../src/utils/payrollIssue.js'
 
 const cases = [
   {
@@ -221,6 +228,130 @@ if (!normal || normal.salary !== 264) {
 }
 
 console.log('提成时薪示例：通盈 3500 →', commissionRate('tongying', 3500, '2026-08-10'), '元/h；通盈 8500 节假日 →', commissionRate('tongying', 8500, '2026-08-08'), '元/h')
+
+/** 2027 年国务院官方放假与调休上班日历断言及集合完整性校验 */
+const sizeChecks = [
+  ['HOLIDAYS_2026.size === 33', HOLIDAYS_2026.size === 33, `got ${HOLIDAYS_2026.size}`],
+  ['WORKDAYS_2026.size === 6', WORKDAYS_2026.size === 6, `got ${WORKDAYS_2026.size}`],
+  ['HOLIDAYS_2027.size === 29', HOLIDAYS_2027.size === 29, `got ${HOLIDAYS_2027.size}`],
+  ['WORKDAYS_2027.size === 5', WORKDAYS_2027.size === 5, `got ${WORKDAYS_2027.size}`],
+]
+const calendarOverlap = [...STATUTORY_HOLIDAYS].filter((d) => MAKEUP_WORKDAYS.has(d))
+sizeChecks.push(['STATUTORY_HOLIDAYS 与 MAKEUP_WORKDAYS 无重叠', calendarOverlap.length === 0, JSON.stringify(calendarOverlap)])
+for (const [label, cond, extra] of sizeChecks) {
+  if (!cond) {
+    failed += 1
+    console.log('FAIL calendar:', label, extra)
+  } else {
+    console.log('OK calendar:', label)
+  }
+}
+
+const holiday2027Cases = [
+  // 元旦（3 天）
+  ['2027-01-01', true, '2027 元旦放假'],
+  ['2027-01-02', true, '2027 元旦放假'],
+  ['2027-01-03', true, '2027 元旦放假'],
+  // 春节（9 天）
+  ['2027-02-05', true, '2027 春节放假'],
+  ['2027-02-06', true, '2027 春节放假'],
+  ['2027-02-07', true, '2027 春节放假'],
+  ['2027-02-08', true, '2027 春节放假'],
+  ['2027-02-09', true, '2027 春节放假'],
+  ['2027-02-10', true, '2027 春节放假'],
+  ['2027-02-11', true, '2027 春节放假'],
+  ['2027-02-12', true, '2027 春节放假'],
+  ['2027-02-13', true, '2027 春节放假'],
+  // 清明（3 天）
+  ['2027-04-03', true, '2027 清明放假'],
+  ['2027-04-04', true, '2027 清明放假'],
+  ['2027-04-05', true, '2027 清明放假'],
+  // 劳动节（5 天）
+  ['2027-05-01', true, '2027 劳动节放假'],
+  ['2027-05-02', true, '2027 劳动节放假'],
+  ['2027-05-03', true, '2027 劳动节放假'],
+  ['2027-05-04', true, '2027 劳动节放假'],
+  ['2027-05-05', true, '2027 劳动节放假'],
+  // 端午（1 天）
+  ['2027-06-09', true, '2027 端午放假'],
+  // 中秋（1 天）
+  ['2027-09-15', true, '2027 中秋放假'],
+  // 国庆（7 天）
+  ['2027-10-01', true, '2027 国庆放假'],
+  ['2027-10-02', true, '2027 国庆放假'],
+  ['2027-10-03', true, '2027 国庆放假'],
+  ['2027-10-04', true, '2027 国庆放假'],
+  ['2027-10-05', true, '2027 国庆放假'],
+  ['2027-10-06', true, '2027 国庆放假'],
+  ['2027-10-07', true, '2027 国庆放假'],
+  // 调休上班（5 天）
+  ['2027-01-31', false, '2027 春节前周日补班'],
+  ['2027-02-14', false, '2027 春节后周日补班'],
+  ['2027-05-08', false, '2027 劳动节后周六补班'],
+  ['2027-09-26', false, '2027 国庆前周日补班'],
+  ['2027-10-09', false, '2027 国庆后周六补班'],
+]
+for (const [date, expect, label] of holiday2027Cases) {
+  const got = isHoliday(date)
+  if (got !== expect) {
+    failed += 1
+    console.log('FAIL holiday 2027:', date, label, 'got', got)
+  } else {
+    console.log('OK holiday 2027:', date, label)
+  }
+}
+
+const commission2027Cases = [
+  {
+    name: '通盈 2027-01-01（周五元旦）4800 元按节假日目标 5000 → 提成时薪 0',
+    got: commissionRate('tongying', 4800, '2027-01-01'),
+    expect: 0,
+  },
+  {
+    name: '通盈 2027-01-31（周日调休上班）3500 元按工作日目标 2000 → 提成时薪 10',
+    got: commissionRate('tongying', 3500, '2027-01-31'),
+    expect: 10,
+  },
+]
+for (const c of commission2027Cases) {
+  if (c.got !== c.expect) {
+    failed += 1
+    console.log('FAIL:', c.name, 'got', c.got, 'expect', c.expect)
+  } else {
+    console.log('OK:', c.name)
+  }
+}
+
+const issueSnap = buildIssueSnapshot({
+  employeeId: 'emp-calendar-test',
+  dailyExplanations: [
+    { date: '2027-01-01', storeKey: 'tongying' },
+    { date: '2027-01-31', storeKey: 'tongying' },
+    { date: '2027-01-09', storeKey: 'tongying' },
+    { date: '2027-01-04', storeKey: 'tongying' },
+    { date: '2026-10-01', storeKey: 'tongying' },
+    { date: '2026-10-10', storeKey: 'tongying' },
+  ],
+})
+const markByDate = new Map(issueSnap.days.map((d) => [d.date, d.mark]))
+const markCases = [
+  ['2027-01-01', 'holiday'],
+  ['2027-01-31', 'makeup'],
+  ['2027-01-09', 'weekend'],
+  ['2027-01-04', null],
+  ['2026-10-01', 'holiday'],
+  ['2026-10-10', 'makeup'],
+]
+for (const [date, expectMark] of markCases) {
+  const gotMark = markByDate.get(date)
+  if (gotMark !== expectMark) {
+    failed += 1
+    console.log('FAIL buildIssueSnapshot mark:', date, 'got', gotMark, 'expect', expectMark)
+  } else {
+    console.log('OK buildIssueSnapshot mark:', date, expectMark)
+  }
+}
+
 if (failed) {
   console.log('PAYROLL TEST FAILED:', failed)
   process.exitCode = 1

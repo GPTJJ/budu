@@ -6,14 +6,14 @@
  * 本模块只做：snapshot 形状映射（含逐日明细）、Employee.id 富集、按选中员工的发放预检。
  */
 
-import { HOLIDAYS_2026, WORKDAYS_2026 } from './payroll.js'
+import { STATUTORY_HOLIDAYS, MAKEUP_WORKDAYS } from './payroll.js'
 import { businessDateDayOfWeek, isBusinessDate, resolvePayrollPeriod } from './payrollPeriod.js'
 import { PAYROLL_ISSUANCE_SNAPSHOT_VERSION } from '../../shared/payrollIssuanceContract.js'
 
 /** 日标记（holiday/makeup/weekend/null）：工资条逐日展示（只读，无身份语义；与 payrollSlip.markOf 同构） */
 function markOf(full) {
-  const isHolidayDay = HOLIDAYS_2026.has(full)
-  const isMakeupDay = WORKDAYS_2026.has(full)
+  const isHolidayDay = STATUTORY_HOLIDAYS.has(full)
+  const isMakeupDay = MAKEUP_WORKDAYS.has(full)
   const dow = businessDateDayOfWeek(full)
   const isWeekendDay = !isHolidayDay && !isMakeupDay && (dow === 0 || dow === 6)
   return isHolidayDay ? 'holiday' : isMakeupDay ? 'makeup' : isWeekendDay ? 'weekend' : null

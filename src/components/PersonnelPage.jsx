@@ -40,7 +40,7 @@ import {
   PAYROLL_COMPLETENESS_UI,
   projectPayrollCompleteness,
 } from '../utils/payrollCompletenessPresentation'
-import { HOLIDAYS_2026, WORKDAYS_2026 } from '../utils/payroll'
+import { STATUTORY_HOLIDAYS, MAKEUP_WORKDAYS } from '../utils/payroll'
 import { formatMoney } from '../utils/format'
 import { t } from '../utils/text'
 import { usePublicMode, useStorePrivacy } from '../visibility'
@@ -378,8 +378,8 @@ function DailyPayModal({
     )
     // 周末/法定节假日标记（与首页日历一致：假=红+「假」、调休=绿+「班」、普通周末=红）
     const full = String(dd).includes('-') ? `${monthKey}-${String(dd).slice(3)}` : `${monthKey}-${String(dd)}`
-    const isHolidayDay = HOLIDAYS_2026.has(full)
-    const isMakeupDay = WORKDAYS_2026.has(full)
+    const isHolidayDay = STATUTORY_HOLIDAYS.has(full)
+    const isMakeupDay = MAKEUP_WORKDAYS.has(full)
     const dow = new Date(`${full}T00:00:00`).getDay()
     const isWeekendDay = !isHolidayDay && !isMakeupDay && (dow === 0 || dow === 6)
     const mark = isHolidayDay ? 'holiday' : isMakeupDay ? 'makeup' : isWeekendDay ? 'weekend' : null

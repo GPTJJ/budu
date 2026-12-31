@@ -9,7 +9,19 @@
  * 5. Gate 29E：历史吉祥物展示姓名按普通工资公式计算（月度口径）
  * 6. 自然周工具（getWeekStart / isoWeek / weekRangeLabel）
  */
-import { calcDailyPay, commissionRate, isHoliday, monthlyPayrollFromEntries, HOLIDAYS_2026, WORKDAYS_2026, STORE_PAY_CONFIG } from '../src/utils/payroll.js'
+import {
+  calcDailyPay,
+  commissionRate,
+  isHoliday,
+  monthlyPayrollFromEntries,
+  HOLIDAYS_2026,
+  WORKDAYS_2026,
+  HOLIDAYS_2027,
+  WORKDAYS_2027,
+  STATUTORY_HOLIDAYS,
+  MAKEUP_WORKDAYS,
+  STORE_PAY_CONFIG,
+} from '../src/utils/payroll.js'
 import { getWeekStart, isoWeek, weekRangeLabel, getWeekDays } from '../src/utils/schedule.js'
 
 let failed = 0
@@ -84,6 +96,77 @@ function round2(v) {
     ['2026-08-31', false, '普通周一（月末）'],
   ]
   for (const [date, expect, label] of keyChecks) {
+    ok(`日历节点：${label}`, isHoliday(date) === expect, `got ${isHoliday(date)}`)
+  }
+
+  // 合并集合无重叠 + 2027 全年 365 天分类校验 + 关键日期节点
+  const allOverlap = [...STATUTORY_HOLIDAYS].filter((d) => MAKEUP_WORKDAYS.has(d))
+  ok('合并法定节假日与调休上班无重叠（2026+2027）', allOverlap.length === 0, JSON.stringify(allOverlap))
+
+  let holidays2027 = 0
+  let workdays2027 = 0
+  let weekends2027 = 0
+  let checked2027 = 0
+  for (let d = new Date(2027, 0, 1); d <= new Date(2027, 11, 31); d.setDate(d.getDate() + 1)) {
+    const p = (n) => String(n).padStart(2, '0')
+    const key = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+    const dow = d.getDay()
+    const expect =
+      WORKDAYS_2027.has(key)
+        ? false
+        : HOLIDAYS_2027.has(key) || dow === 0 || dow === 6
+    const got = isHoliday(key)
+    if (got !== expect) {
+      failed += 1
+      console.log('FAIL 2027 日历分类:', key, 'got', got, 'expect', expect)
+      continue
+    }
+    checked2027 += 1
+    if (got) {
+      holidays2027 += 1
+      if (dow === 0 || dow === 6) weekends2027 += 1
+    } else {
+      workdays2027 += 1
+    }
+  }
+  ok('2027 全年 365 天分类校验通过', checked2027 === 365)
+  console.log(`  2027 统计：法定+周末 ${holidays2027} 天（其中真实周末 ${weekends2027} 天），工作日 ${workdays2027} 天`)
+
+  const keyChecks2027 = [
+    ['2027-01-01', true, '2027 元旦放假'],
+    ['2027-01-31', false, '2027 春节前周日补班'],
+    ['2027-02-05', true, '2027 春节放假（02-05）'],
+    ['2027-02-06', true, '2027 春节放假（02-06）'],
+    ['2027-02-07', true, '2027 春节放假（02-07）'],
+    ['2027-02-08', true, '2027 春节放假（02-08）'],
+    ['2027-02-09', true, '2027 春节放假（02-09）'],
+    ['2027-02-10', true, '2027 春节放假（02-10）'],
+    ['2027-02-11', true, '2027 春节放假（02-11）'],
+    ['2027-02-12', true, '2027 春节放假（02-12）'],
+    ['2027-02-13', true, '2027 春节放假（02-13）'],
+    ['2027-02-14', false, '2027 春节后周日补班'],
+    ['2027-04-03', true, '2027 清明放假（04-03）'],
+    ['2027-04-04', true, '2027 清明放假（04-04）'],
+    ['2027-04-05', true, '2027 清明放假（04-05）'],
+    ['2027-05-01', true, '2027 劳动节放假（05-01）'],
+    ['2027-05-02', true, '2027 劳动节放假（05-02）'],
+    ['2027-05-03', true, '2027 劳动节放假（05-03）'],
+    ['2027-05-04', true, '2027 劳动节放假（05-04）'],
+    ['2027-05-05', true, '2027 劳动节放假（05-05）'],
+    ['2027-05-08', false, '2027 劳动节后周六补班'],
+    ['2027-06-09', true, '2027 端午放假'],
+    ['2027-09-15', true, '2027 中秋放假'],
+    ['2027-09-26', false, '2027 国庆前周日补班'],
+    ['2027-10-01', true, '2027 国庆放假（10-01）'],
+    ['2027-10-02', true, '2027 国庆放假（10-02）'],
+    ['2027-10-03', true, '2027 国庆放假（10-03）'],
+    ['2027-10-04', true, '2027 国庆放假（10-04）'],
+    ['2027-10-05', true, '2027 国庆放假（10-05）'],
+    ['2027-10-06', true, '2027 国庆放假（10-06）'],
+    ['2027-10-07', true, '2027 国庆放假（10-07）'],
+    ['2027-10-09', false, '2027 国庆后周六补班'],
+  ]
+  for (const [date, expect, label] of keyChecks2027) {
     ok(`日历节点：${label}`, isHoliday(date) === expect, `got ${isHoliday(date)}`)
   }
 }

@@ -23,11 +23,39 @@ export const WORKDAYS_2026 = new Set([
   '2026-10-10',
 ])
 
+/** 中国大陆 2027 法定节假日（国务院办公厅 2026-11-05 通知，共 29 天） */
+export const HOLIDAYS_2027 = new Set([
+  '2027-01-01', '2027-01-02', '2027-01-03',
+  '2027-02-05', '2027-02-06', '2027-02-07', '2027-02-08', '2027-02-09',
+  '2027-02-10', '2027-02-11', '2027-02-12', '2027-02-13',
+  '2027-04-03', '2027-04-04', '2027-04-05',
+  '2027-05-01', '2027-05-02', '2027-05-03', '2027-05-04', '2027-05-05',
+  '2027-06-09',
+  '2027-09-15',
+  '2027-10-01', '2027-10-02', '2027-10-03', '2027-10-04',
+  '2027-10-05', '2027-10-06', '2027-10-07',
+])
+
+/** 2027 年调休上班的周末（按工作日计算，共 5 天） */
+export const WORKDAYS_2027 = new Set([
+  '2027-01-31',
+  '2027-02-14',
+  '2027-05-08',
+  '2027-09-26',
+  '2027-10-09',
+])
+
+/** 合并后的法定节假日集合（跨年统一入口，保留分年导出兼容历史重算） */
+export const STATUTORY_HOLIDAYS = new Set([...HOLIDAYS_2026, ...HOLIDAYS_2027])
+
+/** 合并后的调休上班集合（跨年统一入口，保留分年导出兼容历史重算） */
+export const MAKEUP_WORKDAYS = new Set([...WORKDAYS_2026, ...WORKDAYS_2027])
+
 /** 判断某天是否为节假日（周末或法定节假日；调休补班按工作日处理） */
 export function isHoliday(dateStr) {
   const key = String(dateStr)
-  if (HOLIDAYS_2026.has(key)) return true
-  if (WORKDAYS_2026.has(key)) return false
+  if (STATUTORY_HOLIDAYS.has(key)) return true
+  if (MAKEUP_WORKDAYS.has(key)) return false
   const d = new Date(`${key}T00:00:00`)
   if (Number.isNaN(d.getTime())) return false
   const dow = d.getDay()

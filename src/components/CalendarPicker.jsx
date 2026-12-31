@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { CalendarDays, CalendarRange, ChevronDown, ChevronLeft, ChevronRight, Search } from 'lucide-react'
-import { HOLIDAYS_2026, WORKDAYS_2026 } from '../utils/payroll'
+import { STATUTORY_HOLIDAYS, MAKEUP_WORKDAYS } from '../utils/payroll'
 import { getWeekDays } from '../utils/schedule'
 import { t } from '../utils/text'
 
@@ -153,8 +153,8 @@ export default function CalendarPicker({ month, day, weekStart, onSelect, onWeek
                 const isToday = fullDateOf(viewMonth, d) === today
                 const selected = day === d && month === viewMonth
                 const inSelectedWeek = selectedWeek.has(full)
-                const isHolidayDay = HOLIDAYS_2026.has(full)
-                const isMakeupDay = WORKDAYS_2026.has(full)
+                const isHolidayDay = STATUTORY_HOLIDAYS.has(full)
+                const isMakeupDay = MAKEUP_WORKDAYS.has(full)
                 const dow = new Date(`${full}T00:00:00`).getDay()
                 const isWeekendDay = !isHolidayDay && !isMakeupDay && (dow === 0 || dow === 6)
                 return (
