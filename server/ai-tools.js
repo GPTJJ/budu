@@ -438,7 +438,7 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
     type: 'function',
     function: {
       name: 'get_miniprogram_overview_and_orders',
-      description: '查询小程序管理台的纯本地 PostgreSQL 只读数据与多维下钻分析：概览成交/待发货/退款、待发货订单摘要（已脱敏）、交易分析与商品榜、门店自提/快递配送（deliveryType）、订单状态（status）、自提门店（storeName）、快递承运商（carrier）筛选与分组、商品总额/运费/包邮单数/发货时长汇总、券抵扣与带动成交额（coupon）、取消原因（cancel_reason）、微信发货同步状态（wechat_shipping）、买赠赠品（gift）、自提日期与有码单数（pickup，绝不返回自提码原码）、按日/商品/状态/退款/配送/门店/承运商拆解、环比对比（comparePrev）及发布异常排查（includeAnomalies）。支持写入 exportDatasetId 供 generate_export_file 一键导出 Excel/PDF。注意：archiveLatestImportedAt 表示最近一次发生订单新增或变更的写入时间（5 分钟定时同步会跳过无变化行而不刷新该字段）。',
+      description: '查询小程序管理台的纯本地 PostgreSQL 只读数据与多维下钻分析：概览成交/待发货/退款、待发货订单摘要（已脱敏）、交易分析与商品榜、门店自提/快递配送（deliveryType）、订单状态（status）、自提门店（storeName）、快递承运商（carrier）筛选与分组、已支付口径商品总额/运费/包邮单数/发货时长汇总、券抵扣与带动成交额（coupon）、取消原因（cancel_reason）、微信发货同步状态（wechat_shipping）、买赠赠品（gift）、自提日期与有码单数（pickup，绝不返回自提码原码）、按日/商品/状态/退款/配送/门店/承运商拆解、环比对比（comparePrev）及发布异常排查（includeAnomalies）。返回固定附带 appliedFilters（实际生效门店/日期/配送方式/状态）、deliveryTypeCounts（pickup/delivery/unknown 三类笔数）、unpaidOrCancelled（取消/待付单隔离统计）与 amountEquation（主金额/运费仅统计已支付订单，保证等式闭合）。用户追问一旦变更门店/日期/配送方式/状态或扩大范围，必须重新调用本工具，严禁复用旧轮次数据推算。支持写入 exportDatasetId 供 generate_export_file 一键导出 Excel/PDF。注意：archiveLatestImportedAt 表示最近一次发生订单新增或变更的写入时间（5 分钟定时同步会跳过无变化行而不刷新该字段）。',
       parameters: {
         type: 'object',
         properties: {
@@ -2189,40 +2189,85 @@ export function createAiToolRegistry({
           refundYuan: centsToYuanText(d.refundCents),
         }))
 
+        const appliedFilters = data.appliedFilters || {
+          storeName: storeNameFilter || '全部门店',
+          startDate: data.range?.startDate || '',
+          endDate: data.range?.endDate || '',
+          deliveryType,
+          deliveryLabel: deliveryType === 'pickup' ? '门店自提' : deliveryType === 'delivery' ? '快递配送' : deliveryType === 'unknown' ? '未标记' : '全部配送方式',
+          status: statusFilter,
+          ...(carrierFilter ? { carrier: carrierFilter } : {}),
+        }
+        const deliveryTypeCounts = data.deliveryTypeCounts || {
+          pickup: { label: '门店自提', orders: 0, paidOrders: 0 },
+          delivery: { label: '快递配送', orders: 0, paidOrders: 0 },
+          unknown: { label: '未标记', orders: 0, paidOrders: 0 },
+        }
+        const uoc = data.unpaidOrCancelled || {}
+        const unpaidOrCancelled = {
+          cancelledOrders: uoc.cancelledOrders ?? (data.totals?.cancelled ?? 0),
+          cancelledGoodsYuan: centsToYuanText(uoc.cancelledGoodsCents),
+          cancelledShippingYuan: centsToYuanText(uoc.cancelledShippingCents),
+          cancelledTotalYuan: centsToYuanText(uoc.cancelledTotalCents),
+          pendingPaymentOrders: uoc.pendingPaymentOrders ?? 0,
+          pendingPaymentGoodsYuan: centsToYuanText(uoc.pendingPaymentGoodsCents),
+          pendingPaymentTotalYuan: centsToYuanText(uoc.pendingPaymentTotalCents),
+        }
+        const totalsOut = {
+          orders: data.totals?.orders ?? 0,
+          paidOrders: data.totals?.paidOrders ?? 0,
+          cancelled: data.totals?.cancelled ?? 0,
+          goodsYuan: centsToYuanText(data.totals?.goodsCents),
+          shippingYuan: centsToYuanText(data.totals?.shippingCents),
+          discountYuan: centsToYuanText(data.totals?.discountCents),
+          promoAdjustYuan: centsToYuanText(data.totals?.promoAdjustCents),
+          totalYuan: centsToYuanText(data.totals?.totalCents),
+          grossYuan: centsToYuanText(data.totals?.grossCents),
+          paidYuan: centsToYuanText(data.totals?.paidCents),
+          refundYuan: centsToYuanText(data.totals?.refundCents),
+          refundedOrders: data.totals?.refundedOrders ?? 0,
+          refundRatePct: data.totals?.refundRate != null ? `${data.totals.refundRate}%` : null,
+          avgOrderYuan: centsToYuanText(data.totals?.avgOrderCents),
+          freeShippingOrders: data.totals?.freeShippingOrders ?? 0,
+          paidShippingOrders: data.totals?.paidShippingOrders ?? 0,
+          couponOrders: data.totals?.couponOrders ?? 0,
+          couponPaidOrders: data.totals?.couponPaidOrders ?? 0,
+          couponDrivenRevenueYuan: centsToYuanText(data.totals?.couponDrivenRevenueCents),
+          giftOrders: data.totals?.giftOrders ?? 0,
+          giftQtyTotal: data.totals?.giftQtyTotal ?? 0,
+        }
+        const promoCents = Number(data.totals?.promoAdjustCents || 0)
+        const promoPart = promoCents > 0
+          ? ` − 活动/其他立减 ${centsToYuanText(promoCents)}`
+          : promoCents < 0
+            ? ` + 其他调增 ${centsToYuanText(Math.abs(promoCents))}`
+            : ''
+        const uocNotes = []
+        if (unpaidOrCancelled.cancelledOrders > 0) {
+          uocNotes.push(`已取消 ${unpaidOrCancelled.cancelledOrders} 笔（原商品额 ${unpaidOrCancelled.cancelledGoodsYuan}，运费 ${unpaidOrCancelled.cancelledShippingYuan}）`)
+        }
+        if (unpaidOrCancelled.pendingPaymentOrders > 0) {
+          uocNotes.push(`待支付 ${unpaidOrCancelled.pendingPaymentOrders} 笔（原商品额 ${unpaidOrCancelled.pendingPaymentGoodsYuan}）`)
+        }
+        const amountEquation = `已支付 ${totalsOut.paidOrders} 笔：商品原价 ${totalsOut.goodsYuan} − 优惠券抵扣 ${totalsOut.discountYuan}${promoPart} + 运费 ${totalsOut.shippingYuan} = 实付总额 ${totalsOut.grossYuan} − 退款 ${totalsOut.refundYuan} = 净实收 ${totalsOut.paidYuan}（主金额均不含取消/未付单）${uocNotes.length > 0 ? `；另含${uocNotes.join('、')}` : ''}`
+
         const out = {
           ok: true,
           mode: 'drilldown',
           groupBy: data.groupBy,
           deliveryType: data.deliveryType || deliveryType,
+          appliedFilters,
           filters: data.filters || { deliveryType, status: statusFilter },
+          deliveryTypeCounts,
           range: data.range,
           unit: '元（yuan）',
           privacyNotice,
           archiveLatestImportedAt: data.archiveLatestImportedAt || null,
           truncated: Boolean(data.truncated),
           freshnessNote: '小程序订单来自本地只读归档镜像（每 5 分钟定时同步，无变化行不刷新 importedAt，故 archiveLatestImportedAt 表示最近一次订单新增/变更写入时间）',
-          totals: {
-            orders: data.totals?.orders ?? 0,
-            paidOrders: data.totals?.paidOrders ?? 0,
-            cancelled: data.totals?.cancelled ?? 0,
-            goodsYuan: centsToYuanText(data.totals?.goodsCents),
-            shippingYuan: centsToYuanText(data.totals?.shippingCents),
-            discountYuan: centsToYuanText(data.totals?.discountCents),
-            totalYuan: centsToYuanText(data.totals?.totalCents),
-            grossYuan: centsToYuanText(data.totals?.grossCents),
-            paidYuan: centsToYuanText(data.totals?.paidCents),
-            refundYuan: centsToYuanText(data.totals?.refundCents),
-            refundedOrders: data.totals?.refundedOrders ?? 0,
-            refundRatePct: data.totals?.refundRate != null ? `${data.totals.refundRate}%` : null,
-            avgOrderYuan: centsToYuanText(data.totals?.avgOrderCents),
-            freeShippingOrders: data.totals?.freeShippingOrders ?? 0,
-            paidShippingOrders: data.totals?.paidShippingOrders ?? 0,
-            couponOrders: data.totals?.couponOrders ?? 0,
-            couponPaidOrders: data.totals?.couponPaidOrders ?? 0,
-            couponDrivenRevenueYuan: centsToYuanText(data.totals?.couponDrivenRevenueCents),
-            giftOrders: data.totals?.giftOrders ?? 0,
-            giftQtyTotal: data.totals?.giftQtyTotal ?? 0,
-          },
+          amountEquation,
+          totals: totalsOut,
+          unpaidOrCancelled,
           fulfillmentSummary: data.fulfillmentSummary || null,
           deliverySummary: formatDeliveryRows(data.deliverySummary),
           couponOverview: data.couponOverview

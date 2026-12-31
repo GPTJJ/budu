@@ -68,7 +68,19 @@ function jsonSafeReplacer(_key, value) {
   return value
 }
 
-function safeCompactValue(value, depth = 0) {
+const PRIORITY_TOTAL_KEYS = [
+  'orders',
+  'paidOrders',
+  'cancelled',
+  'paidYuan',
+  'grossYuan',
+  'refundYuan',
+  'goodsYuan',
+  'discountYuan',
+  'shippingYuan',
+]
+
+function safeCompactValue(value, depth = 0, maxKeys = 8, priorityKeys = null) {
   if (value === null || value === undefined) return value
   if (typeof value === 'bigint') return Number(value)
   if (typeof value === 'number' || typeof value === 'boolean') return value
@@ -83,13 +95,20 @@ function safeCompactValue(value, depth = 0) {
   if (typeof value === 'object') {
     const out = {}
     let count = 0
-    for (const [k, v] of Object.entries(value)) {
+    const entries = Object.entries(value)
+    const ordered = Array.isArray(priorityKeys) && priorityKeys.length > 0
+      ? [
+          ...priorityKeys.filter((k) => Object.prototype.hasOwnProperty.call(value, k)).map((k) => [k, value[k]]),
+          ...entries.filter(([k]) => !priorityKeys.includes(k)),
+        ]
+      : entries
+    for (const [k, v] of ordered) {
       if (SENSITIVE_SUMMARY_KEYS.has(k)) continue
       const next = safeCompactValue(v, depth + 1)
       if (next !== undefined && next !== '' && next !== null) {
         out[k] = next
         count += 1
-        if (count >= 8) break
+        if (count >= maxKeys) break
       }
     }
     return count > 0 ? out : undefined
@@ -122,7 +141,9 @@ export function buildToolSummaryForStorage(toolExecutions = []) {
     const factSummary = {}
     if (typeof r.ok === 'boolean') factSummary.ok = r.ok
     if (r.range && typeof r.range === 'object') factSummary.range = safeCompactValue(r.range)
-    if (r.filters && typeof r.filters === 'object') factSummary.filters = safeCompactValue(r.filters)
+    if (r.appliedFilters && typeof r.appliedFilters === 'object') factSummary.appliedFilters = safeCompactValue(r.appliedFilters, 0, 8)
+    if (r.filters && typeof r.filters === 'object') factSummary.filters = safeCompactValue(r.filters, 0, 8)
+    if (r.deliveryTypeCounts && typeof r.deliveryTypeCounts === 'object') factSummary.deliveryTypeCounts = safeCompactValue(r.deliveryTypeCounts, 0, 4)
     if (typeof r.groupBy === 'string') factSummary.groupBy = r.groupBy
     if (typeof r.storeName === 'string' && r.storeName) factSummary.storeName = r.storeName.slice(0, 40)
     if (typeof r.date === 'string' && r.date) factSummary.date = r.date
@@ -131,7 +152,7 @@ export function buildToolSummaryForStorage(toolExecutions = []) {
     if (typeof r.actionId === 'string' && r.actionId) factSummary.actionId = r.actionId
     if (r.code && typeof r.code === 'string') factSummary.code = r.code
     if (r.totals && typeof r.totals === 'object') {
-      const compactTotals = safeCompactValue(r.totals)
+      const compactTotals = safeCompactValue(r.totals, 0, 10, PRIORITY_TOTAL_KEYS)
       if (compactTotals) factSummary.totals = compactTotals
     }
     items.push({

@@ -1245,6 +1245,13 @@ function aggregateArchivePeriod(archiveRows = []) {
   let totalCents = 0
   let discountCents = 0
   let refundCents = 0
+  let promoAdjustCents = 0
+  let cancelledGoodsCents = 0
+  let cancelledShippingCents = 0
+  let cancelledTotalCents = 0
+  let pendingPaymentOrders = 0
+  let pendingPaymentGoodsCents = 0
+  let pendingPaymentTotalCents = 0
   let freeShippingOrders = 0
   let paidShippingOrders = 0
   let shippedOrders = 0
@@ -1305,7 +1312,6 @@ function aggregateArchivePeriod(archiveRows = []) {
     const rowCouponName = String(row.couponName || '').trim()
     const rowCouponTplId = String(row.couponTemplateId || '').trim()
     const hasCoupon = rowDiscount > 0 || Boolean(rowCouponName) || Boolean(rowCouponTplId)
-    discountCents += rowDiscount
     let couponBucket = null
     if (hasCoupon) {
       couponOrders += 1
@@ -1322,7 +1328,6 @@ function aggregateArchivePeriod(archiveRows = []) {
       }
       couponBucket = byCoupon.get(cKey)
       couponBucket.orders += 1
-      couponBucket.discountCents += rowDiscount
     }
 
     const rowWxStatusRaw = String(row.wechatShippingStatus || '').trim().toUpperCase()
@@ -1378,16 +1383,10 @@ function aggregateArchivePeriod(archiveRows = []) {
       pickupBucket.orders += 1
     }
 
-    goodsCents += Number(row.goodsCents || 0)
-    const rowShipping = Number(row.shippingCents || 0)
-    shippingCents += rowShipping
-    totalCents += Number(row.totalCents || 0)
-    if (dType === 'delivery') {
-      if (rowShipping > 0) paidShippingOrders += 1
-      else freeShippingOrders += 1
-    } else if (rowShipping > 0) {
-      paidShippingOrders += 1
-    }
+    const rowGoods = Math.max(0, Number(row.goodsCents || 0))
+    const rowShipping = Math.max(0, Number(row.shippingCents || 0))
+    const rowTotal = Math.max(0, Number(row.totalCents || 0))
+    const rowPaidAmount = Math.max(0, Number(row.paidCents || 0))
 
     if (row.shippedAt) {
       shippedOrders += 1
@@ -1419,8 +1418,9 @@ function aggregateArchivePeriod(archiveRows = []) {
       byCancelReason.get(reason).orders += 1
     }
 
-    const rowRefund = Number(row.refundCents || 0)
+    const rowRefund = Math.max(0, Number(row.refundCents || 0))
     const isRefunded = status === 'REFUNDED' || rowRefund > 0
+    const effectiveRefund = (status === 'REFUNDED' && rowRefund === 0) ? rowPaidAmount : rowRefund
     if (isRefunded) {
       refundedOrders += 1
       dayBucket.refundedOrders += 1
@@ -1431,13 +1431,13 @@ function aggregateArchivePeriod(archiveRows = []) {
       }
       const rfBucket = byRefundStatus.get(status)
       rfBucket.orders += 1
-      rfBucket.refundCents += rowRefund
+      rfBucket.refundCents += effectiveRefund
     }
-    refundCents += rowRefund
-    dayBucket.refundCents += rowRefund
-    stBucket.refundCents += rowRefund
-    dBucket.refundCents += rowRefund
-    storeBucket.refundCents += rowRefund
+    refundCents += effectiveRefund
+    dayBucket.refundCents += effectiveRefund
+    stBucket.refundCents += effectiveRefund
+    dBucket.refundCents += effectiveRefund
+    storeBucket.refundCents += effectiveRefund
 
     const isPaid = Boolean(row.paidAt) || (status !== 'PENDING_PAYMENT' && status !== 'CANCELLED' && Number(row.paidCents || 0) > 0)
     if (isPaid) {
@@ -1446,11 +1446,21 @@ function aggregateArchivePeriod(archiveRows = []) {
       dBucket.paidOrders += 1
       storeBucket.paidOrders += 1
       carrierBucket.paidOrders += 1
-      const amount = Number(row.paidCents || 0)
-      const net = Math.max(0, amount - (status === 'REFUNDED' && rowRefund === 0 ? amount : rowRefund))
-      grossCents += amount
+      goodsCents += rowGoods
+      shippingCents += rowShipping
+      totalCents += rowTotal
+      discountCents += rowDiscount
+      promoAdjustCents += (rowGoods - rowDiscount + rowShipping) - rowPaidAmount
+      if (dType === 'delivery') {
+        if (rowShipping > 0) paidShippingOrders += 1
+        else freeShippingOrders += 1
+      } else if (rowShipping > 0) {
+        paidShippingOrders += 1
+      }
+      const net = Math.max(0, rowPaidAmount - effectiveRefund)
+      grossCents += rowPaidAmount
       paidCents += net
-      dayBucket.grossCents += amount
+      dayBucket.grossCents += rowPaidAmount
       dayBucket.paidCents += net
       stBucket.paidCents += net
       dBucket.paidCents += net
@@ -1460,6 +1470,7 @@ function aggregateArchivePeriod(archiveRows = []) {
         couponPaidOrders += 1
         couponDrivenRevenueCents += net
         couponBucket.paidOrders += 1
+        couponBucket.discountCents += rowDiscount
         couponBucket.drivenRevenueCents += net
       }
       if (pickupBucket) {
@@ -1480,6 +1491,14 @@ function aggregateArchivePeriod(archiveRows = []) {
         p.orders += 1
         p.amountCents += Number(item?.lineAmountCent ?? item?.lineAmountCents ?? 0) || 0
       }
+    } else if (status === 'CANCELLED') {
+      cancelledGoodsCents += rowGoods
+      cancelledShippingCents += rowShipping
+      cancelledTotalCents += rowTotal
+    } else {
+      pendingPaymentOrders += 1
+      pendingPaymentGoodsCents += rowGoods
+      pendingPaymentTotalCents += rowTotal
     }
   }
 
@@ -1496,6 +1515,7 @@ function aggregateArchivePeriod(archiveRows = []) {
       shippingCents,
       totalCents,
       discountCents,
+      promoAdjustCents,
       grossCents,
       paidCents,
       refundCents,
@@ -1509,6 +1529,15 @@ function aggregateArchivePeriod(archiveRows = []) {
       couponDrivenRevenueCents,
       giftOrders,
       giftQtyTotal,
+    },
+    unpaidOrCancelled: {
+      cancelledOrders: cancelled,
+      cancelledGoodsCents,
+      cancelledShippingCents,
+      cancelledTotalCents,
+      pendingPaymentOrders,
+      pendingPaymentGoodsCents,
+      pendingPaymentTotalCents,
     },
     fulfillmentSummary: {
       shippedOrders,
@@ -1720,10 +1749,37 @@ export async function buildOnlineCatalogDrilldown(user, {
   const deliverySummary = [...current.byDelivery.values()].sort(
     (a, b) => (DELIVERY_SORT_ORDER[a.deliveryType] ?? 9) - (DELIVERY_SORT_ORDER[b.deliveryType] ?? 9),
   )
+  const appliedFilters = {
+    storeName: storeFilter || '全部门店',
+    startDate: startStr,
+    endDate: endStr,
+    deliveryType: validDelivery,
+    deliveryLabel: validDelivery === 'all' ? '全部配送方式' : (ARCHIVE_DELIVERY_LABEL[validDelivery] || '未标记'),
+    status: validStatus,
+    ...(carrierFilter ? { carrier: carrierFilter } : {}),
+  }
+  const deliveryTypeCounts = {
+    pickup: {
+      label: ARCHIVE_DELIVERY_LABEL.pickup || '门店自提',
+      orders: current.byDelivery.get('pickup')?.orders ?? 0,
+      paidOrders: current.byDelivery.get('pickup')?.paidOrders ?? 0,
+    },
+    delivery: {
+      label: ARCHIVE_DELIVERY_LABEL.delivery || '快递配送',
+      orders: current.byDelivery.get('delivery')?.orders ?? 0,
+      paidOrders: current.byDelivery.get('delivery')?.paidOrders ?? 0,
+    },
+    unknown: {
+      label: ARCHIVE_DELIVERY_LABEL.unknown || '未标记',
+      orders: current.byDelivery.get('unknown')?.orders ?? 0,
+      paidOrders: current.byDelivery.get('unknown')?.paidOrders ?? 0,
+    },
+  }
   const result = {
     ok: true,
     groupBy: validGroup,
     deliveryType: validDelivery,
+    appliedFilters,
     filters: {
       deliveryType: validDelivery,
       status: validStatus,
@@ -1734,6 +1790,8 @@ export async function buildOnlineCatalogDrilldown(user, {
     archiveLatestImportedAt: latestImported ? new Date(latestImported).toISOString() : null,
     truncated: archiveRows.length >= 3000,
     totals: current.totals,
+    unpaidOrCancelled: current.unpaidOrCancelled,
+    deliveryTypeCounts,
     fulfillmentSummary: current.fulfillmentSummary,
     deliverySummary,
     couponOverview: current.couponOverview,

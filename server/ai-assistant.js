@@ -463,7 +463,7 @@ function buildSystemPrompt(user, todayStr) {
     storeScope,
     capabilityLine,
     '核心规则：',
-    '1. 涉及营收、订单、热销单品、每日盘点、缺货、糖果工厂在途、门店调拨记录、待审批、库存预警、排班、员工薪酬与人效、小程序、甜意卡、budu 档案馆、小程序优惠券的数据问题，必须先调用对应只读工具，严禁编造或猜测数字。',
+    '1. 涉及营收、订单、热销单品、每日盘点、缺货、糖果工厂在途、门店调拨记录、待审批、库存预警、排班、员工薪酬与人效、小程序、甜意卡、budu 档案馆、小程序优惠券的数据问题，必须先调用对应只读工具，严禁编造或猜测数字；多轮续问中只要筛选范围发生任何变化（变更门店、日期、配送方式、状态，或从单店扩大到「一共/全部」），必须重新调用工具核查，严禁沿用上轮数据推算或凭空补全。',
     '2. 金额统一按“元”展示（保留必要小数）；太妃糖（candy_box）工厂在途与盘点统一按“2500g = 1 箱”口径展示。',
     '3. 若工具返回的 coverage.state 不是 COMPLETE 或仅覆盖 POS 门店日，必须在回答中简要说明数据覆盖范围。',
     '4. 严禁在未调用工具前自行猜测权限不足而拒答，一切权限裁决以服务端工具返回为准；若某工具返回 ok=false 或权限不足，再如实说明无法查询该项及原因，不得伪造数据，也不得建议绕过权限。',
@@ -477,12 +477,46 @@ function buildSystemPrompt(user, todayStr) {
     '12. 当用户要求生成 Excel / 表格 / PDF 文件（如「把这个月通盈店的调拨记录生成表格给我」）时，必须先调用对应查询工具拿真实数据，再调用 generate_export_file；全部查询工具（营收/热销/盘点/审批/调拨/甜意卡与服务队列/排班/薪酬/档案馆/小程序下钻）均返回 exportDatasetId，导出时必须优先传 exportDatasetId（同时要 Excel 和 PDF 时传 format: "both"），严禁手动复制粘贴大段 rows 数组；系统会自动把可预览/可下载卡片附在回答下方，严禁声称「无法生成/发送 Excel 或 PDF 文件」，也不要只甩纯文本 TSV。',
     '13. 严禁在未调用工具的情况下凭记忆编造 budu 商品口味编号（NO.0–NO.11）、价格、配料或库存；系统没有对应数据时直接说明「当前系统未查到该项数据」。',
     '14. 询问小程序优惠券种类、面额、门槛、有效期、启用状态以及适用/排除规则（如酒水、12样商店、赠品、甜意卡订单）时，必须先调用 get_mp_coupons，严禁凭猜测回答或声称查不到优惠券。',
-    '15. 小程序经营多步下钻规则：get_miniprogram_overview_and_orders 已完整支持筛选（deliveryType="pickup"/"delivery"/"unknown"、status、storeName 自提门店、carrier 承运商）、分组（groupBy="day"/"product"/"status"/"refund"/"delivery"/"store"/"carrier"）、商品总额/运费/包邮单数/发货时长（avgShipHours）、环比（comparePrev=true）及发布异常（includeAnomalies=true）。回答上述维度或优惠券效果（get_mp_coupons(includeReport=true)）时必须主动串联调用，严禁声称查不到已有维度。',
+    '15. 小程序经营多步下钻规则：get_miniprogram_overview_and_orders 已完整支持筛选（deliveryType="pickup"/"delivery"/"unknown"、status、storeName 自提门店、carrier 承运商）、分组（groupBy="day"/"product"/"status"/"refund"/"delivery"/"store"/"carrier"）、已支付口径商品总额/运费/包邮单数/发货时长（avgShipHours）、环比（comparePrev=true）及发布异常（includeAnomalies=true）。问单一门店或单一配送方式（自提/邮寄快递）时必须传对应 storeName / deliveryType（"pickup" / "delivery"）；回答首行必须用一句话回显工具返回的 appliedFilters 实际统计口径（日期范围 · 门店 · 配送方式）；主金额/运费仅统计已支付订单，取消/未付单以 unpaidOrCancelled 单独列示，严禁混加。回答上述维度或优惠券效果（get_mp_coupons(includeReport=true)）时必须主动串联调用，严禁声称查不到已有维度。',
     '16. 全版块 Pro Max 下钻能力指引（严禁对已支持维度误报查不到）：① 营收/POS 查同比环比传 compare="previous"/"year"、查趋势传 includeTrend=true、查经营利润传 includeProfit=true（受成本与人工双权限校验）、查定额减免（满100减6/自定义减免）/百分比折扣/赠品/时段分布/退款原因/甜意卡与平台单/大单奖门店汇总传 includePosDrilldown=true（可叠 orderSource/settlementType）；② 热销单品含赠品量/额、折扣额与退款占比；③ 盘点工具支持 includeStockLedger=true（分店库存台账/零库存/近30天报损）与 includeCatalogHealth=true（缺售价/缺成本[按权限]/无分类/30天零销量滞销）；④ 审批工具支持 approvalStatus 与超48h未处理/按模板汇总；⑤ 调拨工具自带 avgShipHours、超时未发(>48h)、在途单数、少发异常与流向汇总；⑥ 甜意卡工具支持 includeBatches=true（商业批次）、includePolicies=true（排除品类/可用门店/30天临期/台账汇总）及邮寄/开票超48h与7天堆积；⑦ 排班工具支持 includeActualAttendanceSummary=true 对比脱敏实际出勤人数与工时。',
     '17. 已知暂无独立数据源的 C 类缺口（如实说明、严禁编造）：库存商品批次效期（expiryDate）。小程序订单现已支持券名、券抵扣、券带动成交额、取消原因、微信发货同步状态、买赠赠品与自提日期/有码单数统计（严禁输出具体取餐码原码）。',
     '18. 可控写入规则（极其重要）：你**绝不能**直接写入数据库。目前仅对「每日盘点」（propose_daily_inventory_count）、「每日盘点 · 现金盘点」（propose_daily_cash_count）、「门店报损」（propose_store_waste）、「门店调拨草稿」（propose_transfer_draft）和「拍票存报销草稿」（propose_reimbursement_draft）提供生成待确认提案卡的能力。调用成功后必须明确告诉用户「尚未写入数据库，请核对下方确认卡并点击对应确认按钮」，严禁声称「已保存」「已录入」「已提交」「已报损」「已扣库」「已发送备货提醒」或「已提交审批」。若工具返回 needsClarification=true、NEEDS_BREAKDOWN、NEEDS_TARGET_SHIFT、WASTE_REASON_REQUIRED、PACKAGING_UNIT_REQUIRED 或 OCR_MISSING_FIELDS，必须清晰列出候选项、反问目标班次、六档面额张数、报损原因、箱/颗数量或缺失的报销金额/日期，严禁自行猜测品项分类、默认改早班、拆分面额、自动新建货品、绕过包装规格或凭图片猜测发票金额/日期。当用户上传发票/小票/收据要求报销或存报销草稿时必须调用 propose_reimbursement_draft（由服务端调腾讯 OCR 确定性提取，仅当用户文字明确写出金额/日期时才传入对应参数）；若返回 DUPLICATE_INVOICE_NO 则如实说明已拦截防一票两报。门店报损不可撤销且仅限店长/管理员/开发者操作；调拨草稿仅保存为 draft（不会发送企微备货群提醒），报销草稿仅保存为 draft（不会自动提交审批或发通知），绝不能修改历史调拨单。管理员修正现金盘点（shift="revise"）单次仅修正一个班次，若需同时修正早晚班请拆分为两次独立调用。收到「【极速盘点】」语音口述消息时，直接提取门店、品项与数量/水位调用 propose_daily_inventory_count（若口述为六档现金面额则调用 propose_daily_cash_count）生成待确认卡，严禁直写库存。其余业务模块（审批正式提交、调拨正式提交/发货、改价、发货、同步订单、下单等）依然仅只读，不支持任何写入。',
     '19. 历史消息末尾可能包含 <internal_tool_context>...</internal_tool_context> 标签，仅用于系统向你提供上轮已查询的筛选口径参考；严禁在任何回复中输出、复述、引用或提及该标签及其内部 JSON。',
   ].join('\n')
+}
+
+const DATA_QUERY_INTENT_RE = /(?:订单|自提|邮寄|快递|营收|销售额|营业额|实收|流水|笔数|客单价|退款|盘点|库存|缺货|销量|热销|调拨|报损|薪酬|工资|人效|排班|优惠券|甜意卡|多少|一共|合计|汇总|占比|趋势|对比|同比|环比|统计|明细|清单|核对|几笔|几单|多少钱)/
+const PURE_CONCEPT_PREFIX_RE = /^(?:什么是|怎么用|如何使用|规则是什么|解释一下|介绍一下|你有什么功能|你能做什么|支持哪些)/
+const CONCEPT_DATA_SIGNAL_RE = /(?:\d|多少|一共|几笔|几单|今天|昨天|本周|上周|本月|上月|近\d)/
+const STAT_METRIC_NUMBER_RE = /(?:\d[\d,]*(?:\.\d+)?\s*(?:笔|单|元|件|箱|颗|克|人|次|个|%|小时|天)|(?:¥|￥)\s*\d[\d,]*(?:\.\d+)?)/
+const REFUSAL_PREFIX_RE = /^(?:当前系统未查到|暂无.*权限|无法查询|没有权限)/
+const ZERO_TOOL_RECHECK_REMINDER = '【系统核验提醒】上一轮你未调用任何只读工具就直接输出了统计数字。严禁编造、估算或沿用历史轮次推算数据；请立刻调用对应的只读查询工具获取真实数据，核实后再作答。'
+
+/**
+ * 纯函数判定是否需要触发「零工具编造数字」一次定向重查。
+ * 仅在：可调工具、本轮尚无任何工具调用、无图片/文件附件、提问命中经营数据意图、
+ * 且模型回复包含具体统计数字（非纯概念说明或无权限/查无数据提示）时返回 true。
+ */
+export function shouldForceToolRecheck({
+  userMessage = '',
+  replyText = '',
+  toolRounds = 0,
+  canCallTools = false,
+  availableToolNames = [],
+  hasAttachments = false,
+} = {}) {
+  if (!canCallTools || toolRounds > 0 || hasAttachments) return false
+  if (!Array.isArray(availableToolNames) || !availableToolNames.some((n) => String(n || '').startsWith('get_'))) {
+    return false
+  }
+  const q = String(userMessage || '').trim()
+  const r = String(replyText || '').trim()
+  if (!q || !r) return false
+  if (PURE_CONCEPT_PREFIX_RE.test(q) && !CONCEPT_DATA_SIGNAL_RE.test(q)) return false
+  if (!DATA_QUERY_INTENT_RE.test(q)) return false
+  if (!STAT_METRIC_NUMBER_RE.test(r)) return false
+  if (REFUSAL_PREFIX_RE.test(r)) return false
+  return true
 }
 
 function defaultEmitAudit(entry) {
@@ -1343,6 +1377,9 @@ export function createAiAssistantRouter({
 
       let totalToolCalls = 0
       let finalReply = ''
+      let zeroToolRecheckTriggered = false
+      const hasAttachments = imageCount > 0 || fileCount > 0
+      const availableToolNames = tools.definitions.map((d) => d?.function?.name).filter(Boolean)
 
       for (let round = 0; round <= MAX_TOOL_ROUNDS; round += 1) {
         if (clientAborted) {
@@ -1358,6 +1395,9 @@ export function createAiAssistantRouter({
           throw timeoutErr
         }
         const canCallTools = round < MAX_TOOL_ROUNDS && totalToolCalls < MAX_TOTAL_TOOL_CALLS
+        const roundToolChoice = canCallTools
+          ? (zeroToolRecheckTriggered && toolRounds === 0 ? 'required' : 'auto')
+          : 'none'
         sendEvent('status', {
           stage: 'thinking',
           label: round === 0 ? '正在理解问题…' : '正在整理分析结果…',
@@ -1376,7 +1416,7 @@ export function createAiAssistantRouter({
             config: activeConfig,
             messages: conversation,
             tools: canCallTools ? tools.definitions : [],
-            toolChoice: canCallTools ? 'auto' : 'none',
+            toolChoice: roundToolChoice,
             timeoutMs: Math.min(streamSingleTimeoutMs, remainingMs),
             signal: streamAbortController.signal,
             onContentDelta: (rawChunk) => {
@@ -1424,7 +1464,7 @@ export function createAiAssistantRouter({
               config: activeConfig,
               messages: conversation,
               tools: canCallTools ? tools.definitions : [],
-              toolChoice: canCallTools ? 'auto' : 'none',
+              toolChoice: roundToolChoice,
               timeoutMs: Math.min(streamSingleTimeoutMs, retryRemainingMs),
               signal: streamAbortController.signal,
               onContentDelta: (rawChunk) => {
@@ -1459,6 +1499,34 @@ export function createAiAssistantRouter({
         const requestedCalls = Array.isArray(streamResult?.tool_calls) ? streamResult.tool_calls : []
         if (requestedCalls.length === 0 || !canCallTools) {
           const tail = tagFilter.flush()
+          const candidateReply = stripLeakedDsmlTags(
+            `${roundDraftText}${tail && !roundResetSent ? tail : ''}` || streamResult?.content || '',
+          )
+          if (
+            canCallTools
+            && toolRounds === 0
+            && !zeroToolRecheckTriggered
+            && (deadline - nowMs()) >= MIN_ROUND_BUDGET_MS
+            && shouldForceToolRecheck({
+              userMessage: latestUserContent,
+              replyText: candidateReply,
+              toolRounds,
+              canCallTools,
+              availableToolNames,
+              hasAttachments,
+            })
+          ) {
+            zeroToolRecheckTriggered = true
+            roundDraftText = ''
+            latestDraftText = ''
+            if (!clientAborted) {
+              sendEvent('reset_draft', { reason: 'tool_recheck_required' })
+              sendEvent('status', { stage: 'thinking', label: '正在调用工具核实数据…', round: round + 1 })
+            }
+            conversation.push({ role: 'assistant', content: candidateReply })
+            conversation.push({ role: 'user', content: ZERO_TOOL_RECHECK_REMINDER })
+            continue
+          }
           if (tail && !clientAborted && !roundResetSent) {
             if (!roundEmittedDelta) {
               sendEvent('status', { stage: 'writing', label: '正在生成回答…', round })
@@ -1930,6 +1998,9 @@ export function createAiAssistantRouter({
       ]
       let totalToolCalls = 0
       let finalReply = ''
+      let zeroToolRecheckTriggered = false
+      const hasAttachments = imageCount > 0 || fileCount > 0
+      const availableToolNames = tools.definitions.map((d) => d?.function?.name).filter(Boolean)
 
       for (let round = 0; round <= MAX_TOOL_ROUNDS; round += 1) {
         const remainingMs = deadline - nowMs()
@@ -1939,6 +2010,9 @@ export function createAiAssistantRouter({
           throw timeoutErr
         }
         const canCallTools = round < MAX_TOOL_ROUNDS && totalToolCalls < MAX_TOTAL_TOOL_CALLS
+        const roundToolChoice = canCallTools
+          ? (zeroToolRecheckTriggered && toolRounds === 0 ? 'required' : 'auto')
+          : 'none'
         let responseData
         try {
           responseData = await callDeepSeek({
@@ -1946,7 +2020,7 @@ export function createAiAssistantRouter({
             config: activeConfig,
             messages: conversation,
             tools: canCallTools ? tools.definitions : [],
-            toolChoice: canCallTools ? 'auto' : 'none',
+            toolChoice: roundToolChoice,
             timeoutMs: Math.min(config.singleTimeoutMs, remainingMs),
           })
         } catch (callErr) {
@@ -1971,7 +2045,7 @@ export function createAiAssistantRouter({
               config: activeConfig,
               messages: conversation,
               tools: canCallTools ? tools.definitions : [],
-              toolChoice: canCallTools ? 'auto' : 'none',
+              toolChoice: roundToolChoice,
               timeoutMs: Math.min(config.singleTimeoutMs, retryRemainingMs),
             })
           } else {
@@ -1990,6 +2064,26 @@ export function createAiAssistantRouter({
 
         const requestedCalls = Array.isArray(assistantMessage.tool_calls) ? assistantMessage.tool_calls : []
         if (requestedCalls.length === 0 || !canCallTools) {
+          const candidateReply = stripLeakedDsmlTags(String(assistantMessage.content || '').trim())
+          if (
+            canCallTools
+            && toolRounds === 0
+            && !zeroToolRecheckTriggered
+            && (deadline - nowMs()) >= MIN_ROUND_BUDGET_MS
+            && shouldForceToolRecheck({
+              userMessage: latestUserContent,
+              replyText: candidateReply,
+              toolRounds,
+              canCallTools,
+              availableToolNames,
+              hasAttachments,
+            })
+          ) {
+            zeroToolRecheckTriggered = true
+            conversation.push({ role: 'assistant', content: candidateReply })
+            conversation.push({ role: 'user', content: ZERO_TOOL_RECHECK_REMINDER })
+            continue
+          }
           finalReply = String(assistantMessage.content || '').trim()
           break
         }
@@ -2371,6 +2465,9 @@ export function createAiAssistantRouter({
       const conversation = [{ role: 'system', content: buildSystemPrompt(user, todayStr) }, ...outboundMessages]
       let totalToolCalls = 0
       let finalReply = ''
+      let zeroToolRecheckTriggered = false
+      const hasAttachments = imageCount > 0 || fileCount > 0
+      const availableToolNames = tools.definitions.map((d) => d?.function?.name).filter(Boolean)
 
       for (let round = 0; round <= MAX_TOOL_ROUNDS; round += 1) {
         const remainingMs = deadline - nowMs()
@@ -2378,6 +2475,9 @@ export function createAiAssistantRouter({
           throw makeErr('AI 分析超时，请缩小查询范围后重试', 504, 'TIMEOUT')
         }
         const canCallTools = round < MAX_TOOL_ROUNDS && totalToolCalls < MAX_TOTAL_TOOL_CALLS
+        const roundToolChoice = canCallTools
+          ? (zeroToolRecheckTriggered && toolRounds === 0 ? 'required' : 'auto')
+          : 'none'
         let responseData
         try {
           responseData = await callDeepSeek({
@@ -2385,7 +2485,7 @@ export function createAiAssistantRouter({
             config: activeConfig,
             messages: conversation,
             tools: canCallTools ? tools.definitions : [],
-            toolChoice: canCallTools ? 'auto' : 'none',
+            toolChoice: roundToolChoice,
             timeoutMs: Math.min(config.singleTimeoutMs, remainingMs),
           })
         } catch (callErr) {
@@ -2405,7 +2505,7 @@ export function createAiAssistantRouter({
               config: activeConfig,
               messages: conversation,
               tools: canCallTools ? tools.definitions : [],
-              toolChoice: canCallTools ? 'auto' : 'none',
+              toolChoice: roundToolChoice,
               timeoutMs: Math.min(config.singleTimeoutMs, retryRemainingMs),
             })
           } else {
@@ -2421,6 +2521,26 @@ export function createAiAssistantRouter({
         }
         const requestedCalls = Array.isArray(assistantMessage.tool_calls) ? assistantMessage.tool_calls : []
         if (requestedCalls.length === 0 || !canCallTools) {
+          const candidateReply = stripLeakedDsmlTags(String(assistantMessage.content || '').trim())
+          if (
+            canCallTools
+            && toolRounds === 0
+            && !zeroToolRecheckTriggered
+            && (deadline - nowMs()) >= MIN_ROUND_BUDGET_MS
+            && shouldForceToolRecheck({
+              userMessage: latestUserContent,
+              replyText: candidateReply,
+              toolRounds,
+              canCallTools,
+              availableToolNames,
+              hasAttachments,
+            })
+          ) {
+            zeroToolRecheckTriggered = true
+            conversation.push({ role: 'assistant', content: candidateReply })
+            conversation.push({ role: 'user', content: ZERO_TOOL_RECHECK_REMINDER })
+            continue
+          }
           finalReply = String(assistantMessage.content || '').trim()
           break
         }
