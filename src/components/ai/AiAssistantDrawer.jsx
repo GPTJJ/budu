@@ -1046,6 +1046,8 @@ export default function AiAssistantDrawer({
   const [voiceQuickCountMode, setVoiceQuickCountMode] = useState(false)
   const [voicePhase, setVoicePhase] = useState('idle') // 'idle' | 'requesting_permission' | 'recording' | 'transcribing'
   const [recordingSeconds, setRecordingSeconds] = useState(0)
+  const [vadStatus, setVadStatus] = useState('listening') // 'listening' | 'speaking' | 'silence_countdown'
+  const [transcribeReason, setTranscribeReason] = useState('') // '' | 'silence' | 'max_duration' | 'manual'
   const [holdCancelIntent, setHoldCancelIntent] = useState(false)
   const [holdHint, setHoldHint] = useState('')
   const requestingMic = voicePhase === 'requesting_permission'
@@ -1103,6 +1105,8 @@ export default function AiAssistantDrawer({
     }
     updateVoicePhase('idle')
     setRecordingSeconds(0)
+    setVadStatus('listening')
+    setTranscribeReason('')
   }
 
   useEffect(() => {
@@ -1561,6 +1565,7 @@ export default function AiAssistantDrawer({
       onFinally: () => {
         window.clearTimeout(timeoutId)
         if (transcribeAbortRef.current === controller) transcribeAbortRef.current = null
+        setTranscribeReason('')
         updateVoicePhase('idle')
       },
       onAutoSend: async (prompt) => {
@@ -1577,24 +1582,28 @@ export default function AiAssistantDrawer({
     })
   }
 
-  const stopRecordingAndTranscribe = async ({ autoSendQuickCount = false } = {}) => {
+  const stopRecordingAndTranscribe = async ({ autoSendQuickCount = false, reason = 'manual' } = {}) => {
     const active = recorderRef.current
     if (!active) return
     recorderRef.current = null
     holdPointerIdRef.current = null
     holdCancelIntentRef.current = false
     setHoldCancelIntent(false)
+    setVadStatus('listening')
+    setTranscribeReason(reason)
     // 直接进入 transcribing，消除 WAV 编码短窗闪烁回 idle 造成的重复按下竞态。
     updateVoicePhase('transcribing')
     setRecordingSeconds(0)
     try {
       const result = await active.stop()
       if (!result?.blob) {
+        setTranscribeReason('')
         updateVoicePhase('idle')
         return
       }
       await uploadWavAndFillInput(result.blob, { autoSendQuickCount })
     } catch (err) {
+      setTranscribeReason('')
       updateVoicePhase('idle')
       setError(err?.message || '录音失败，请重试')
     }
@@ -1606,6 +1615,8 @@ export default function AiAssistantDrawer({
     holdReleasedDuringAuthRef.current = true
     holdCancelIntentRef.current = false
     setHoldCancelIntent(false)
+    setVadStatus('listening')
+    setTranscribeReason('')
     const active = recorderRef.current
     recorderRef.current = null
     updateVoicePhase('idle')
@@ -1744,15 +1755,34 @@ export default function AiAssistantDrawer({
     holdReleasedDuringAuthRef.current = false
     setHoldHint('')
     setError('')
+    setVadStatus('listening')
+    setTranscribeReason('')
     updateVoicePhase('requesting_permission')
     const recorder = createWavRecorder({
       maxSeconds: MAX_RECORD_SECONDS,
+      vad: true,
       onTick: (sec) => {
         if (holdSessionIdRef.current === sessionId) setRecordingSeconds(sec)
       },
-      onAutoStop: () => {
-        if (holdSessionIdRef.current === sessionId) {
-          void stopRecordingAndTranscribe({ autoSendQuickCount: false })
+      onVadChange: ({ hasSpoken, isSilentAfterSpeech, silenceProgress }) => {
+        if (holdSessionIdRef.current !== sessionId || voicePhaseRef.current !== 'recording') return
+        if (!hasSpoken) {
+          setVadStatus('listening')
+        } else if (isSilentAfterSpeech && silenceProgress >= 0.25) {
+          setVadStatus('silence_countdown')
+        } else {
+          setVadStatus('speaking')
+        }
+      },
+      onAutoStop: ({ reason } = {}) => {
+        if (holdSessionIdRef.current === sessionId && voicePhaseRef.current === 'recording') {
+          void stopRecordingAndTranscribe({ autoSendQuickCount: false, reason: reason || 'max_duration' })
+        }
+      },
+      onNoSpeechTimeout: () => {
+        if (holdSessionIdRef.current === sessionId && voicePhaseRef.current === 'recording') {
+          cancelRecording()
+          setHoldHint('未检测到语音，已自动取消')
         }
       },
     })
@@ -2676,12 +2706,20 @@ export default function AiAssistantDrawer({
                     <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-rose-500" />
                     <span className="truncate font-medium tabular-nums">
                       正在录音 {formatRecordTimer(recordingSeconds)} / {formatRecordTimer(MAX_RECORD_SECONDS)}
+                      {' · '}
+                      {vadStatus === 'silence_countdown'
+                        ? '静音自动转写中…'
+                        : vadStatus === 'speaking'
+                          ? '说完自动转写'
+                          : '请说话'}
                     </span>
                   </>
                 ) : (
                   <>
                     <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-budu-600" />
-                    <span className="truncate font-medium">正在转写语音…</span>
+                    <span className="truncate font-medium">
+                      {transcribeReason === 'silence' ? '静音自动转写中…' : '正在转写语音…'}
+                    </span>
                   </>
                 )}
               </div>
@@ -2696,7 +2734,7 @@ export default function AiAssistantDrawer({
                   </button>
                   <button
                     type="button"
-                    onClick={() => void stopRecordingAndTranscribe()}
+                    onClick={() => void stopRecordingAndTranscribe({ autoSendQuickCount: false, reason: 'manual' })}
                     className="rounded-lg bg-[#EA0029] px-2 py-1 text-[11px] font-medium text-white transition hover:opacity-90"
                   >
                     完成转写

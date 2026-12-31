@@ -154,7 +154,124 @@ export async function runVoiceTranscribeFlow({
   }
 }
 
-export function createWavRecorder({ maxSeconds = DEFAULT_MAX_SECONDS, onTick, onAutoStop } = {}) {
+export const DEFAULT_VAD_CONFIG = {
+  speechThreshold: 0.022, // 基础人声 RMS 阈值
+  silenceThreshold: 0.015, // 基础静音 RMS 阈值（带滞回）
+  minSpeechMs: 160, // 持续超过阈值 >150ms 才标记 hasSpoken = true
+  silenceAutoStopMs: 1650, // 开口后连续静音 1.65s 自动停录转写
+  noSpeechTimeoutMs: 8000, // 未检测到有效人声 8s 自动取消防挂起
+  maxNoiseFloor: 0.025, // 底噪估计上限，避免高噪环境吞掉正常语音
+  speechNoiseMultiplier: 2.0, // 自适应人声阈值 = max(speechThreshold, noiseFloor * 2.0)
+  silenceNoiseMultiplier: 1.35, // 自适应静音阈值 = max(silenceThreshold, noiseFloor * 1.35)
+}
+
+export function computeRms(samples) {
+  if (!samples || !samples.length) return 0
+  let sumSquares = 0
+  for (let i = 0; i < samples.length; i += 1) {
+    const v = samples[i]
+    sumSquares += v * v
+  }
+  return Math.sqrt(sumSquares / samples.length)
+}
+
+export function createSilenceVadState(options = {}) {
+  return {
+    elapsedMs: 0,
+    hasSpoken: false,
+    speechActiveMs: 0,
+    silenceMs: 0,
+    noiseFloor: null,
+    triggered: false,
+    config: { ...DEFAULT_VAD_CONFIG, ...options },
+  }
+}
+
+/** 评估单帧 RMS 音量并推进静音检测状态（纯函数，不修改入参 state）。 */
+export function evaluateVadFrame(state, { rms = 0, frameDurationMs = 0 } = {}) {
+  const cfg = state.config || DEFAULT_VAD_CONFIG
+  if (state.triggered) {
+    return {
+      nextState: state,
+      action: 'none',
+      hasSpoken: state.hasSpoken,
+      isSilentAfterSpeech: false,
+      silenceProgress: state.hasSpoken ? 1 : 0,
+    }
+  }
+
+  const dt = Math.max(0, Number(frameDurationMs) || 0)
+  const level = Math.max(0, Number(rms) || 0)
+  const floor = state.noiseFloor ?? 0
+  const effectiveSpeechThreshold = Math.min(0.06, Math.max(cfg.speechThreshold, floor * cfg.speechNoiseMultiplier))
+  const effectiveSilenceThreshold = Math.min(0.04, Math.max(cfg.silenceThreshold, floor * cfg.silenceNoiseMultiplier))
+
+  const elapsedMs = state.elapsedMs + dt
+  let { hasSpoken, speechActiveMs, silenceMs, noiseFloor } = state
+  let triggered = false
+  let action = 'none'
+
+  if (!hasSpoken) {
+    if (level >= effectiveSpeechThreshold) {
+      speechActiveMs += dt
+      if (speechActiveMs >= cfg.minSpeechMs) {
+        hasSpoken = true
+        silenceMs = 0
+      }
+    } else {
+      speechActiveMs = 0
+      const clamped = Math.min(level, cfg.maxNoiseFloor)
+      noiseFloor = noiseFloor === null ? clamped : (noiseFloor * 0.85 + clamped * 0.15)
+      if (elapsedMs >= cfg.noSpeechTimeoutMs) {
+        action = 'no_speech_timeout'
+        triggered = true
+      }
+    }
+  } else if (level >= effectiveSpeechThreshold) {
+    // 句间短停顿后继续说话，重置静音计时
+    silenceMs = 0
+  } else if (level < effectiveSilenceThreshold || silenceMs > 0) {
+    // 低于静音阈值，或处于滞回带且已进入静音阶段
+    silenceMs += dt
+    if (silenceMs >= cfg.silenceAutoStopMs) {
+      action = 'auto_stop'
+      triggered = true
+    }
+  } else {
+    // 处于滞回带且尚未进入静音（语音尾音）
+    silenceMs = 0
+  }
+
+  const nextState = {
+    elapsedMs,
+    hasSpoken,
+    speechActiveMs,
+    silenceMs,
+    noiseFloor,
+    triggered,
+    config: cfg,
+  }
+  const silenceProgress = hasSpoken
+    ? (action === 'auto_stop' ? 1 : Math.min(1, silenceMs / cfg.silenceAutoStopMs))
+    : 0
+
+  return {
+    nextState,
+    action,
+    hasSpoken,
+    isSilentAfterSpeech: hasSpoken && silenceMs > 0,
+    silenceProgress,
+  }
+}
+
+export function createWavRecorder({
+  maxSeconds = DEFAULT_MAX_SECONDS,
+  onTick,
+  onAutoStop,
+  vad = null,
+  onVadChange,
+  onNoSpeechTimeout,
+} = {}) {
   let stream = null
   let audioCtx = null
   let sourceNode = null
@@ -162,6 +279,9 @@ export function createWavRecorder({ maxSeconds = DEFAULT_MAX_SECONDS, onTick, on
   let gainNode = null
   let tickTimer = null
   let autoStopTimer = null
+  let noSpeechTimer = null
+  let vadState = null
+  let lastVadReportKey = ''
   let startedAt = 0
   let chunks = []
   let totalSamples = 0
@@ -177,6 +297,12 @@ export function createWavRecorder({ maxSeconds = DEFAULT_MAX_SECONDS, onTick, on
       window.clearTimeout(autoStopTimer)
       autoStopTimer = null
     }
+    if (noSpeechTimer) {
+      window.clearTimeout(noSpeechTimer)
+      noSpeechTimer = null
+    }
+    vadState = null
+    lastVadReportKey = ''
     try {
       if (processorNode) {
         processorNode.onaudioprocess = null
@@ -292,12 +418,56 @@ export function createWavRecorder({ maxSeconds = DEFAULT_MAX_SECONDS, onTick, on
     totalSamples = 0
     startedAt = Date.now()
 
+    if (vad) {
+      vadState = createSilenceVadState(typeof vad === 'object' ? vad : {})
+      lastVadReportKey = ''
+      noSpeechTimer = window.setTimeout(() => {
+        if (stopped || !vadState || vadState.hasSpoken || vadState.triggered) return
+        vadState = { ...vadState, triggered: true }
+        onNoSpeechTimeout?.()
+      }, vadState.config.noSpeechTimeoutMs)
+    }
+
     processorNode.onaudioprocess = (event) => {
       if (stopped) return
       const input = event.inputBuffer.getChannelData(0)
       if (!input || input.length === 0) return
       chunks.push(new Float32Array(input))
       totalSamples += input.length
+
+      if (vadState && !vadState.triggered) {
+        const rms = computeRms(input)
+        const frameDurationMs = (input.length / (inputSampleRate || TARGET_SAMPLE_RATE)) * 1000
+        const evalRes = evaluateVadFrame(vadState, { rms, frameDurationMs })
+        vadState = evalRes.nextState
+        if (vadState.hasSpoken && noSpeechTimer) {
+          window.clearTimeout(noSpeechTimer)
+          noSpeechTimer = null
+        }
+        const bucket = Math.floor(evalRes.silenceProgress * 4)
+        const reportKey = `${evalRes.hasSpoken ? 1 : 0}:${evalRes.isSilentAfterSpeech ? 1 : 0}:${bucket}`
+        if (reportKey !== lastVadReportKey) {
+          lastVadReportKey = reportKey
+          onVadChange?.({
+            hasSpoken: evalRes.hasSpoken,
+            isSilentAfterSpeech: evalRes.isSilentAfterSpeech,
+            silenceProgress: evalRes.silenceProgress,
+          })
+        }
+        if (evalRes.action === 'auto_stop') {
+          if (noSpeechTimer) {
+            window.clearTimeout(noSpeechTimer)
+            noSpeechTimer = null
+          }
+          onAutoStop?.({ reason: 'silence' })
+        } else if (evalRes.action === 'no_speech_timeout') {
+          if (noSpeechTimer) {
+            window.clearTimeout(noSpeechTimer)
+            noSpeechTimer = null
+          }
+          onNoSpeechTimeout?.()
+        }
+      }
     }
 
     sourceNode.connect(processorNode)
@@ -310,7 +480,7 @@ export function createWavRecorder({ maxSeconds = DEFAULT_MAX_SECONDS, onTick, on
       onTick?.(elapsed)
     }, 250)
     autoStopTimer = window.setTimeout(() => {
-      if (!stopped) onAutoStop?.()
+      if (!stopped) onAutoStop?.({ reason: 'max_duration' })
     }, maxSeconds * 1000)
     return { aborted: false }
   }
