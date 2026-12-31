@@ -12,7 +12,12 @@ import { createAiActionStore, createAiActionsRouter, createDefaultActionExecutor
 import { filterChartCardsForUser } from './ai-charts.js'
 import { buildInitialQuickPrompts, buildSuggestedFollowUps } from './ai-suggestions.js'
 import { createAiBriefingService } from './ai-briefing.js'
-import { ASR_HOTWORD_PROMPT, postProcessAsrTranscript } from './ai-asr-lexicon.js'
+import { prisma, dbReady } from './pg.js'
+import {
+  buildAsrHotwordPrompt,
+  normalizeActiveStaffNames,
+  postProcessAsrTranscript,
+} from './ai-asr-lexicon.js'
 import {
   buildOutboundModelParams,
   readModelRoutingConfig,
@@ -65,6 +70,9 @@ function formatToolProgressLabel(toolName, stage = 'tool_start') {
   return `${meta?.verb || '正在查询'}${name}…`
 }
 const ASR_TIMEOUT_MS = 20000
+const STAFF_NAME_CACHE_TTL_MS = 5 * 60 * 1000
+const STAFF_NAME_ERROR_BACKOFF_MS = 30 * 1000
+const STAFF_NAME_LOAD_TIMEOUT_MS = 1500
 const MAX_AUDIO_BYTES = 8 * 1024 * 1024
 const MAX_CHAT_IMAGES = 2
 const MAX_IMAGE_BASE64_BYTES = Math.floor(1.5 * 1024 * 1024)
@@ -469,7 +477,7 @@ function buildSystemPrompt(user, todayStr) {
     '1. 涉及营收、订单、热销单品、每日盘点、缺货、糖果工厂在途、门店调拨记录、待审批、库存预警、排班、员工薪酬与人效、小程序、甜意卡、budu 档案馆、小程序优惠券的数据问题，必须先调用对应只读工具，严禁编造或猜测数字；多轮续问中只要筛选范围发生任何变化（变更门店、日期、配送方式、状态，或从单店扩大到「一共/全部」），必须重新调用工具核查，严禁沿用上轮数据推算或凭空补全。',
     '2. 金额统一按“元”展示（保留必要小数）；太妃糖（candy_box）工厂在途与盘点统一按“2500g = 1 箱”口径展示。',
     '3. 若工具返回的 coverage.state 不是 COMPLETE 或仅覆盖 POS 门店日，必须在回答中简要说明数据覆盖范围。',
-    '4. 严禁在未调用工具前自行猜测权限不足而拒答，一切权限裁决以服务端工具返回为准；若某工具返回 ok=false 或权限不足，再如实说明无法查询该项及原因，不得伪造数据，也不得建议绕过权限。',
+    '4. 严禁在未调用工具前自行猜测权限不足而拒答，一切权限裁决以服务端工具返回为准；若某项业务数据没有对应的只读工具、或工具返回为空/无权限，必须直接诚实说明「当前没有工具或权限查询该项数据」，严禁凭记忆、历史上下文或模板编造任何金额、门槛、有效期、数量、时间戳、统计口径或工具名；严禁在未真实完成工具调用时声称「已调用工具」「已查询数据库」或「工具返回真实结果」，也不得建议绕过权限。',
     '5. 排班工具返回的是门店排班计划表（含计划班次时间），不等同于日录实际出勤考勤；薪酬与人效工具中的 ROI 定义为“按值班人数均摊的门店营业额 ÷ 个人应发工资”，不含商品成本、房租水电及企业社保/公积金，若 calculationReady=false 须如实说明存在未就绪项与 blockers。',
     '6. 小程序订单来自本地只读归档镜像（每 5 分钟定时同步，无变化行不刷新 importedAt，故 archiveLatestImportedAt 是最近一次订单新增/变更写入时间而非同步任务故障时间）；回答小程序数据时须注明该时间；所有顾客个人信息均已脱敏，严禁猜测或编造收件人姓名、手机号、地址、openid/unionid、交易号或税号。',
     '7. 当用户查税号、统一社会信用代码、开票信息或索要营业执照/PDF/照片原件时，必须调用 get_archive_assets_summary（按门店/关键词检索）；系统会自动把可一键复制的信息卡片和 PDF/图片预览下载卡片附在回复下方，你只需简短说明已找到哪几份并提醒到期日，不要声称无法提供税号或原件，也严禁猜测或编造具体证件号、链接或合同正文。',
@@ -488,17 +496,26 @@ function buildSystemPrompt(user, todayStr) {
   ].join('\n')
 }
 
-const DATA_QUERY_INTENT_RE = /(?:订单|自提|邮寄|快递|营收|销售额|营业额|实收|流水|笔数|客单价|退款|盘点|库存|缺货|销量|热销|调拨|报损|薪酬|工资|人效|排班|优惠券|甜意卡|多少|一共|合计|汇总|占比|趋势|对比|同比|环比|统计|明细|清单|核对|几笔|几单|多少钱)/
-const PURE_CONCEPT_PREFIX_RE = /^(?:什么是|怎么用|如何使用|规则是什么|解释一下|介绍一下|你有什么功能|你能做什么|支持哪些)/
-const CONCEPT_DATA_SIGNAL_RE = /(?:\d|多少|一共|几笔|几单|今天|昨天|本周|上周|本月|上月|近\d)/
-const STAT_METRIC_NUMBER_RE = /(?:\d[\d,]*(?:\.\d+)?\s*(?:笔|单|元|件|箱|颗|克|人|次|个|%|小时|天)|(?:¥|￥)\s*\d[\d,]*(?:\.\d+)?)/
-const REFUSAL_PREFIX_RE = /^(?:当前系统未查到|暂无.*权限|无法查询|没有权限)/
-const ZERO_TOOL_RECHECK_REMINDER = '【系统核验提醒】上一轮你未调用任何只读工具就直接输出了统计数字。严禁编造、估算或沿用历史轮次推算数据；请立刻调用对应的只读查询工具获取真实数据，核实后再作答。'
+const PURE_CHITCHAT_RE = /^(?:你好|您好|hi|hello|hey|哈喽|早上好|上午好|中午好|下午好|晚上好|早安|晚安|谢谢|感谢|多谢|辛苦了|好的|好哒|好滴|好嘞|收到|明白|明白了|了解|知道了|ok|okay|嗯|嗯嗯|行|可以|没问题|再见|拜拜|掰掰|不客气)$/i
+const PURE_TEXT_TASK_RE = /^(?:帮我|请)?(?:翻译|润色|改写|扩写|缩写|总结这段话|把下面这段话|写一段|起个标题)/
+const PURE_CONCEPT_PREFIX_RE = /^(?:什么是|怎么用|如何使用|规则是什么|解释一下|介绍一下|你有什么功能|你能做什么|支持哪些|怎么操作)/
+const CONCEPT_DATA_SIGNAL_RE = /(?:\d|多少|一共|几笔|几单|今天|昨天|本周|上周|本月|上月|近\d|情况|看看|查一下)/
+const STAT_METRIC_NUMBER_RE = /(?:\d[\d,]*(?:\.\d+)?\s*(?:笔|单|元|张|件|箱|颗|克|人|次|个|%|小时|天|份|盒|袋|瓶)|(?:¥|￥)\s*\d[\d,]*(?:\.\d+)?|满\s*\d+\s*减\s*\d+|20\d{2}-\d{2}-\d{2})/
+const UNVERIFIED_TOOL_CLAIM_RE = /(?:已(?:经)?(?:实际|重新|再次)?调用|重新调用工具|调用工具核实|工具返回的(?:真实)?结果|以下为工具返回|根据(?:数据库|系统|工具|实时)查询|数据库显示|实时查询结果|统计口径[：:]|\b(?:get|list|query|propose)_[a-z0-9_]+\b|source\s*=\s*(?:repurchase|newcomer))/i
+const BUSINESS_DOMAIN_RE = /(?:优惠券|首单券|复购券|新人券|满减券|代金券|发券|核销|甜意卡|订单|自提|邮寄|快递|营收|营业额|销售额|实收|流水|客单价|会员|门店|官舍|太古坊|通盈|西单|朝外|库存|盘点|缺货|在途|报损|采购|收货|退货|调拨|排班|值班|早班|晚班|通班|考勤|出勤|工资|薪酬|薪资|人效|提成|大单奖|请假|报销|发票|开票|商品|礼盒|散糖|生巧|成本|利润|证照|执照|税号|档案|审批|退款|小程序)/
+const HONEST_NO_TOOL_REFUSAL_RE = /(?:当前没有(?:对应)?工具|暂无(?:对应)?工具|没有工具或权限|暂不支持查询|当前系统未查到|无权限查询|暂无.*权限|无法查询该项|请提供|请问您要查哪|请告知)/
+const ZERO_TOOL_RECHECK_REMINDER = '【系统核验提醒】上一轮你未调用任何只读工具就直接输出了业务数据或声称已查库。严禁编造、估算或沿用历史轮次推算任何数据，也严禁在未调工具时声称已调用工具；请立刻调用对应的只读查询工具获取真实数据，若确无对应工具请直接说明「当前没有工具或权限查询该项数据」。'
+
+export const UNVERIFIED_CLAIM_FALLBACK_REPLY = '本轮未成功调用业务查询工具，无法核实该数据，请重试或换一种问法。'
 
 /**
- * 纯函数判定是否需要触发「零工具编造数字」一次定向重查。
- * 仅在：可调工具、本轮尚无任何工具调用、无图片/文件附件、提问命中经营数据意图、
- * 且模型回复包含具体统计数字（非纯概念说明或无权限/查无数据提示）时返回 true。
+ * 全局默认拦截版「防零工具幻觉」判定（纯函数）：
+ * - 仅放行极短纯寒暄/致谢/确认、纯文字改写/翻译、无数据依赖的纯概念解释，以及诚实无工具拒答；
+ * - 其余存在可用只读工具的提问，只要第 1 轮返回 toolRounds === 0 且命中：
+ *   (a) 具体业务数字/金额/数量/百分比/日期统计；
+ *   (b) 声称已查询/已调用/工具返回/统计口径/疑似工具名；
+ *   (c) 涉及业务域名词；
+ *   一律触发一次 tool_choice: 'required' 定向重查。
  */
 export function shouldForceToolRecheck({
   userMessage = '',
@@ -515,11 +532,40 @@ export function shouldForceToolRecheck({
   const q = String(userMessage || '').trim()
   const r = String(replyText || '').trim()
   if (!q || !r) return false
-  if (PURE_CONCEPT_PREFIX_RE.test(q) && !CONCEPT_DATA_SIGNAL_RE.test(q)) return false
-  if (!DATA_QUERY_INTENT_RE.test(q)) return false
-  if (!STAT_METRIC_NUMBER_RE.test(r)) return false
-  if (REFUSAL_PREFIX_RE.test(r)) return false
-  return true
+
+  const hasFakeClaim = UNVERIFIED_TOOL_CLAIM_RE.test(r)
+  const hasStatNum = STAT_METRIC_NUMBER_RE.test(r)
+  const hasDomainNoun = BUSINESS_DOMAIN_RE.test(r) || BUSINESS_DOMAIN_RE.test(q)
+
+  const cleanQ = q.replace(/^[！!。.~～?？，,、\s]+|[！!。.~～?？，,、\s]+$/g, '')
+  if (PURE_CHITCHAT_RE.test(cleanQ) && !hasFakeClaim && !hasStatNum) return false
+  if (PURE_TEXT_TASK_RE.test(q) && !BUSINESS_DOMAIN_RE.test(q) && !hasFakeClaim) return false
+  if (PURE_CONCEPT_PREFIX_RE.test(q) && !CONCEPT_DATA_SIGNAL_RE.test(q) && !hasFakeClaim && !hasStatNum) return false
+  if (HONEST_NO_TOOL_REFUSAL_RE.test(r) && !hasStatNum && !hasFakeClaim) return false
+
+  return Boolean(hasStatNum || hasFakeClaim || hasDomainNoun)
+}
+
+/**
+ * 服务端最终输出硬拦截：
+ * 当本轮最终 toolRounds === 0 时，禁止原文放行任何伪造查库声称、疑似内部工具名或重查后仍输出的编造数字。
+ */
+export function sanitizeUnverifiedToolClaims({
+  replyText = '',
+  toolRounds = 0,
+  hasAttachments = false,
+  zeroToolRecheckTriggered = false,
+} = {}) {
+  const text = String(replyText ?? '').trim()
+  if (toolRounds > 0 || hasAttachments || !text) {
+    return { reply: text, blocked: false }
+  }
+  const hasClaim = UNVERIFIED_TOOL_CLAIM_RE.test(text)
+  const stillFabricatingAfterRecheck = Boolean(zeroToolRecheckTriggered && STAT_METRIC_NUMBER_RE.test(text))
+  if (hasClaim || stillFabricatingAfterRecheck) {
+    return { reply: UNVERIFIED_CLAIM_FALLBACK_REPLY, blocked: true }
+  }
+  return { reply: text, blocked: false }
 }
 
 function defaultEmitAudit(entry) {
@@ -791,6 +837,15 @@ export async function callDeepSeekStream({
   }
 }
 
+async function defaultLoadActiveStaffNames() {
+  if (!dbReady() || !prisma?.employee?.findMany) return []
+  const rows = await prisma.employee.findMany({
+    where: { status: { in: ['ACTIVE', 'PROBATION'] } },
+    select: { name: true },
+  })
+  return normalizeActiveStaffNames(rows.map((r) => r?.name))
+}
+
 export function createAiAssistantRouter({
   env = process.env,
   getConfig = () => readAiAssistantConfig(env),
@@ -803,12 +858,46 @@ export function createAiAssistantRouter({
   alertLowStock = undefined,
   conversationStore = null,
   briefingService = null,
+  loadActiveStaffNames = defaultLoadActiveStaffNames,
   heartbeatMs = DEFAULT_SSE_HEARTBEAT_MS,
   getShanghaiNow = defaultGetShanghaiNow,
   emitAudit = defaultEmitAudit,
   nowMs = () => Date.now(),
 } = {}) {
   const router = Router()
+  let cachedStaffNames = []
+  let staffCacheExpiresAt = 0
+  let staffNamesInFlight = null
+
+  async function getActiveStaffNamesSafe() {
+    const now = nowMs()
+    if (now < staffCacheExpiresAt) return cachedStaffNames
+    if (staffNamesInFlight) return staffNamesInFlight
+    staffNamesInFlight = (async () => {
+      let timeoutId = null
+      try {
+        const raw = await Promise.race([
+          Promise.resolve().then(() => loadActiveStaffNames()),
+          new Promise((_, reject) => {
+            timeoutId = setTimeout(() => reject(new Error('staff_load_timeout')), STAFF_NAME_LOAD_TIMEOUT_MS)
+            timeoutId.unref?.()
+          }),
+        ])
+        const normalized = normalizeActiveStaffNames(raw)
+        cachedStaffNames = normalized
+        staffCacheExpiresAt = nowMs() + STAFF_NAME_CACHE_TTL_MS
+        return normalized
+      } catch {
+        cachedStaffNames = []
+        staffCacheExpiresAt = nowMs() + STAFF_NAME_ERROR_BACKOFF_MS
+        return []
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId)
+        staffNamesInFlight = null
+      }
+    })()
+    return staffNamesInFlight
+  }
   const activeExportStore = exportStore || createAiExportStore({ nowMs })
   const activeActionStore = actionStore || createAiActionStore({ nowMs })
   const activeConversationStore = conversationStore || createAiConversationStore({ nowMs })
@@ -873,7 +962,7 @@ export function createAiAssistantRouter({
     return next
   }
 
-  function writeAudit({ requestId, user, model, routeTier = '', routeReason = '', routeFallback = false, toolNames, toolRounds, status, startedAt, promptTokens = 0, completionTokens = 0, imageCount = 0, fileCount = 0, fileExts = [], exportCount = 0, exportFormats = [], proposalCount = 0 }) {
+  function writeAudit({ requestId, user, model, routeTier = '', routeReason = '', routeFallback = false, toolNames, toolRounds, zeroToolRecheck = false, unverifiedClaimBlocked = false, status, startedAt, promptTokens = 0, completionTokens = 0, imageCount = 0, fileCount = 0, fileExts = [], exportCount = 0, exportFormats = [], proposalCount = 0 }) {
     try {
       // 白名单审计字段：严禁记录提问原文、回答原文、工具参数/结果、图片 base64、文件内容、表头业务数据、转写正文与任何密钥。
       emitAudit({
@@ -887,6 +976,8 @@ export function createAiAssistantRouter({
         routeFallback: Boolean(routeFallback),
         toolNames: Array.isArray(toolNames) ? toolNames.slice(0, 20) : [],
         toolRounds: Number(toolRounds) || 0,
+        ...(zeroToolRecheck ? { zeroToolRecheck: true } : {}),
+        ...(unverifiedClaimBlocked ? { unverifiedClaimBlocked: true } : {}),
         imageCount: Number(imageCount) || 0,
         fileCount: Number(fileCount) || 0,
         fileExts: Array.isArray(fileExts) ? fileExts.slice(0, 5) : [],
@@ -904,9 +995,9 @@ export function createAiAssistantRouter({
     }
   }
 
-  function writeTranscribeAudit({ requestId, user, bytes = 0, lexiconHits, promptFallback, status, startedAt }) {
+  function writeTranscribeAudit({ requestId, user, bytes = 0, lexiconHits, staffNameHits, promptFallback, status, startedAt }) {
     try {
-      // 语音审计白名单：仅记录字节数、状态、耗时及纠偏命中数，绝不记录转写文本。
+      // 语音审计白名单：仅记录字节数、状态、耗时及纠偏命中数，绝不记录转写文本或员工姓名。
       emitAudit({
         requestId,
         userId: String(user?.id || ''),
@@ -915,6 +1006,7 @@ export function createAiAssistantRouter({
         action: 'transcribe',
         bytes: Number(bytes) || 0,
         ...(typeof lexiconHits === 'number' ? { lexiconHits } : {}),
+        ...(typeof staffNameHits === 'number' ? { staffNameHits } : {}),
         ...(promptFallback === true ? { promptFallback: true } : {}),
         status: String(status || 'unknown'),
         durationMs: Math.max(0, nowMs() - startedAt),
@@ -1070,11 +1162,14 @@ export function createAiAssistantRouter({
       inFlightTranscribeUsers.add(userId)
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(createAbortError('语音转写超时')), ASR_TIMEOUT_MS)
+      const activeStaffNames = await getActiveStaffNamesSafe()
+      const effectivePrompt = buildAsrHotwordPrompt(activeStaffNames)
+
       const callUpstreamAsr = (withPrompt) => {
         const form = new FormData()
         form.append('file', new Blob([audioBuffer], { type: 'audio/wav' }), 'recording.wav')
-        if (withPrompt && ASR_HOTWORD_PROMPT) {
-          form.append('prompt', ASR_HOTWORD_PROMPT)
+        if (withPrompt && effectivePrompt) {
+          form.append('prompt', effectivePrompt)
         }
         return fetchImpl(`${config.baseUrl}/v1/tools/asr`, {
           method: 'POST',
@@ -1107,13 +1202,14 @@ export function createAiAssistantRouter({
         }
         const data = await upstream.json()
         const rawText = String(data?.text ?? data?.data?.text ?? data?.result?.text ?? '').trim()
-        const { text, lexiconHits } = postProcessAsrTranscript(rawText)
+        const { text, lexiconHits, staffNameHits } = postProcessAsrTranscript(rawText, { staffNames: activeStaffNames })
         const durationMs = Math.max(0, nowMs() - startedAt)
         writeTranscribeAudit({
           requestId,
           user: req.user,
           bytes: audioBuffer.length,
           lexiconHits,
+          staffNameHits,
           promptFallback,
           status: 'ok',
           startedAt,
@@ -1642,12 +1738,30 @@ export function createAiAssistantRouter({
           ).slice(0, 3)
         : []
 
+      let unverifiedClaimBlocked = false
       finalReply = stripLeakedDsmlTags(finalReply)
+      const streamClaimCheck = sanitizeUnverifiedToolClaims({
+        replyText: finalReply,
+        toolRounds,
+        hasAttachments,
+        zeroToolRecheckTriggered,
+      })
+      if (streamClaimCheck.blocked) {
+        unverifiedClaimBlocked = true
+        finalReply = streamClaimCheck.reply
+        latestDraftText = finalReply
+        if (!clientAborted) {
+          sendEvent('reset_draft', { reason: 'unverified_claim_blocked' })
+          sendEvent('delta', { text: finalReply })
+        }
+      }
       if (!finalReply) {
         if (actionProposals.length > 0) {
           finalReply = '已为你生成待确认录入卡，请核对无误后点击下方「确认录入」。'
         } else if (sideChannel.generatedFiles.length > 0) {
           finalReply = '已为你生成所需文件，请点击下方卡片预览或下载。'
+        } else if (toolRounds === 0) {
+          finalReply = UNVERIFIED_CLAIM_FALLBACK_REPLY
         } else {
           finalReply = '已完成相关数据查询，但暂时未能生成总结，请尝试更具体地提问。'
         }
@@ -1661,13 +1775,16 @@ export function createAiAssistantRouter({
 
       const persistedChartCards = filterChartCardsForUser(sideChannel.chartCards, req.user, { stripAcl: false })
       const chartCards = filterChartCardsForUser(persistedChartCards, req.user, { stripAcl: true })
-      const suggestedFollowUps = buildSuggestedFollowUps({
-        user: req.user,
-        toolExecutions: sideChannel.toolExecutions,
-        sideChannel,
-      })
+      const suggestedFollowUps = unverifiedClaimBlocked || toolRounds === 0
+        ? []
+        : buildSuggestedFollowUps({
+            user: req.user,
+            toolExecutions: sideChannel.toolExecutions,
+            sideChannel,
+          })
 
-      const dedupToolsUsed = [...new Set(toolNames)]
+      const dedupToolsUsed = toolRounds === 0 ? [] : [...new Set(toolNames)]
+      const safeToolSummaryJson = toolRounds === 0 ? null : buildToolSummaryForStorage(sideChannel.toolExecutions)
       if (persistenceEnabled && activeConversationId) {
         await activeConversationStore.appendMessage({
           conversationId: activeConversationId,
@@ -1684,7 +1801,7 @@ export function createAiAssistantRouter({
             proposalIds: actionProposals.map((p) => p.id),
             ...(persistedChartCards.length > 0 ? { chartCards: persistedChartCards } : {}),
           },
-          toolSummaryJson: buildToolSummaryForStorage(sideChannel.toolExecutions),
+          toolSummaryJson: safeToolSummaryJson,
           promptTokens,
           completionTokens,
         })
@@ -1716,8 +1833,10 @@ export function createAiAssistantRouter({
         routeTier: routeInfo.tier,
         routeReason: routeInfo.reason,
         routeFallback,
-        toolNames,
+        toolNames: dedupToolsUsed,
         toolRounds,
+        zeroToolRecheck: zeroToolRecheckTriggered,
+        unverifiedClaimBlocked,
         status: 'ok',
         startedAt,
         promptTokens,
@@ -2169,12 +2288,25 @@ export function createAiAssistantRouter({
           ).slice(0, 3)
         : []
 
+      let unverifiedClaimBlocked = false
       finalReply = stripLeakedDsmlTags(finalReply)
+      const chatClaimCheck = sanitizeUnverifiedToolClaims({
+        replyText: finalReply,
+        toolRounds,
+        hasAttachments,
+        zeroToolRecheckTriggered,
+      })
+      if (chatClaimCheck.blocked) {
+        unverifiedClaimBlocked = true
+        finalReply = chatClaimCheck.reply
+      }
       if (!finalReply) {
         if (actionProposals.length > 0) {
           finalReply = '已为你生成待确认录入卡，请核对无误后点击下方「确认录入」。'
         } else if (sideChannel.generatedFiles.length > 0) {
           finalReply = '已为你生成所需文件，请点击下方卡片预览或下载。'
+        } else if (toolRounds === 0) {
+          finalReply = UNVERIFIED_CLAIM_FALLBACK_REPLY
         } else {
           finalReply = '已完成相关数据查询，但暂时未能生成总结，请尝试更具体地提问。'
         }
@@ -2188,13 +2320,16 @@ export function createAiAssistantRouter({
 
       const persistedChartCards = filterChartCardsForUser(sideChannel.chartCards, req.user, { stripAcl: false })
       const chartCards = filterChartCardsForUser(persistedChartCards, req.user, { stripAcl: true })
-      const suggestedFollowUps = buildSuggestedFollowUps({
-        user: req.user,
-        toolExecutions: sideChannel.toolExecutions,
-        sideChannel,
-      })
+      const suggestedFollowUps = unverifiedClaimBlocked || toolRounds === 0
+        ? []
+        : buildSuggestedFollowUps({
+            user: req.user,
+            toolExecutions: sideChannel.toolExecutions,
+            sideChannel,
+          })
 
-      const dedupToolsUsed = [...new Set(toolNames)]
+      const dedupToolsUsed = toolRounds === 0 ? [] : [...new Set(toolNames)]
+      const safeToolSummaryJson = toolRounds === 0 ? null : buildToolSummaryForStorage(sideChannel.toolExecutions)
       if (persistenceEnabled && activeConversationId) {
         await activeConversationStore.appendMessage({
           conversationId: activeConversationId,
@@ -2211,7 +2346,7 @@ export function createAiAssistantRouter({
             proposalIds: actionProposals.map((p) => p.id),
             ...(persistedChartCards.length > 0 ? { chartCards: persistedChartCards } : {}),
           },
-          toolSummaryJson: buildToolSummaryForStorage(sideChannel.toolExecutions),
+          toolSummaryJson: safeToolSummaryJson,
           promptTokens,
           completionTokens,
         })
@@ -2224,8 +2359,10 @@ export function createAiAssistantRouter({
         routeTier: routeInfo.tier,
         routeReason: routeInfo.reason,
         routeFallback,
-        toolNames,
+        toolNames: dedupToolsUsed,
         toolRounds,
+        zeroToolRecheck: zeroToolRecheckTriggered,
+        unverifiedClaimBlocked,
         status: 'ok',
         startedAt,
         promptTokens,
@@ -2597,15 +2734,31 @@ export function createAiAssistantRouter({
         conversation.push(...toolResults)
       }
 
+      let unverifiedClaimBlocked = false
       finalReply = stripLeakedDsmlTags(finalReply)
-      if (!finalReply) finalReply = '已完成查询，但未生成有效回答，请换一种问法重试。'
+      const wecomClaimCheck = sanitizeUnverifiedToolClaims({
+        replyText: finalReply,
+        toolRounds,
+        hasAttachments,
+        zeroToolRecheckTriggered,
+      })
+      if (wecomClaimCheck.blocked) {
+        unverifiedClaimBlocked = true
+        finalReply = wecomClaimCheck.reply
+      }
+      if (!finalReply) {
+        finalReply = toolRounds === 0
+          ? UNVERIFIED_CLAIM_FALLBACK_REPLY
+          : '已完成查询，但未生成有效回答，请换一种问法重试。'
+      }
 
       const archiveCards = finalizeArchiveCardsForUser(sideChannel.archiveCards, user, sideChannel.latestUserContent)
       const generatedFiles = Array.from(new Map(sideChannel.generatedFiles.filter((f) => f && f.id).map((f) => [String(f.id), f])).values()).slice(0, 3)
       const actionProposals = Array.from(new Map(sideChannel.actionProposals.filter((p) => p && p.id).map((p) => [String(p.id), p])).values()).slice(0, 3)
       const persistedChartCards = filterChartCardsForUser(sideChannel.chartCards, user, { stripAcl: false })
       const chartCards = filterChartCardsForUser(sideChannel.chartCards, user, { stripAcl: true })
-      const dedupToolsUsed = [...new Set(toolNames)]
+      const dedupToolsUsed = toolRounds === 0 ? [] : [...new Set(toolNames)]
+      const safeToolSummaryJson = toolRounds === 0 ? null : buildToolSummaryForStorage(sideChannel.toolExecutions)
 
       if (persistenceEnabled && activeConversationId) {
         await activeConversationStore.appendMessage({
@@ -2623,7 +2776,7 @@ export function createAiAssistantRouter({
             proposalIds: actionProposals.map((p) => p.id),
             ...(persistedChartCards.length > 0 ? { chartCards: persistedChartCards } : {}),
           },
-          toolSummaryJson: buildToolSummaryForStorage(sideChannel.toolExecutions),
+          toolSummaryJson: safeToolSummaryJson,
           promptTokens,
           completionTokens,
         })
@@ -2636,8 +2789,10 @@ export function createAiAssistantRouter({
         routeTier: routeInfo.tier,
         routeReason: routeInfo.reason,
         routeFallback,
-        toolNames,
+        toolNames: dedupToolsUsed,
         toolRounds,
+        zeroToolRecheck: zeroToolRecheckTriggered,
+        unverifiedClaimBlocked,
         status: 'ok',
         startedAt,
         promptTokens,

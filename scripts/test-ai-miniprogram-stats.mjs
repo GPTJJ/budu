@@ -462,7 +462,7 @@ test('零工具编造数字护栏：纯函数判定 + /chat 与 /chat/stream 端
 
   assert.equal(shouldForceToolRecheck({
     userMessage: '什么是自提订单',
-    replyText: '自提订单是顾客线上下单后到店取货的订单，通常支持 7 天内取货。',
+    replyText: '自提订单是顾客线上下单后到店取货的订单。',
     toolRounds: 0,
     canCallTools: true,
     availableToolNames: toolsList,

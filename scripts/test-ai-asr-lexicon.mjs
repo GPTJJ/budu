@@ -2,7 +2,12 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import express from 'express'
-import { ASR_HOTWORD_PROMPT, postProcessAsrTranscript } from '../server/ai-asr-lexicon.js'
+import {
+  ASR_HOTWORD_PROMPT,
+  buildAsrHotwordPrompt,
+  getChineseCharPinyin,
+  postProcessAsrTranscript,
+} from '../server/ai-asr-lexicon.js'
 import { createAiAssistantRouter } from '../server/ai-assistant.js'
 
 const FAKE_KEY = 'sk-test-fake-asr-lexicon-key'
@@ -170,5 +175,197 @@ test('/api/v2/ai/transcribe：透传 prompt、执行纠偏、审计仅记 lexico
     const okAudit = audits.find((a) => a.action === 'transcribe' && a.status === 'ok')
     assert.equal(okAudit.promptFallback, true)
     assert.equal(okAudit.lexiconHits, 3)
+  }
+})
+
+test('零依赖汉字拼音查询：常用姓氏、lv/nv 与多音姓氏', () => {
+  assert.equal(getChineseCharPinyin('张'), 'zhang')
+  assert.equal(getChineseCharPinyin('章'), 'zhang')
+  assert.equal(getChineseCharPinyin('李'), 'li')
+  assert.equal(getChineseCharPinyin('理'), 'li')
+  assert.equal(getChineseCharPinyin('陈'), 'chen')
+  assert.equal(getChineseCharPinyin('程'), 'cheng')
+  assert.equal(getChineseCharPinyin('吕'), 'lv')
+  assert.equal(getChineseCharPinyin('律'), 'lv')
+  assert.equal(getChineseCharPinyin('陆'), 'lu')
+  assert.equal(getChineseCharPinyin('女'), 'nv')
+  assert.equal(getChineseCharPinyin('努'), 'nu')
+  assert.equal(getChineseCharPinyin('曾', true), 'zeng')
+  assert.equal(getChineseCharPinyin('曾', false), 'ceng')
+})
+
+test('buildAsrHotwordPrompt：仅内存中合并去重 2-4 字虚构姓名并遵守 maxChars 上限', () => {
+  const merged = buildAsrHotwordPrompt(['张三', '李四', '张三', 'a', '123', '王小明', '超长五个字姓名'])
+  assert.ok(merged.startsWith(ASR_HOTWORD_PROMPT))
+  assert.ok(merged.includes('张三'))
+  assert.ok(merged.includes('李四'))
+  assert.ok(merged.includes('王小明'))
+  assert.equal(merged.includes('超长五个字姓名'), false)
+  assert.equal(merged.includes('123'), false)
+  assert.equal(merged.split('张三').length - 1, 1)
+
+  const capped = buildAsrHotwordPrompt(['张三', '李四', '王小明'], { maxChars: ASR_HOTWORD_PROMPT.length + 4 })
+  assert.ok(capped.length <= ASR_HOTWORD_PROMPT.length + 4)
+})
+
+test('动态在职员工姓名同音/近音纠偏：纯假名正例命中与混合品牌词', () => {
+  const staff = ['张三', '李四', '王小明', '陈晓宇', '林思琪', '吕文博', '曾庆华']
+
+  const t1 = postProcessAsrTranscript('章三明天上早班', { staffNames: staff })
+  assert.equal(t1.text, '张三明天上早班')
+  assert.equal(t1.staffNameHits, 1)
+
+  const t2 = postProcessAsrTranscript('发给理四的工资提成', { staffNames: staff })
+  assert.equal(t2.text, '发给李四的工资提成')
+  assert.equal(t2.staffNameHits, 1)
+
+  const t3 = postProcessAsrTranscript('给王晓明排个通班', { staffNames: staff })
+  assert.equal(t3.text, '给王小明排个通班')
+  assert.equal(t3.staffNameHits, 1)
+
+  const t4 = postProcessAsrTranscript('陈小雨今天考勤如何', { staffNames: staff })
+  assert.equal(t4.text, '陈晓宇今天考勤如何')
+  assert.equal(t4.staffNameHits, 1)
+
+  const t5 = postProcessAsrTranscript('程晓宇本月大单奖多少', { staffNames: staff })
+  assert.equal(t5.text, '陈晓宇本月大单奖多少')
+  assert.equal(t5.staffNameHits, 1)
+
+  const t6 = postProcessAsrTranscript('凌思琪今天请假了吗', { staffNames: staff })
+  assert.equal(t6.text, '林思琪今天请假了吗')
+  assert.equal(t6.staffNameHits, 1)
+
+  const t7 = postProcessAsrTranscript('层庆华本月工资和律文博今天值班', { staffNames: staff })
+  assert.equal(t7.text, '曾庆华本月工资和吕文博今天值班')
+  assert.equal(t7.staffNameHits, 2)
+
+  // 品牌词 + 员工名同句混合纠偏
+  const t8 = postProcessAsrTranscript('又白帮我查关舍店王晓明本月提成', { staffNames: staff })
+  assert.equal(t8.text, '柚白帮我查官舍店王小明本月提成')
+  assert.equal(t8.lexiconHits, 2)
+  assert.equal(t8.staffNameHits, 1)
+})
+
+test('动态在职员工姓名防误伤：无锚词、高频词、品牌/门店词冲突、歧义与数字/单号', () => {
+  const staff = ['张三', '李四', '官宇', '太古', '王小明', '汪晓明']
+
+  // 2 字同音但无排班/考勤等锚词 -> 零误伤
+  const n1 = postProcessAsrTranscript('读一下这本书的章三章节', { staffNames: staff })
+  assert.equal(n1.text, '读一下这本书的章三章节')
+  assert.equal(n1.staffNameHits, 0)
+
+  // 固定高频词与业务词 -> 零误伤
+  for (const s of ['查一下历史订单记录', '查一下理事会通知', '本月营收和工资明细']) {
+    const res = postProcessAsrTranscript(s, { staffNames: staff })
+    assert.equal(res.text, s, `should not mutate: ${s}`)
+    assert.equal(res.staffNameHits, 0)
+  }
+
+  // 品牌/门店保护：即使虚构员工名与门店字重叠，绝不改写门店专名
+  const n2 = postProcessAsrTranscript('官舍店今天排班和太古坊今天请假', { staffNames: staff })
+  assert.equal(n2.text, '官舍店今天排班和太古坊今天请假')
+  assert.equal(n2.staffNameHits, 0)
+
+  // 多名同音/近音员工并存 -> 歧义跳过不瞎猜
+  const n3 = postProcessAsrTranscript('给王晓明排早班', { staffNames: staff })
+  assert.equal(n3.text, '给王晓明排早班')
+  assert.equal(n3.staffNameHits, 0)
+
+  // Tier 3：数字、日期、单号、SKU 绝不改写
+  const n4 = postProcessAsrTranscript('2026-12-31 单号 ORD-9981 工资 3985.50 元，BUDU-BOX-12', { staffNames: staff })
+  assert.equal(n4.text, '2026-12-31 单号 ORD-9981 工资 3985.50 元，BUDU-BOX-12')
+  assert.equal(n4.staffNameHits, 0)
+})
+
+test('/api/v2/ai/transcribe 动态员工姓名：5 分钟 TTL 缓存、DB 失败降级与审计零原文', async () => {
+  const devUser = { id: 'u-dev', username: 'dev', role: 'developer', status: 'active' }
+
+  // 1. 5 分钟 TTL 缓存 + 审计仅记录 staffNameHits（零姓名、零原文）
+  {
+    let clock = 1_700_000_000_000
+    let loaderCalls = 0
+    const audits = []
+    const seenPrompts = []
+    const router = createAiAssistantRouter({
+      env: { AI_ASSISTANT_ENABLED: '1', DEEPSEEK_API_KEY: FAKE_KEY, DEEPSEEK_BASE_URL: 'https://api.deepseek.com' },
+      nowMs: () => clock,
+      emitAudit: (entry) => audits.push(entry),
+      loadActiveStaffNames: async () => {
+        loaderCalls += 1
+        return ['王小明', '林思琪']
+      },
+      fetchImpl: async (_url, init) => {
+        seenPrompts.push(init.body?.get?.('prompt') || '')
+        return new Response(JSON.stringify({ text: '给王晓明排明天早班' }), { status: 200 })
+      },
+    })
+
+    await withServer(router, () => devUser, async (baseUrl) => {
+      // 第 1 次加载
+      const r1 = await fetch(`${baseUrl}/api/v2/ai/transcribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'audio/wav' },
+        body: buildTinyWavBuffer(512),
+      })
+      assert.equal(r1.status, 200)
+      assert.equal((await r1.json()).text, '给王小明排明天早班')
+
+      // 2 分钟内第 2 次命中缓存
+      clock += 2 * 60 * 1000
+      const r2 = await fetch(`${baseUrl}/api/v2/ai/transcribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'audio/wav' },
+        body: buildTinyWavBuffer(512),
+      })
+      assert.equal(r2.status, 200)
+      assert.equal(loaderCalls, 1)
+
+      // 超过 5 分钟 TTL 后刷新
+      clock += 4 * 60 * 1000
+      const r3 = await fetch(`${baseUrl}/api/v2/ai/transcribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'audio/wav' },
+        body: buildTinyWavBuffer(512),
+      })
+      assert.equal(r3.status, 200)
+      assert.equal(loaderCalls, 2)
+    })
+
+    assert.ok(seenPrompts[0].includes('王小明'))
+    assert.ok(seenPrompts[0].includes('林思琪'))
+    const okAudit = audits.find((a) => a.action === 'transcribe' && a.status === 'ok')
+    assert.equal(okAudit.staffNameHits, 1)
+    const auditRaw = JSON.stringify(audits)
+    assert.equal(auditRaw.includes('王小明'), false)
+    assert.equal(auditRaw.includes('王晓明'), false)
+    assert.equal(auditRaw.includes('林思琪'), false)
+  }
+
+  // 2. DB 失败时静默降级为空数组，绝不阻塞或打挂语音转写
+  {
+    const audits = []
+    const router = createAiAssistantRouter({
+      env: { AI_ASSISTANT_ENABLED: '1', DEEPSEEK_API_KEY: FAKE_KEY, DEEPSEEK_BASE_URL: 'https://api.deepseek.com' },
+      emitAudit: (entry) => audits.push(entry),
+      loadActiveStaffNames: async () => {
+        throw new Error('DB_CONNECTION_LOST')
+      },
+      fetchImpl: async () => new Response(JSON.stringify({ text: '关舍店王晓明早班' }), { status: 200 }),
+    })
+
+    await withServer(router, () => devUser, async (baseUrl) => {
+      const res = await fetch(`${baseUrl}/api/v2/ai/transcribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'audio/wav' },
+        body: buildTinyWavBuffer(512),
+      })
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.text, '官舍店王晓明早班') // 品牌词照常纠偏，不报错
+    })
+
+    const okAudit = audits.find((a) => a.action === 'transcribe' && a.status === 'ok')
+    assert.equal(okAudit.lexiconHits, 1)
+    assert.equal(okAudit.staffNameHits, 0)
   }
 })

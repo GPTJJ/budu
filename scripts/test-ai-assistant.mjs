@@ -1110,11 +1110,24 @@ test('长 assistant 历史消息放行追问、超 6000 字安全截断、商品
   assert.equal(alertsRaw.includes('BUDU-BOX-12'), false)
 
   const seenBodies = []
+  let mockCallCount = 0
   const router = createAiAssistantRouter({
     env: { AI_ASSISTANT_ENABLED: '1', DEEPSEEK_API_KEY: FAKE_KEY },
     toolRegistry: registry,
     fetchImpl: async (_url, init) => {
       seenBodies.push(JSON.parse(init.body))
+      mockCallCount += 1
+      if (mockCallCount === 1) {
+        return new Response(JSON.stringify({
+          choices: [{
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [{ id: 'top_1', type: 'function', function: { name: 'get_top_selling_products', arguments: '{}' } }],
+            },
+          }],
+        }), { status: 200 })
+      }
       return new Response(JSON.stringify({
         choices: [{ message: { role: 'assistant', content: '1. **12颗礼盒**：9件 · ¥621（5.96%）' } }],
       }), { status: 200 })
