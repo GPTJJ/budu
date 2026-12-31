@@ -8,6 +8,7 @@ import {
   computeRms,
   createSilenceVadState,
   evaluateVadFrame,
+  trimSilenceSamples,
   createWavRecorder,
 } from '../src/utils/aiMedia.js'
 
@@ -38,13 +39,14 @@ function makeAudioBuffer(amplitude, length = 4096) {
   }
 }
 
-function installFakeAudioEnv() {
+function installFakeAudioEnv({ hangClose = false } = {}) {
   const prevWindow = globalThis.window
   const prevNavigator = globalThis.navigator
   let nextTimerId = 1
   const timers = new Map()
   const clearedTimers = []
   const tracks = []
+  const processorBufferSizes = []
   let activeProcessor = null
 
   const fakeWindow = {
@@ -59,12 +61,14 @@ function installFakeAudioEnv() {
       }
       close() {
         this.state = 'closed'
+        if (hangClose) return new Promise(() => {})
         return Promise.resolve()
       }
       createMediaStreamSource() {
         return { connect() {}, disconnect() {} }
       }
-      createScriptProcessor() {
+      createScriptProcessor(bufferSize) {
+        processorBufferSizes.push(bufferSize)
         activeProcessor = {
           onaudioprocess: null,
           connect() {},
@@ -120,7 +124,8 @@ function installFakeAudioEnv() {
     timers,
     clearedTimers,
     tracks,
-    emitFrame(amplitude, length = 4096) {
+    processorBufferSizes,
+    emitFrame(amplitude, length = 2048) {
       activeProcessor?.onaudioprocess?.({ inputBuffer: makeAudioBuffer(amplitude, length) })
     },
     fireAllTimeouts() {
@@ -155,21 +160,22 @@ test('computeRms：空数组、全零与已知振幅', () => {
   assert.ok(Math.abs(computeRms(new Float32Array([0, 1, 0, -1])) - Math.SQRT1_2) < 1e-6)
 })
 
-test('VAD 纯函数：开口持续超过阈值后静音满 1.65s 自动停录且不重复触发', () => {
+test('VAD 纯函数：开口持续超过阈值后静音满 1.2s 自动停录且不重复触发', () => {
   const initial = createSilenceVadState()
+  assert.equal(DEFAULT_VAD_CONFIG.silenceAutoStopMs, 1200)
   // 200ms 人声（> 160ms）-> hasSpoken = true
   const afterSpeech = runFrames(initial, makeFrames(2, 0.08, 100))
   assert.equal(afterSpeech.state.hasSpoken, true)
   assert.equal(afterSpeech.state.silenceMs, 0)
   assert.deepEqual(afterSpeech.actions, [])
 
-  // 1600ms 静音（尚未满 1650ms）
-  const beforeStop = runFrames(afterSpeech.state, makeFrames(16, 0.004, 100))
+  // 1100ms 静音（尚未满 1200ms）
+  const beforeStop = runFrames(afterSpeech.state, makeFrames(11, 0.004, 100))
   assert.equal(beforeStop.state.triggered, false)
   assert.deepEqual(beforeStop.actions, [])
   assert.ok(beforeStop.last.silenceProgress > 0.9 && beforeStop.last.silenceProgress < 1)
 
-  // 再 100ms 静音（累计 1700ms >= 1650ms）-> auto_stop
+  // 再 100ms 静音（累计 1200ms >= 1200ms）-> auto_stop
   const stopped = evaluateVadFrame(beforeStop.state, { rms: 0.004, frameDurationMs: 100 })
   assert.equal(stopped.action, 'auto_stop')
   assert.equal(stopped.nextState.triggered, true)
@@ -207,7 +213,7 @@ test('VAD 纯函数：句间短停顿重置静音计时，说完后满阈值才�
   state = runFrames(state, makeFrames(3, 0.09, 100)).state
   assert.equal(state.hasSpoken, true)
 
-  // 句间换气 900ms（< 1650ms）
+  // 句间换气 900ms（< 1200ms）
   const pause = runFrames(state, makeFrames(9, 0.005, 100))
   assert.deepEqual(pause.actions, [])
   assert.equal(pause.state.silenceMs, 900)
@@ -217,8 +223,8 @@ test('VAD 纯函数：句间短停顿重置静音计时，说完后满阈值才�
   assert.equal(resumed.action, 'none')
   assert.equal(resumed.nextState.silenceMs, 0)
 
-  // 再次停顿 1700ms -> 触发 auto_stop
-  const finalStop = runFrames(resumed.nextState, makeFrames(17, 0.004, 100))
+  // 再次停顿 1200ms -> 触发 auto_stop
+  const finalStop = runFrames(resumed.nextState, makeFrames(12, 0.004, 100))
   assert.deepEqual(finalStop.actions, ['auto_stop'])
 })
 
@@ -252,14 +258,36 @@ test('VAD 纯函数：环境底噪自适应（门店底噪不误判为持续说�
   assert.deepEqual(spoken.actions, [])
 
   // 回落到门店底噪 0.018（低于自适应静音阈值 floor * 1.35 ≈ 0.0243）-> 正常累积静音并停录
-  const quietAgain = runFrames(spoken.state, makeFrames(17, 0.018, 100))
+  const quietAgain = runFrames(spoken.state, makeFrames(12, 0.018, 100))
   assert.deepEqual(quietAgain.actions, ['auto_stop'])
 })
 
-test('createWavRecorder：手动 stop 与 cancel 清理定时器并停止音轨，且极速盘点无 VAD', async () => {
-  // 1. vad: true 时手动 stop 优先取消定时器，不误触发 autoStop / noSpeechTimeout
+test('trimSilenceSamples：裁切首尾静音并保留 200ms 保护垫，全静音输入不清空', () => {
+  const sr = 16000
+  assert.equal(trimSilenceSamples(new Float32Array(0), sr).length, 0)
+
+  // 1s 开头静音 + 0.5s 语音 + 1.2s 尾部静音 = 2.7s（43200 samples）
+  const clip = new Float32Array(Math.round(sr * 2.7))
+  clip.fill(0.001)
+  const speechStart = sr * 1
+  const speechEnd = Math.round(sr * 1.5)
+  clip.fill(0.08, speechStart, speechEnd)
+
+  const trimmed = trimSilenceSamples(clip, sr)
+  // 预期保留 0.2s + 0.5s + 0.2s = 0.9s（14400 samples）
+  assert.equal(trimmed.length, 14400)
+  assert.ok(trimmed[Math.round(sr * 0.25)] > 0.05)
+
+  // 全静音输入：原样保留，绝不清空
+  const allQuiet = new Float32Array(sr)
+  allQuiet.fill(0.002)
+  assert.equal(trimSilenceSamples(allQuiet, sr).length, allQuiet.length)
+})
+
+test('createWavRecorder：2048 缓冲、非阻塞 audioCtx.close() 且手动 stop/cancel 彻底清理', async () => {
+  // 1. vad: true 时手动 stop 优先取消定时器、不阻塞挂起的 audioCtx.close()，并同步停音轨
   {
-    const env = installFakeAudioEnv()
+    const env = installFakeAudioEnv({ hangClose: true })
     const events = []
     try {
       const recorder = createWavRecorder({
@@ -270,8 +298,10 @@ test('createWavRecorder：手动 stop 与 cancel 清理定时器并停止音轨�
       })
       const startRes = await recorder.start()
       assert.equal(startRes.aborted, false)
-      // 采集 1 帧 4096 样本（256ms @ 16kHz）的语音，确保 durationSec >= 0.15
-      env.emitFrame(0.08, 4096)
+      assert.deepEqual(env.processorBufferSizes, [2048])
+      // 采集 2 帧 2048 样本（256ms @ 16kHz）的语音，确保 durationSec >= 0.15
+      env.emitFrame(0.08, 2048)
+      env.emitFrame(0.08, 2048)
       assert.ok(env.timers.size > 0)
 
       const result = await recorder.stop()
@@ -351,4 +381,5 @@ test('AiAssistantDrawer 护栏：仅普通点击录音启用 VAD，不影响按�
   assert.match(micSection, /未检测到语音，已自动取消/)
   assert.match(src, /静音自动转写中…/)
   assert.match(src, /完成转写/)
+  assert.match(src, /'Content-Type':\s*'audio\/wav'/)
 })

@@ -12,6 +12,7 @@ import { createAiActionStore, createAiActionsRouter, createDefaultActionExecutor
 import { filterChartCardsForUser } from './ai-charts.js'
 import { buildInitialQuickPrompts, buildSuggestedFollowUps } from './ai-suggestions.js'
 import { createAiBriefingService } from './ai-briefing.js'
+import { ASR_HOTWORD_PROMPT, postProcessAsrTranscript } from './ai-asr-lexicon.js'
 import {
   buildOutboundModelParams,
   readModelRoutingConfig,
@@ -157,6 +158,7 @@ export function readAiAssistantConfig(env = process.env) {
   const streamSingleTimeoutMs = parsePositiveInt(env.AI_ASSISTANT_STREAM_SINGLE_TIMEOUT_MS, DEFAULT_STREAM_SINGLE_TIMEOUT_MS, 1000, 90000)
   const streamTotalTimeoutMs = parsePositiveInt(env.AI_ASSISTANT_STREAM_TOTAL_TIMEOUT_MS, DEFAULT_STREAM_TOTAL_TIMEOUT_MS, 2000, 115000)
   const maxTokens = parsePositiveInt(env.DEEPSEEK_MAX_TOKENS, DEFAULT_MAX_TOKENS, 512, 8192)
+  const asrPromptEnabled = env.AI_ASR_PROMPT_ENABLED === undefined ? true : parseFlag(env.AI_ASR_PROMPT_ENABLED)
   const routing = readModelRoutingConfig(env, model)
   return {
     apiKey,
@@ -166,6 +168,7 @@ export function readAiAssistantConfig(env = process.env) {
     baseUrl,
     model,
     visionModel,
+    asrPromptEnabled,
     ...routing,
     dailyLimit,
     singleTimeoutMs,
@@ -901,9 +904,9 @@ export function createAiAssistantRouter({
     }
   }
 
-  function writeTranscribeAudit({ requestId, user, bytes = 0, status, startedAt }) {
+  function writeTranscribeAudit({ requestId, user, bytes = 0, lexiconHits, promptFallback, status, startedAt }) {
     try {
-      // 语音审计白名单：仅记录字节数、状态与耗时，绝不记录转写文本。
+      // 语音审计白名单：仅记录字节数、状态、耗时及纠偏命中数，绝不记录转写文本。
       emitAudit({
         requestId,
         userId: String(user?.id || ''),
@@ -911,6 +914,8 @@ export function createAiAssistantRouter({
         role: String(user?.role || ''),
         action: 'transcribe',
         bytes: Number(bytes) || 0,
+        ...(typeof lexiconHits === 'number' ? { lexiconHits } : {}),
+        ...(promptFallback === true ? { promptFallback: true } : {}),
         status: String(status || 'unknown'),
         durationMs: Math.max(0, nowMs() - startedAt),
         timestamp: new Date(nowMs()).toISOString(),
@@ -1065,25 +1070,54 @@ export function createAiAssistantRouter({
       inFlightTranscribeUsers.add(userId)
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(createAbortError('语音转写超时')), ASR_TIMEOUT_MS)
-      try {
+      const callUpstreamAsr = (withPrompt) => {
         const form = new FormData()
         form.append('file', new Blob([audioBuffer], { type: 'audio/wav' }), 'recording.wav')
-        const upstream = await fetchImpl(`${config.baseUrl}/v1/tools/asr`, {
+        if (withPrompt && ASR_HOTWORD_PROMPT) {
+          form.append('prompt', ASR_HOTWORD_PROMPT)
+        }
+        return fetchImpl(`${config.baseUrl}/v1/tools/asr`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${config.apiKey}` },
           body: form,
           signal: controller.signal,
         })
+      }
+
+      try {
+        const usePrompt = config.asrPromptEnabled !== false
+        let promptFallback = false
+        let upstream = await callUpstreamAsr(usePrompt)
+        if (usePrompt && (upstream.status === 400 || upstream.status === 422)) {
+          promptFallback = true
+          upstream = await callUpstreamAsr(false)
+        }
         if (!upstream.ok) {
           const status = upstream.status === 429 ? 429 : 502
           const msg = status === 429 ? '语音服务当前繁忙，请稍后再试' : '语音转写服务暂时不可用，请稍后重试'
-          writeTranscribeAudit({ requestId, user: req.user, bytes: audioBuffer.length, status: `upstream_${upstream.status}`, startedAt })
+          writeTranscribeAudit({
+            requestId,
+            user: req.user,
+            bytes: audioBuffer.length,
+            promptFallback,
+            status: `upstream_${upstream.status}`,
+            startedAt,
+          })
           return res.status(status).json({ error: msg })
         }
         const data = await upstream.json()
-        const text = String(data?.text ?? data?.data?.text ?? data?.result?.text ?? '').trim()
+        const rawText = String(data?.text ?? data?.data?.text ?? data?.result?.text ?? '').trim()
+        const { text, lexiconHits } = postProcessAsrTranscript(rawText)
         const durationMs = Math.max(0, nowMs() - startedAt)
-        writeTranscribeAudit({ requestId, user: req.user, bytes: audioBuffer.length, status: 'ok', startedAt })
+        writeTranscribeAudit({
+          requestId,
+          user: req.user,
+          bytes: audioBuffer.length,
+          lexiconHits,
+          promptFallback,
+          status: 'ok',
+          startedAt,
+        })
         return res.json({ ok: true, text, durationMs })
       } catch (err) {
         if (err?.name === 'AbortError' || controller.signal.aborted) {

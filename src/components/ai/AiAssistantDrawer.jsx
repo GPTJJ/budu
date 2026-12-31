@@ -1533,12 +1533,11 @@ export default function AiAssistantDrawer({
       getIsOpen: () => openRef.current,
       maxChars: MAX_INPUT_CHARS,
       transcribe: async () => {
-        const formData = new FormData()
-        formData.append('file', blob, 'recording.wav')
         const res = await fetch('/api/v2/ai/transcribe', {
           method: 'POST',
           credentials: 'same-origin',
-          body: formData,
+          headers: { 'Content-Type': 'audio/wav' },
+          body: blob,
           signal: controller.signal,
         })
         let data = null

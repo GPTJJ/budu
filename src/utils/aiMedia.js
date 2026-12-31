@@ -158,7 +158,7 @@ export const DEFAULT_VAD_CONFIG = {
   speechThreshold: 0.022, // 基础人声 RMS 阈值
   silenceThreshold: 0.015, // 基础静音 RMS 阈值（带滞回）
   minSpeechMs: 160, // 持续超过阈值 >150ms 才标记 hasSpoken = true
-  silenceAutoStopMs: 1650, // 开口后连续静音 1.65s 自动停录转写
+  silenceAutoStopMs: 1200, // 开口后连续静音 1.2s 自动停录转写
   noSpeechTimeoutMs: 8000, // 未检测到有效人声 8s 自动取消防挂起
   maxNoiseFloor: 0.025, // 底噪估计上限，避免高噪环境吞掉正常语音
   speechNoiseMultiplier: 2.0, // 自适应人声阈值 = max(speechThreshold, noiseFloor * 2.0)
@@ -173,6 +173,58 @@ export function computeRms(samples) {
     sumSquares += v * v
   }
   return Math.sqrt(sumSquares / samples.length)
+}
+
+/** 裁切音频首尾连续静音，首尾各保留保护垫（默认 200ms）；全静音输入原样保留不清空。 */
+export function trimSilenceSamples(
+  samples,
+  sampleRate = TARGET_SAMPLE_RATE,
+  { threshold = 0.012, windowMs = 20, padMs = 200, minKeepMs = 250 } = {},
+) {
+  if (!samples || !samples.length) return new Float32Array(0)
+  const sr = Number(sampleRate) > 0 ? Number(sampleRate) : TARGET_SAMPLE_RATE
+  const windowSamples = Math.max(1, Math.round((sr * windowMs) / 1000))
+  const padSamples = Math.max(0, Math.round((sr * padMs) / 1000))
+  const minKeepSamples = Math.min(samples.length, Math.max(1, Math.round((sr * minKeepMs) / 1000)))
+  const totalWindows = Math.ceil(samples.length / windowSamples)
+
+  let firstActive = -1
+  let lastActive = -1
+  for (let w = 0; w < totalWindows; w += 1) {
+    const start = w * windowSamples
+    const end = Math.min(samples.length, start + windowSamples)
+    let sumSq = 0
+    for (let i = start; i < end; i += 1) {
+      const v = samples[i]
+      sumSq += v * v
+    }
+    const rms = Math.sqrt(sumSq / (end - start))
+    if (rms >= threshold) {
+      if (firstActive === -1) firstActive = w
+      lastActive = w
+    }
+  }
+
+  if (firstActive === -1) {
+    return samples
+  }
+
+  let startIdx = Math.max(0, firstActive * windowSamples - padSamples)
+  let endIdx = Math.min(samples.length, (lastActive + 1) * windowSamples + padSamples)
+
+  if (endIdx - startIdx < minKeepSamples) {
+    const mid = Math.floor((startIdx + endIdx) / 2)
+    startIdx = Math.max(0, mid - Math.floor(minKeepSamples / 2))
+    endIdx = Math.min(samples.length, startIdx + minKeepSamples)
+    if (endIdx - startIdx < minKeepSamples) {
+      startIdx = Math.max(0, endIdx - minKeepSamples)
+    }
+  }
+
+  if (startIdx === 0 && endIdx === samples.length) {
+    return samples
+  }
+  return samples.subarray(startIdx, endIdx)
 }
 
 export function createSilenceVadState(options = {}) {
@@ -288,7 +340,7 @@ export function createWavRecorder({
   let inputSampleRate = TARGET_SAMPLE_RATE
   let stopped = false
 
-  const release = async () => {
+  const release = async ({ awaitAudioCtxClose = true } = {}) => {
     if (tickTimer) {
       window.clearInterval(tickTimer)
       tickTimer = null
@@ -330,7 +382,10 @@ export function createWavRecorder({
       const ctx = audioCtx
       audioCtx = null
       try {
-        if (ctx.state !== 'closed') await ctx.close()
+        if (ctx.state !== 'closed') {
+          const closePromise = Promise.resolve(ctx.close()).catch(() => {})
+          if (awaitAudioCtxClose) await closePromise
+        }
       } catch {
         /* 忽略 */
       }
@@ -410,7 +465,7 @@ export function createWavRecorder({
     }
     inputSampleRate = audioCtx.sampleRate || TARGET_SAMPLE_RATE
     sourceNode = audioCtx.createMediaStreamSource(stream)
-    processorNode = audioCtx.createScriptProcessor(4096, 1, 1)
+    processorNode = audioCtx.createScriptProcessor(2048, 1, 1)
     gainNode = audioCtx.createGain()
     gainNode.gain.value = 0
 
@@ -493,19 +548,20 @@ export function createWavRecorder({
     const capturedRate = inputSampleRate
     chunks = []
     totalSamples = 0
-    await release()
+    await release({ awaitAudioCtxClose: false })
 
     if (capturedLength === 0) {
       throw new Error('未采集到有效语音，请靠近麦克风重试')
     }
     const merged = mergeFloat32Chunks(capturedChunks, capturedLength)
-    const durationSec = merged.length / (capturedRate || TARGET_SAMPLE_RATE)
-    if (durationSec < 0.15) {
+    const rawDurationSec = merged.length / (capturedRate || TARGET_SAMPLE_RATE)
+    if (rawDurationSec < 0.15) {
       throw new Error('录音时间过短，请重试')
     }
     const resampled = downsampleBuffer(merged, capturedRate, TARGET_SAMPLE_RATE)
-    const blob = encodePcmWavBlob(resampled, TARGET_SAMPLE_RATE)
-    return { blob, durationSec }
+    const trimmed = trimSilenceSamples(resampled, TARGET_SAMPLE_RATE)
+    const blob = encodePcmWavBlob(trimmed, TARGET_SAMPLE_RATE)
+    return { blob, durationSec: trimmed.length / TARGET_SAMPLE_RATE, rawDurationSec }
   }
 
   const cancel = async () => {
