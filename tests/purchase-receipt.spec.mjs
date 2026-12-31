@@ -24,12 +24,16 @@ async function visit(page, actor = 'dev', view = 'purchase') {
   })).toBeVisible();
 }
 async function open(page, id) {
-  const data = await api(page, '/procurement/orders');
-  const index = data.rows.filter(x => x.supplierNameSnapshot === '合成页面供应商').findIndex(x => x.id === id);
-  expect(index).toBeGreaterThanOrEqual(0);
-  await page.getByRole('button', {
-    name: /合成页面供应商/
-  }).nth(index).click();
+  let card = page.locator('[data-order-id="' + id + '"]');
+  if (!(await card.count())) {
+    const allTab = page.getByRole('tab', {
+      name: /^全部/
+    });
+    if (await allTab.count()) await allTab.click();
+    card = page.locator('[data-order-id="' + id + '"]');
+  }
+  await expect(card).toBeVisible();
+  await card.click();
   await expect(page.getByTestId('order-state')).toBeVisible();
 }
 async function snap(page, name, testInfo) {

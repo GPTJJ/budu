@@ -8,6 +8,14 @@ import { exportPurchaseImage } from '../utils/purchaseReceiptExport';
 import { takeNotificationRecordFocus } from '../utils/notificationNavigation';
 import PurchaseReturnsPanel from './PurchaseReturnsPanel';
 import ProcurementHistoryPanel from './ProcurementHistoryPanel';
+import {
+  ORDER_STATUS_META,
+  formatShortOrderId,
+  getOrderDateInfo,
+  summarizeOrderItems,
+  summarizeOrderReceipts,
+  buildProcurementOrderView
+} from '../utils/purchaseReceiptList';
 const labels = {
   DRAFT: '准备中',
   ORDERED: '待收货',
@@ -18,6 +26,18 @@ const labels = {
   APPROVED: '已核准',
   RETURNED: '已退回'
 };
+const statusBadge = status => {
+  const meta = ORDER_STATUS_META[status] || {
+    label: labels[status] || status,
+    badgeClass: 'border-slate-200 bg-slate-100 text-slate-600'
+  };
+  return meta;
+};
+const receiptBadgeClass = status => ({
+  PENDING: 'border-sky-200 bg-sky-50 text-sky-700',
+  APPROVED: 'border-emerald-200 bg-emerald-50 text-emerald-700',
+  RETURNED: 'border-rose-200 bg-rose-50 text-rose-700'
+}[status] || 'border-slate-200 bg-slate-100 text-slate-600');
 const requestKey = () => crypto.randomUUID();
 const btn = 'min-h-11 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-700 disabled:opacity-50';
 const primary = btn + ' !bg-budu-500 !text-white !border-budu-500';
@@ -43,7 +63,7 @@ export default function PurchaseReceiptPage({
     [products, setProducts] = useState([]),
     [tab, setTab] = useState('orders'),
     [storeFilter, setStoreFilter] = useState(''),
-    [statusFilter, setStatusFilter] = useState('');
+    [viewFilter, setViewFilter] = useState('active');
   const [detail, setDetail] = useState(null),
     [returnOrigin, setReturnOrigin] = useState(''),
     [history, setHistory] = useState([]),
@@ -51,6 +71,7 @@ export default function PurchaseReceiptPage({
     [supplier, setSupplier] = useState(null),
     [supplierProductSearch, setSupplierProductSearch] = useState(''),
     [receipt, setReceipt] = useState(null),
+    [receiptConfirm, setReceiptConfirm] = useState(null),
     [action, setAction] = useState(null),
     [reason, setReason] = useState(''),
     [error, setError] = useState(''),
@@ -95,6 +116,7 @@ export default function PurchaseReceiptPage({
     return () => { unsubscribe(); storeReadSequence.current += 1; };
   }, [currentUser.id]);
   const openDetail = async id => {
+    setReceiptConfirm(null);
     const d = await api('/v2/procurement/orders/' + id);
     setDetail(d.order);
     setHistory(d.history);
@@ -242,6 +264,15 @@ export default function PurchaseReceiptPage({
       items: []
     });
   };
+  const requestStartReceipt = (r = null) => {
+    if (!storeOperating(detail.storeKey)) return setError(closedStoreMessage(detail.storeKey));
+    const peerInfo = sameFactoryOpenMap.get(detail.id);
+    if (peerInfo && peerInfo.otherCount >= 1) {
+      setReceiptConfirm({ receiptToEdit: r });
+      return;
+    }
+    startReceipt(r);
+  };
   const received = (lineId, value) => setReceipt(r => ({
     ...r,
     items: value ? r.items.some(x => x.orderLineId === lineId) ? r.items.map(x => x.orderLineId === lineId ? {
@@ -307,7 +338,69 @@ export default function PurchaseReceiptPage({
     setPreview(image.dataUrl);
     setNotice('图片仍是本版本原要货清单；请自行微信分享');
   });
-  const list = orders.filter(o => (!storeFilter || o.storeKey === storeFilter) && (!statusFilter || o.status === statusFilter));
+  const orderView = buildProcurementOrderView(orders, {
+    storeFilter,
+    viewFilter,
+    includeDrafts: manage
+  });
+  const { sections: orderSections, counts: orderCounts, sameFactoryOpenMap } = orderView;
+  const viewTabs = [
+    { key: 'active', label: '进行中', count: orderCounts.active, muted: false },
+    ...(manage ? [{ key: 'draft', label: '准备中', count: orderCounts.draft, muted: false }] : []),
+    { key: 'closed', label: '已结束', count: orderCounts.closed, muted: false },
+    { key: 'all', label: '全部', count: orderCounts.all, muted: true }
+  ];
+  const renderOrderCard = (o, sectionKey) => {
+    const meta = statusBadge(o.status);
+    const dateInfo = getOrderDateInfo(o);
+    const shortId = formatShortOrderId(o.id);
+    const itemSummary = summarizeOrderItems(o);
+    const receiptSummary = summarizeOrderReceipts(o);
+    const peerInfo = sameFactoryOpenMap.get(o.id);
+    const isMutedCard = sectionKey === 'closed' || meta.muted;
+    const receiptTone = receiptSummary.returned > 0
+      ? 'text-rose-600'
+      : receiptSummary.pending > 0
+        ? 'text-sky-700'
+        : 'text-slate-600';
+    return (
+      <button
+        key={o.id}
+        type="button"
+        data-order-id={o.id}
+        data-testid="procurement-order-card"
+        onClick={() => run(() => openDetail(o.id))}
+        className={'block w-full min-w-0 rounded-2xl border p-4 text-left transition-colors ' + (isMutedCard ? 'border-slate-200/80 bg-slate-50/80 text-slate-600 hover:border-slate-300' : 'border-slate-200 bg-white text-slate-800 shadow-sm hover:border-budu-300')}
+      >
+        <div className="flex items-start justify-between gap-2">
+          <p className={'min-w-0 break-words font-bold ' + (isMutedCard ? 'text-slate-700' : 'text-slate-900')}>{o.supplierNameSnapshot || '未选供应商'}</p>
+          <span className={'shrink-0 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-xs font-semibold ' + meta.badgeClass}>{meta.label}</span>
+        </div>
+        <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
+          <span className="font-medium text-slate-700">{o.storeNameSnapshot || '未选门店'}</span>
+          <span aria-hidden="true">·</span>
+          <span>{dateInfo.label} {dateInfo.dateText}</span>
+          {shortId && <><span aria-hidden="true">·</span><span className="font-mono text-slate-600">单号 {shortId}</span></>}
+        </div>
+        <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600">
+          <span>共 {itemSummary.skuCount} 项</span>
+          {itemSummary.quantitySummary && <><span aria-hidden="true">·</span><span>{itemSummary.quantitySummary}</span></>}
+          {receiptSummary.summary && <><span aria-hidden="true">·</span><span className={'font-medium ' + receiptTone}>{receiptSummary.summary}</span></>}
+        </div>
+        {itemSummary.itemPreview && <p className="mt-1 break-words text-xs text-slate-400">{itemSummary.itemPreview}</p>}
+        {peerInfo && peerInfo.otherCount >= 1 && (
+          <p className="mt-2.5 break-words rounded-xl border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800">
+            同工厂另有 {peerInfo.otherCount} 张未结束单，请核对日期/单号
+          </p>
+        )}
+      </button>
+    );
+  };
+  const detailMeta = detail ? statusBadge(detail.status) : null;
+  const detailDateInfo = detail ? getOrderDateInfo(detail) : null;
+  const detailShortId = detail ? formatShortOrderId(detail.id) : '';
+  const detailItemSummary = detail ? summarizeOrderItems(detail) : null;
+  const detailPeerInfo = detail ? sameFactoryOpenMap.get(detail.id) : null;
   const lineName = id => detail?.lines.find(x => x.id === id)?.productNameSnapshot || '商品';
   const supplierProductMap = new Map();
   if (supplier) {
@@ -354,16 +447,78 @@ export default function PurchaseReceiptPage({
         const disabledProducts = boundProducts.filter(x => !x.purchaseEnabled);
         return <article key={s.id} className="rounded-2xl border bg-white p-4"><p className="break-words font-bold">{s.name}</p><p className="mt-2 text-sm">{enabledProducts.map(x => x.name).join('、') || (disabledProducts.length ? '暂无已开启“可用于采购”的商品' : '尚未绑定商品')}</p>{disabledProducts.length > 0 && <p className="mt-2 break-words rounded-xl bg-amber-50 p-2.5 text-xs text-amber-800">另有 {disabledProducts.length} 项已绑定商品未开启“可用于采购”（采购备单中不会显示）：{disabledProducts.map(x => x.sku ? `${x.name}（${x.sku}）` : x.name).join('、')}</p>}<button className={btn + ' mt-3'} onClick={() => editSupplier(s)}>维护供应商</button></article>;
       })}</section>}
- {tab === 'orders' && !detail && <><div className="flex flex-wrap gap-2">{manage && <button className={primary} onClick={() => editDraft()}>新建备单</button>}<select aria-label="筛选门店" className={input + ' !w-auto'} value={storeFilter} onChange={e => setStoreFilter(e.target.value)}><option value="">授权门店</option>{stores.map(s => <option key={s.key} value={s.key}>{s.name}</option>)}</select><select aria-label="筛选状态" className={input + ' !w-auto'} value={statusFilter} onChange={e => setStatusFilter(e.target.value)}><option value="">全部状态</option>{Object.entries(labels).slice(0, 5).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></div>{list.map(o => <button key={o.id} onClick={() => run(() => openDetail(o.id))} className="block w-full rounded-2xl border border-slate-100 bg-white p-4 text-left"><p className="break-words font-bold">{o.supplierNameSnapshot || '未选供应商'}</p><p className="mt-2 text-sm">{o.storeNameSnapshot || '未选门店'} · {labels[o.status]}</p></button>)}</>}
+ {tab === 'orders' && !detail && <div className="space-y-4">
+   <div className="flex flex-wrap items-center gap-2">
+     {manage && <button className={primary} onClick={() => editDraft()}>新建备单</button>}
+     <select aria-label="筛选门店" className={input + ' !w-auto min-w-[7.5rem]'} value={storeFilter} onChange={e => setStoreFilter(e.target.value)}><option value="">授权门店</option>{stores.map(s => <option key={s.key} value={s.key}>{s.name}</option>)}</select>
+   </div>
+   <div role="tablist" aria-label="货单状态分组" className="flex flex-wrap items-center gap-2">
+     {viewTabs.map(t => {
+       const selected = viewFilter === t.key;
+       const cls = selected
+         ? (t.muted
+           ? 'min-h-10 rounded-xl border border-slate-400 bg-slate-700 px-3 py-1.5 text-sm font-semibold text-white'
+           : 'min-h-10 rounded-xl border border-budu-500 bg-budu-500 px-3 py-1.5 text-sm font-semibold text-white')
+         : (t.muted
+           ? 'min-h-10 rounded-xl border border-slate-200/80 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-500 hover:bg-slate-100'
+           : 'min-h-10 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-sm font-semibold text-slate-700 hover:border-budu-300');
+       return (
+         <button
+           key={t.key}
+           type="button"
+           role="tab"
+           aria-selected={selected}
+           className={cls}
+           onClick={() => setViewFilter(t.key)}
+         >
+           {t.label}
+           <span className={'ml-1.5 rounded-full px-1.5 py-0.5 text-xs ' + (selected ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-500')}>{t.count}</span>
+         </button>
+       );
+     })}
+   </div>
+   {orderSections.every(section => !section.orders.length) ? (
+     <div className="rounded-2xl border border-dashed border-slate-200 bg-white p-6 text-center text-sm text-slate-500">
+       <p>{viewFilter === 'active' ? '当前没有进行中的货单' : viewFilter === 'draft' ? '当前没有准备中的备单' : viewFilter === 'closed' ? '当前没有已结束的货单' : '暂无符合条件的货单'}</p>
+       {viewFilter !== 'all' && (orderCounts.closed > 0 || orderCounts.all > 0) && (
+         <div className="mt-3 flex flex-wrap justify-center gap-2">
+           {viewFilter === 'active' && orderCounts.closed > 0 && <button type="button" className={btn + ' !min-h-9 !px-3 !py-1.5 !text-xs'} onClick={() => setViewFilter('closed')}>查看已结束（{orderCounts.closed}）</button>}
+           <button type="button" className={btn + ' !min-h-9 !px-3 !py-1.5 !text-xs'} onClick={() => setViewFilter('all')}>查看全部（{orderCounts.all}）</button>
+         </div>
+       )}
+     </div>
+   ) : (
+     <div className="space-y-5">
+       {orderSections.map((section, idx) => {
+         if (!section.orders.length) return null;
+         const isAllFinished = viewFilter === 'all' && section.key === 'closed' && idx > 0;
+         return (
+           <section key={section.key} className={isAllFinished ? 'space-y-3 border-t border-dashed border-slate-200 pt-4' : 'space-y-3'}>
+             {(viewFilter === 'all' || section.key === 'active') && (
+               <div className="flex flex-wrap items-baseline justify-between gap-2 px-1">
+                 <h3 className={'text-xs font-bold tracking-wide ' + (section.key === 'closed' ? 'text-slate-400' : 'text-slate-600')}>{section.title}（{section.orders.length}）</h3>
+                 <span className="text-xs text-slate-400">{section.subtitle}</span>
+               </div>
+             )}
+             <div className="space-y-2.5">{section.orders.map(o => renderOrderCard(o, section.key))}</div>
+           </section>
+         );
+       })}
+     </div>
+   )}
+ </div>}
  {detail && tab === 'orders' && <section className="space-y-4">
- <button className={btn} onClick={() => setDetail(null)}>返回采购单列表</button><article className="rounded-2xl border bg-white p-4"><p className="break-words text-lg font-bold">{detail.supplierNameSnapshot || '未选供应商'}</p><p className="mt-2">{detail.storeNameSnapshot || '未选门店'} · <span data-testid="order-state">{labels[detail.status]}</span></p><h3 className="mt-4 font-bold">原要货清单</h3>{(detail.status === 'DRAFT' ? detail.draftContent.items || [] : detail.lines).map((l, i) => <div key={l.id || l.itemId || i} className="mt-3 rounded-xl bg-slate-50 p-3"><p className="break-words font-semibold">{detail.status === 'DRAFT' ? productById.get(l.itemId)?.name || l.productNameSnapshot : l.productNameSnapshot}</p><p className="mt-1">要货 {l.orderedQty || l.quantity || '未填'} {l.unitSnapshot || l.unit}</p>{l.id && <p className="mt-1 text-sm" data-testid="approved-total">累计已核准 {detail.approved.find(x => x.orderLineId === l.id)?.quantity || '0'} {l.unitSnapshot} · 待核准 {detail.pending.find(x => x.orderLineId === l.id)?.quantity || '0'} {l.unitSnapshot}</p>}</div>)}<div className="mt-4 flex flex-wrap gap-2">{['ORDERED', 'RECEIVING', 'CLOSED'].includes(detail.status) && <button className={btn} disabled={busy} onClick={() => { setReturnOrigin(detail.id); setDetail(null); setTab('returns'); }}>登记退货</button>}{manage && <button className={btn} disabled={busy} onClick={exportImage}>导出采购图片</button>}{manage && !detail.receipts.length && ['DRAFT', 'ORDERED'].includes(detail.status) && <><button className={btn} onClick={() => editDraft(detail)}>修改要货清单</button><button className={btn} disabled={busy} onClick={() => orderAction('cancel')}>取消采购单</button></>}{manage && detail.status === 'DRAFT' && <button className={primary} disabled={busy} onClick={() => orderAction('mark-ordered')}>标记已下单</button>}{['ORDERED', 'RECEIVING'].includes(detail.status) && <button className={primary} disabled={busy || !storeOperating(detail.storeKey)} onClick={() => startReceipt()}>登记收货</button>}{dev && ['ORDERED', 'RECEIVING'].includes(detail.status) && <button className={btn} disabled={busy} onClick={() => orderAction('close')}>手动结束收货</button>}{dev && detail.status === 'CLOSED' && <button className={primary} onClick={() => {
+ <button className={btn} onClick={() => setDetail(null)}>返回采购单列表</button><article className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"><div className="flex items-start justify-between gap-2"><p className="min-w-0 break-words text-lg font-bold text-slate-900">{detail.supplierNameSnapshot || '未选供应商'}</p><span data-testid="order-state" className={'shrink-0 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-xs font-semibold ' + detailMeta.badgeClass}>{labels[detail.status]}</span></div><div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500"><span className="font-medium text-slate-700">{detail.storeNameSnapshot || '未选门店'}</span><span aria-hidden="true">·</span><span>{detailDateInfo.label} {detailDateInfo.dateText}</span>{detailShortId && <><span aria-hidden="true">·</span><span className="font-mono text-slate-600">单号 {detailShortId}</span></>}<span aria-hidden="true">·</span><span>共 {detailItemSummary.skuCount} 项{detailItemSummary.quantitySummary ? ` · ${detailItemSummary.quantitySummary}` : ''}</span></div>{detailPeerInfo && detailPeerInfo.otherCount >= 1 && <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"><p className="font-semibold">同工厂另有 {detailPeerInfo.otherCount} 张未结束单，登记前请核对日期/单号：</p><p className="mt-1 break-words text-amber-800">{detailPeerInfo.siblings.map(s => {
+   const info = getOrderDateInfo(s);
+   return `${info.dateText} ${formatShortOrderId(s.id)}（${labels[s.status]}）`;
+ }).join('、')}</p></div>}<h3 className="mt-4 font-bold">原要货清单</h3>{(detail.status === 'DRAFT' ? detail.draftContent.items || [] : detail.lines).map((l, i) => <div key={l.id || l.itemId || i} className="mt-3 rounded-xl bg-slate-50 p-3"><p className="break-words font-semibold">{detail.status === 'DRAFT' ? productById.get(l.itemId)?.name || l.productNameSnapshot : l.productNameSnapshot}</p><p className="mt-1">要货 {l.orderedQty || l.quantity || '未填'} {l.unitSnapshot || l.unit}</p>{l.id && <p className="mt-1 text-sm" data-testid="approved-total">累计已核准 {detail.approved.find(x => x.orderLineId === l.id)?.quantity || '0'} {l.unitSnapshot} · 待核准 {detail.pending.find(x => x.orderLineId === l.id)?.quantity || '0'} {l.unitSnapshot}</p>}</div>)}<div className="mt-4 flex flex-wrap gap-2">{['ORDERED', 'RECEIVING', 'CLOSED'].includes(detail.status) && <button className={btn} disabled={busy} onClick={() => { setReturnOrigin(detail.id); setDetail(null); setTab('returns'); }}>登记退货</button>}{manage && <button className={btn} disabled={busy} onClick={exportImage}>导出采购图片</button>}{manage && !detail.receipts.length && ['DRAFT', 'ORDERED'].includes(detail.status) && <><button className={btn} onClick={() => editDraft(detail)}>修改要货清单</button><button className={btn} disabled={busy} onClick={() => orderAction('cancel')}>取消采购单</button></>}{manage && detail.status === 'DRAFT' && <button className={primary} disabled={busy} onClick={() => orderAction('mark-ordered')}>标记已下单</button>}{['ORDERED', 'RECEIVING'].includes(detail.status) && <button className={primary} disabled={busy || !storeOperating(detail.storeKey)} onClick={() => requestStartReceipt()}>登记收货</button>}{dev && ['ORDERED', 'RECEIVING'].includes(detail.status) && <button className={btn} disabled={busy} onClick={() => orderAction('close')}>手动结束收货</button>}{dev && detail.status === 'CLOSED' && <button className={primary} onClick={() => {
             setReason('');
             setAction({
               name: 'reopen',
               title: '说明原因重开收货'
             });
           }}>重开收货</button>}</div></article>
- {detail.receipts.map(r => <article key={r.id} data-testid="receipt-card" className="rounded-2xl border bg-white p-4"><h3 className="font-bold">第{r.sequence}次收货 · {labels[r.status]}</h3><p className="mt-2 text-sm">实际收货 {r.receivedDate.slice(0, 10)} · 提交人 {r.submittedByName}</p>{r.lines.map(l => <p key={l.id} className="mt-2 break-words">{lineName(l.orderLineId)}　本次 {l.receivedQty} {detail.lines.find(x => x.id === l.orderLineId)?.unitSnapshot}</p>)}{r.events.map(e => <p key={e.id} className="mt-2 text-xs text-slate-500">通知：{{
+ {detail.receipts.map(r => <article key={r.id} data-testid="receipt-card" className="rounded-2xl border border-slate-200 bg-white p-4"><div className="flex items-start justify-between gap-2"><h3 className="font-bold">第{r.sequence}次收货</h3><span className={'shrink-0 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-xs font-semibold ' + receiptBadgeClass(r.status)}>{labels[r.status]}</span></div><p className="mt-2 text-sm text-slate-600">实际收货 {r.receivedDate.slice(0, 10)} · 提交人 {r.submittedByName}</p>{r.lines.map(l => <p key={l.id} className="mt-2 break-words">{lineName(l.orderLineId)}　本次 {l.receivedQty} {detail.lines.find(x => x.id === l.orderLineId)?.unitSnapshot}</p>)}{r.events.map(e => <p key={e.id} className="mt-2 text-xs text-slate-500">通知：{{
             SENT: '已投递',
             FAILED: '投递失败，收货已提交',
             UNKNOWN: '投递结果不确定，收货已提交',
@@ -377,7 +532,7 @@ export default function PurchaseReceiptPage({
               })
             });
             await refresh(detail.id);
-          })}>重试通知</button>}</p>)}<div className="mt-3 flex flex-wrap gap-2">{['ORDERED', 'RECEIVING'].includes(detail.status) && <>{r.status === 'RETURNED' && <button className={primary} onClick={() => startReceipt(r)}>修改本次并重新提交</button>}{dev && r.status === 'PENDING' && <><button className={primary} disabled={busy} onClick={() => receiptAction(r, 'approve')}>核准本次</button><button className={btn} onClick={() => {
+          })}>重试通知</button>}</p>)}<div className="mt-3 flex flex-wrap gap-2">{['ORDERED', 'RECEIVING'].includes(detail.status) && <>{r.status === 'RETURNED' && <button className={primary} onClick={() => requestStartReceipt(r)}>修改本次并重新提交</button>}{dev && r.status === 'PENDING' && <><button className={primary} disabled={busy} onClick={() => receiptAction(r, 'approve')}>核准本次</button><button className={btn} onClick={() => {
                 setReason('');
                 setAction({
                   r,
@@ -444,9 +599,50 @@ export default function PurchaseReceiptPage({
             productIds: e.target.checked ? [...new Set([...s.productIds, p.id])] : s.productIds.filter(id => id !== p.id)
           }))} /><span className="min-w-0 flex-1"><span className="block break-words font-medium">{p.name}{ownedByOther ? '（已有其他供应商）' : ''}{disabledForPurchase ? '（未开启“可用于采购”）' : ''}</span>{p.sku && <span className="mt-0.5 block break-all text-xs text-slate-400">SKU {p.sku}</span>}</span></label>;
       })}{!supplierVisibleProducts.length && <p className="text-sm text-slate-500">没有匹配的商品</p>}</div><button className={primary + ' mt-4 w-full'} disabled={busy} onClick={saveSupplier}>保存采购供应商</button></Sheet>}
+ {receiptConfirm && detail && <Sheet error={error} title="核对货单后登记收货" onClose={() => setReceiptConfirm(null)}>
+   <div className="space-y-4">
+     <div className="rounded-2xl border border-budu-200 bg-budu-50/70 p-4">
+       <p className="text-xs font-semibold text-budu-700">当前即将登记的货单</p>
+       <p className="mt-1 break-words text-base font-bold text-slate-900">{detail.supplierNameSnapshot || '未选供应商'} · {detail.storeNameSnapshot || '未选门店'}</p>
+       <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-slate-700">
+         <span className="font-semibold">{detailDateInfo.label} {detailDateInfo.dateText}</span>
+         {detailShortId && <span className="font-mono font-semibold text-slate-900">单号 {detailShortId}</span>}
+         <span>共 {detailItemSummary.skuCount} 项{detailItemSummary.quantitySummary ? ` · ${detailItemSummary.quantitySummary}` : ''}</span>
+       </div>
+     </div>
+     {detailPeerInfo && detailPeerInfo.siblings.length > 0 && (
+       <div className="space-y-2">
+         <p className="text-xs font-semibold text-amber-800">同工厂另有 {detailPeerInfo.siblings.length} 张未结束单，请确认不是以下货单：</p>
+         {detailPeerInfo.siblings.map(sibling => {
+           const sInfo = getOrderDateInfo(sibling);
+           const sMeta = statusBadge(sibling.status);
+           const sShortId = formatShortOrderId(sibling.id);
+           return (
+             <div key={sibling.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs">
+               <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                 <span className="font-semibold text-slate-700">{sInfo.label} {sInfo.dateText}</span>
+                 {sShortId && <span className="font-mono text-slate-600">{sShortId}</span>}
+                 <span className={'rounded-full border px-2 py-0.5 text-[11px] font-semibold ' + sMeta.badgeClass}>{sMeta.label}</span>
+               </div>
+               <button type="button" className={btn + ' !min-h-8 !px-2.5 !py-1 !text-xs'} onClick={() => run(() => openDetail(sibling.id))}>切换查看该单</button>
+             </div>
+           );
+         })}
+       </div>
+     )}
+     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+       <button type="button" className={btn + ' w-full'} onClick={() => setReceiptConfirm(null)}>返回重选</button>
+       <button type="button" className={primary + ' w-full'} onClick={() => {
+         const target = receiptConfirm.receiptToEdit;
+         setReceiptConfirm(null);
+         startReceipt(target);
+       }}>确认是此单，进入登记</button>
+     </div>
+   </div>
+ </Sheet>}
  {receipt && <Sheet error={error} title="登记收货" onClose={() => {
       if (window.confirm('关闭后未提交的输入将丢失，是否关闭？')) setReceipt(null);
-    }}><label className="block">实际收货日期<input type="date" aria-label="实际收货日期" className={input} value={receipt.receivedDate} onChange={e => setReceipt(r => ({
+    }}>{detail && <p className="mb-3 break-words rounded-xl bg-slate-50 px-3 py-2 text-xs font-medium text-slate-600">{detail.supplierNameSnapshot || '未选供应商'} · {detail.storeNameSnapshot || '未选门店'} · {detailDateInfo.label} {detailDateInfo.dateText}{detailShortId ? ` · 单号 ${detailShortId}` : ''}</p>}<label className="block">实际收货日期<input type="date" aria-label="实际收货日期" className={input} value={receipt.receivedDate} onChange={e => setReceipt(r => ({
           ...r,
           receivedDate: e.target.value
         }))} /></label><p className="my-3 text-sm text-slate-500">只填写本次实际到货；未到商品留空。单位沿用原清单。</p>{detail.lines.map((l, i) => <label key={l.id} className="mb-3 block rounded-xl bg-slate-50 p-3"><span className="block break-words">{l.productNameSnapshot} · {l.unitSnapshot}</span><input aria-label={'本次实收' + (i + 1)} className={input + ' mt-2'} inputMode="decimal" value={receipt.items.find(x => x.orderLineId === l.id)?.quantity || ''} onChange={e => received(l.id, e.target.value)} /></label>)}<button className={primary + ' w-full'} disabled={busy || !storeOperating(detail.storeKey)} onClick={submitReceipt}>提交本次收货</button></Sheet>}
