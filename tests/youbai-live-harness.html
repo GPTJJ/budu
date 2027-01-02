@@ -27,6 +27,7 @@
         streamPayloads: [],
         drawerOpens: 0,
         vibrateCalls: [],
+        chimeCalls: 0,
         callbacks: null,
         pendingStreamControllers: [],
         nextTranscripts: [],
@@ -49,6 +50,9 @@
       window.__YOUBAI_LIVE_TEST_BRIDGE__ = {
         get idleSilenceTimeoutMs() {
           return state.idleSilenceTimeoutMs
+        },
+        onChime() {
+          state.chimeCalls += 1
         },
         createMonitor(options) {
           state.monitorCalls += 1
@@ -175,6 +179,8 @@
       function TestApp() {
         const [drawerOpen, setDrawerOpen] = useState(false)
         const [liveOpen, setLiveOpen] = useState(false)
+        const [liveOrigin, setLiveOrigin] = useState(null)
+        const [liveLaunchToken, setLiveLaunchToken] = useState(0)
         const [underClicks, setUnderClicks] = useState(0)
 
         return React.createElement(
@@ -237,13 +243,17 @@
               setLiveOpen(false)
               setDrawerOpen(true)
             },
-            onLongPressAi: () => {
+            onLongPressAi: (origin) => {
               setDrawerOpen(false)
+              setLiveOrigin(origin || null)
+              setLiveLaunchToken((n) => n + 1)
               setLiveOpen(true)
             },
           }),
           liveOpen && React.createElement(YoubaiLiveOverlay, {
             open: liveOpen,
+            origin: liveOrigin,
+            launchToken: liveLaunchToken,
             allowed: true,
             serviceEnabled: true,
             onClose: () => setLiveOpen(false),

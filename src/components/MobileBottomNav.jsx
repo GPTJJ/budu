@@ -8,6 +8,7 @@ import {
 import { t } from '../utils/text'
 import { hasModuleAccess } from '../../shared/accountPermissions'
 import youbaiOrbImg from '../assets/youbai-orb.png'
+import { playYoubaiLiveStartChime, primeYoubaiLiveAudio } from '../utils/aiMedia'
 
 const LONG_PRESS_MS = 450
 const LONG_PRESS_MOVE_CANCEL_PX = 10
@@ -101,6 +102,8 @@ export default function MobileBottomNav({
   const handleYoubaiPointerDown = (e) => {
     if (!onLongPressAi) return
     if (e.pointerType === 'mouse' && e.button !== 0) return
+    // 在同步手势内预热 AudioContext，确保 450ms 后 iOS Safari 可轻柔播放启动双音 chime
+    primeYoubaiLiveAudio()
     clearLongPressTimer()
     pressRef.current = {
       timerId: null,
@@ -118,7 +121,15 @@ export default function MobileBottomNav({
       } catch {
         /* 浏览器不支持震动时静默兜底 */
       }
-      onLongPressAi?.()
+      playYoubaiLiveStartChime()
+      const el = orbBtnRef.current
+      const origin = el
+        ? (() => {
+            const rect = el.getBoundingClientRect()
+            return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+          })()
+        : null
+      onLongPressAi?.(origin)
     }, LONG_PRESS_MS)
   }
 

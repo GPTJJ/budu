@@ -2,30 +2,53 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { createContinuousVoiceMonitor, isAudioRecordingSupported } from '../utils/aiMedia'
 import { streamAiChat } from '../utils/aiSse'
 
-const MAX_ACTIVE_CAPSULES = 3
 const TRANSCRIBE_TIMEOUT_MS = 25000
 const STREAM_TIMEOUT_MS = 105000
 const IDLE_SILENCE_TIMEOUT_MS = 60000
 const MAX_HISTORY_MESSAGES = 10
 const MAX_HISTORY_ASSISTANT_CHARS = 4000
-const EXIT_ANIM_MS = 260
-const REDUCED_EXIT_ANIM_MS = 40
 const UNAVAILABLE_AUTO_CLOSE_MS = 8000
 
-function isReducedMotionPreferred() {
-  if (typeof window === 'undefined') return false
-  return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
-}
+const TAIL_DISCLAIMER_RE = /(?:^|\n|\s*[。；;])\s*(?:数据覆盖说明|统计口径|口径说明|补充说明|免责声明|备注|注)[：:]/
 
-function formatLiveReplyText(raw) {
+function cleanMarkdownKeepLines(raw) {
   return String(raw || '')
     .replace(/\r\n/g, '\n')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/^#{1,4}\s+/gm, '')
     .replace(/^\|?[\s:|-]+\|?$/gm, '')
-    .replace(/\n{2,}/g, ' ')
-    .replace(/\n/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
     .trim()
+}
+
+/**
+ * 格式化 Live 单槽位回复展示文本（纯函数，绝不修改传给后端或历史记录的原文）：
+ * - rawText：保留段落换行的完整可读文本，供用户点击「展开全文」查看；
+ * - compactText：默认收起态折叠尾部冗长口径说明（如「数据覆盖说明：...」）；
+ * - hasFoldedTail：是否确实折叠了尾部口径说明。
+ */
+export function formatLiveReplyDisplay(raw) {
+  const rawText = cleanMarkdownKeepLines(raw)
+  if (!rawText) {
+    return { rawText: '', compactText: '', hasFoldedTail: false }
+  }
+  const match = TAIL_DISCLAIMER_RE.exec(rawText)
+  if (!match) {
+    return { rawText, compactText: rawText, hasFoldedTail: false }
+  }
+  const cutIdx = match.index + (rawText[match.index] === '。' ? 1 : 0)
+  const head = rawText
+    .slice(0, cutIdx)
+    .replace(/\n{2,}/g, '\n')
+    .trim()
+  if (!head) {
+    return { rawText, compactText: rawText, hasFoldedTail: false }
+  }
+  return {
+    rawText,
+    compactText: head,
+    hasFoldedTail: head.length < rawText.length,
+  }
 }
 
 function getTestBridge() {
@@ -34,11 +57,11 @@ function getTestBridge() {
 }
 
 /**
- * 「柚白」顶部连续语音 Live 状态机：
+ * 「柚白」顶部连续语音 Live 状态机（单槽位回复版）：
  * idle -> requesting_permission -> listening -> transcribing -> streaming -> listening（循环），支持 exited。
- * - 复用 aiMedia.js 的 createContinuousVoiceMonitor（1200ms 静音自动断句 + 60s 连续静音自动退出 + barge-in 打断）
- * - 复用 /api/v2/ai/transcribe -> /api/v2/ai/chat/stream（纯文本流式，无 TTS）
- * - 维护最多 3 条活跃胶囊（FIFO 向上位移淡出），支持同一胶囊原地更新
+ * - 不再渲染用户语音问句胶囊，也不维护 FIFO 多条历史队列；
+ * - UI 永远只保留 1 条最新「柚白」回复（reply），原地平滑更新/重置领跑圆点；
+ * - 后端多轮 conversationId 与内存 historyRef 照常维持。
  */
 export function useYoubaiLiveSession({
   open,
@@ -49,7 +72,7 @@ export function useYoubaiLiveSession({
   voiceMonitorFactory,
 } = {}) {
   const [phase, setPhase] = useState('idle')
-  const [capsules, setCapsules] = useState([])
+  const [reply, setReply] = useState(null)
   const [isSpeaking, setIsSpeaking] = useState(false)
 
   const openRef = useRef(open)
@@ -73,9 +96,8 @@ export function useYoubaiLiveSession({
   const requestGenRef = useRef(0)
   const conversationIdRef = useRef('')
   const historyRef = useRef([])
-  const exitTimersRef = useRef(new Set())
   const autoCloseTimerRef = useRef(null)
-  const capsuleSeqRef = useRef(0)
+  const replySeqRef = useRef(0)
   const cleanedUpRef = useRef(false)
 
   const updatePhase = useCallback((nextPhase) => {
@@ -90,85 +112,66 @@ export function useYoubaiLiveSession({
     }
   }, [])
 
-  const clearExitTimers = useCallback(() => {
-    exitTimersRef.current.forEach((timerId) => window.clearTimeout(timerId))
-    exitTimersRef.current.clear()
-  }, [])
-
-  const pushCapsule = useCallback(({ id, role, text, streaming = false }) => {
-    const cleanText = String(text || '')
-    const finalId = id || `live-${role}-${Date.now()}-${++capsuleSeqRef.current}`
-    const exitIds = []
-
-    setCapsules((prev) => {
-      const nextItem = {
-        id: finalId,
-        role,
-        text: cleanText,
-        streaming: Boolean(streaming),
-        revision: 1,
-        createdAt: Date.now(),
-        exiting: false,
-      }
-      const next = [...prev, nextItem]
-      const activeIndices = []
-      for (let i = 0; i < next.length; i += 1) {
-        if (!next[i].exiting) activeIndices.push(i)
-      }
-      if (activeIndices.length > MAX_ACTIVE_CAPSULES) {
-        const overflowCount = activeIndices.length - MAX_ACTIVE_CAPSULES
-        for (let i = 0; i < overflowCount; i += 1) {
-          const idx = activeIndices[i]
-          next[idx] = { ...next[idx], exiting: true, streaming: false }
-          exitIds.push(next[idx].id)
-        }
-      }
-      return next
+  const setNewReply = useCallback((rawContent, { id, streaming = false } = {}) => {
+    const formatted = formatLiveReplyDisplay(rawContent)
+    if (!formatted.rawText) return ''
+    const finalId = id || `live-a-${Date.now()}-${++replySeqRef.current}`
+    setReply({
+      id: finalId,
+      text: formatted.rawText,
+      rawText: formatted.rawText,
+      compactText: formatted.compactText,
+      hasFoldedTail: formatted.hasFoldedTail,
+      streaming: Boolean(streaming),
+      revision: 1,
+      createdAt: Date.now(),
     })
-
-    if (exitIds.length > 0) {
-      const delay = isReducedMotionPreferred() ? REDUCED_EXIT_ANIM_MS : EXIT_ANIM_MS
-      const timerId = window.setTimeout(() => {
-        exitTimersRef.current.delete(timerId)
-        setCapsules((prev) => prev.filter((item) => !exitIds.includes(item.id)))
-      }, delay)
-      exitTimersRef.current.add(timerId)
-    }
-
     return finalId
   }, [])
 
-  const updateCapsule = useCallback((id, updater) => {
+  const updateReplyById = useCallback((id, rawContent, { streaming = false } = {}) => {
     if (!id) return
-    setCapsules((prev) => prev.map((item) => {
-      if (item.id !== id) return item
-      const patch = typeof updater === 'function' ? updater(item) : updater
-      if (!patch) return item
-      const textChanged = patch.text !== undefined && patch.text !== item.text
-      return {
-        ...item,
-        ...patch,
-        revision: textChanged ? (item.revision || 1) + 1 : item.revision,
+    const formatted = formatLiveReplyDisplay(rawContent)
+    setReply((prev) => {
+      if (!prev || prev.id !== id) {
+        if (!formatted.rawText) return prev
+        return {
+          id,
+          text: formatted.rawText,
+          rawText: formatted.rawText,
+          compactText: formatted.compactText,
+          hasFoldedTail: formatted.hasFoldedTail,
+          streaming: Boolean(streaming),
+          revision: 1,
+          createdAt: Date.now(),
+        }
       }
-    }))
+      const nextRaw = formatted.rawText || prev.rawText
+      const nextCompact = formatted.compactText || prev.compactText
+      const nextHasFolded = formatted.rawText ? formatted.hasFoldedTail : prev.hasFoldedTail
+      const textChanged = nextRaw !== prev.rawText || nextCompact !== prev.compactText
+      return {
+        ...prev,
+        text: nextRaw,
+        rawText: nextRaw,
+        compactText: nextCompact,
+        hasFoldedTail: nextHasFolded,
+        streaming: Boolean(streaming),
+        revision: textChanged ? (prev.revision || 1) + 1 : prev.revision,
+      }
+    })
   }, [])
 
-  const markStreamingCapsulesSettled = useCallback(() => {
-    setCapsules((prev) => {
-      let changed = false
-      const next = prev.map((item) => {
-        if (!item.streaming) return item
-        changed = true
-        return { ...item, streaming: false }
-      })
-      return changed ? next : prev
+  const settleCurrentReply = useCallback(() => {
+    setReply((prev) => {
+      if (!prev || !prev.streaming) return prev
+      return { ...prev, streaming: false }
     })
   }, [])
 
   const cleanupResources = useCallback(() => {
     requestGenRef.current += 1
     clearAutoCloseTimer()
-    clearExitTimers()
 
     if (transcribeAbortRef.current) {
       transcribeAbortRef.current.abort()
@@ -186,7 +189,7 @@ export function useYoubaiLiveSession({
     conversationIdRef.current = ''
     historyRef.current = []
     setIsSpeaking(false)
-  }, [clearAutoCloseTimer, clearExitTimers])
+  }, [clearAutoCloseTimer])
 
   const exitSession = useCallback(() => {
     if (cleanedUpRef.current) return
@@ -217,25 +220,20 @@ export function useYoubaiLiveSession({
     // 流式回复期间开启 barge-in 监听：用户一旦再次开口立刻 abort 当前请求并衔接录音
     monitorRef.current?.setMode?.('barge_in')
 
-    const assistantCapsuleId = `live-a-${Date.now()}-${++capsuleSeqRef.current}`
-    let capsuleCreated = false
+    const assistantReplyId = `live-a-${Date.now()}-${++replySeqRef.current}`
+    let replyCreated = false
     let draftRaw = ''
     let gotDone = false
     let streamErrorMessage = ''
 
-    const ensureAssistantText = (nextText, streaming) => {
-      const displayText = formatLiveReplyText(nextText)
-      if (!displayText) return
-      if (!capsuleCreated) {
-        capsuleCreated = true
-        pushCapsule({
-          id: assistantCapsuleId,
-          role: 'assistant',
-          text: displayText,
-          streaming,
-        })
+    const syncAssistantText = (nextText, streaming) => {
+      const cleaned = cleanMarkdownKeepLines(nextText)
+      if (!cleaned) return
+      if (!replyCreated) {
+        replyCreated = true
+        setNewReply(nextText, { id: assistantReplyId, streaming })
       } else {
-        updateCapsule(assistantCapsuleId, { text: displayText, streaming })
+        updateReplyById(assistantReplyId, nextText, { streaming })
       }
     }
 
@@ -276,7 +274,7 @@ export function useYoubaiLiveSession({
             const chunk = typeof data?.text === 'string' ? data.text : ''
             if (!chunk) return
             draftRaw += chunk
-            ensureAssistantText(draftRaw, true)
+            syncAssistantText(draftRaw, true)
             return
           }
           if (eventName === 'done') {
@@ -286,7 +284,7 @@ export function useYoubaiLiveSession({
             }
             const finalRaw = String(data?.reply || draftRaw || '暂无可展示的结果')
             draftRaw = finalRaw
-            ensureAssistantText(finalRaw, false)
+            syncAssistantText(finalRaw, false)
             historyRef.current = [
               ...nextHistory,
               { role: 'assistant', content: finalRaw },
@@ -309,7 +307,7 @@ export function useYoubaiLiveSession({
           }
           const finalRaw = String(data?.reply || '暂无可展示的结果')
           draftRaw = finalRaw
-          ensureAssistantText(finalRaw, false)
+          syncAssistantText(finalRaw, false)
           historyRef.current = [
             ...nextHistory,
             { role: 'assistant', content: finalRaw },
@@ -319,31 +317,31 @@ export function useYoubaiLiveSession({
 
       if (!isCurrentGen()) return
       if (streamErrorMessage && !gotDone) {
-        if (capsuleCreated) {
-          updateCapsule(assistantCapsuleId, { streaming: false })
+        if (replyCreated) {
+          updateReplyById(assistantReplyId, draftRaw, { streaming: false })
         } else {
-          pushCapsule({ role: 'assistant', text: streamErrorMessage, streaming: false })
+          setNewReply(streamErrorMessage, { streaming: false })
         }
       } else if (!gotDone) {
-        if (capsuleCreated) {
-          updateCapsule(assistantCapsuleId, { streaming: false })
+        if (replyCreated) {
+          updateReplyById(assistantReplyId, draftRaw, { streaming: false })
         } else {
-          pushCapsule({ role: 'assistant', text: '连接提前中断，请再说一次', streaming: false })
+          setNewReply('连接提前中断，请再说一次', { streaming: false })
         }
       }
     } catch (err) {
       if (!isCurrentGen()) return
       if (err?.name === 'AbortError') {
-        if (capsuleCreated) {
-          updateCapsule(assistantCapsuleId, { streaming: false })
+        if (replyCreated) {
+          updateReplyById(assistantReplyId, draftRaw, { streaming: false })
         }
         return
       }
       const message = err?.message || '网络波动，请再试一次'
-      if (capsuleCreated) {
-        updateCapsule(assistantCapsuleId, { streaming: false })
+      if (replyCreated) {
+        updateReplyById(assistantReplyId, draftRaw, { streaming: false })
       } else {
-        pushCapsule({ role: 'assistant', text: message, streaming: false })
+        setNewReply(message, { streaming: false })
       }
     } finally {
       window.clearTimeout(timeoutId)
@@ -356,7 +354,7 @@ export function useYoubaiLiveSession({
         monitorRef.current?.resetIdleTimer?.()
       }
     }
-  }, [pushCapsule, updateCapsule, updatePhase])
+  }, [setNewReply, updateReplyById, updatePhase])
 
   const handleUtteranceReady = useCallback(async ({ blob } = {}) => {
     if (!blob || cleanedUpRef.current || !openRef.current) return
@@ -400,7 +398,7 @@ export function useYoubaiLiveSession({
         monitorRef.current?.resetIdleTimer?.()
         return
       }
-      pushCapsule({ role: 'user', text, streaming: false })
+      // 不渲染用户语音问句胶囊，直接发起流式问答（多轮上下文由 historyRef + conversationId 维护）
       if (transcribeAbortRef.current === controller) {
         transcribeAbortRef.current = null
       }
@@ -410,7 +408,7 @@ export function useYoubaiLiveSession({
       window.clearTimeout(timeoutId)
       if (!isCurrentGen()) return
       if (err?.name === 'AbortError') return
-      pushCapsule({ role: 'assistant', text: err?.message || '没听清，请再说一次', streaming: false })
+      setNewReply(err?.message || '没听清，请再说一次', { streaming: false })
       updatePhase('listening')
       monitorRef.current?.setMode?.('listening')
       monitorRef.current?.resetIdleTimer?.()
@@ -420,7 +418,7 @@ export function useYoubaiLiveSession({
         transcribeAbortRef.current = null
       }
     }
-  }, [pushCapsule, sendLiveQuery, updatePhase])
+  }, [setNewReply, sendLiveQuery, updatePhase])
 
   const handleSpeechStart = useCallback(({ interrupted } = {}) => {
     if (cleanedUpRef.current || !openRef.current) return
@@ -435,32 +433,28 @@ export function useYoubaiLiveSession({
         transcribeAbortRef.current.abort()
         transcribeAbortRef.current = null
       }
-      markStreamingCapsulesSettled()
+      settleCurrentReply()
       updatePhase('listening')
     }
-  }, [markStreamingCapsulesSettled, updatePhase])
+  }, [settleCurrentReply, updatePhase])
 
   useEffect(() => {
     if (!open) {
       cleanedUpRef.current = false
       cleanupResources()
-      setCapsules([])
+      setReply(null)
       updatePhase('idle')
       return undefined
     }
 
     cleanedUpRef.current = false
-    setCapsules([])
+    setReply(null)
     setIsSpeaking(false)
 
     const bridge = getTestBridge()
     if (!allowedRef.current || !serviceEnabledRef.current) {
       updatePhase('listening')
-      pushCapsule({
-        role: 'assistant',
-        text: !allowedRef.current ? '暂未开通柚白使用权限' : 'AI 助手尚未启用，请稍后再试',
-        streaming: false,
-      })
+      setNewReply(!allowedRef.current ? '暂未开通柚白使用权限' : 'AI 助手尚未启用，请稍后再试', { streaming: false })
       autoCloseTimerRef.current = window.setTimeout(() => {
         autoCloseTimerRef.current = null
         exitSession()
@@ -473,11 +467,7 @@ export function useYoubaiLiveSession({
     const customFactory = voiceMonitorFactoryRef.current || bridge?.createMonitor
     if (!customFactory && !isAudioRecordingSupported()) {
       updatePhase('listening')
-      pushCapsule({
-        role: 'assistant',
-        text: '当前浏览器不支持连续语音，请轻点柚白改用文字对话',
-        streaming: false,
-      })
+      setNewReply('当前浏览器不支持连续语音，请轻点柚白改用文字对话', { streaming: false })
       autoCloseTimerRef.current = window.setTimeout(() => {
         autoCloseTimerRef.current = null
         exitSession()
@@ -504,7 +494,7 @@ export function useYoubaiLiveSession({
       },
       onError: (err) => {
         if (cleanedUpRef.current || !openRef.current) return
-        pushCapsule({ role: 'assistant', text: err?.message || '录音异常，请重试', streaming: false })
+        setNewReply(err?.message || '录音异常，请重试', { streaming: false })
       },
     }
 
@@ -529,11 +519,7 @@ export function useYoubaiLiveSession({
         if (monitorRef.current === monitor) monitorRef.current = null
         void monitor.stop?.()
         updatePhase('listening')
-        pushCapsule({
-          role: 'assistant',
-          text: err?.message || '未获得麦克风权限，无法开启语音对话',
-          streaming: false,
-        })
+        setNewReply(err?.message || '未获得麦克风权限，无法开启语音对话', { streaming: false })
         autoCloseTimerRef.current = window.setTimeout(() => {
           autoCloseTimerRef.current = null
           exitSession()
@@ -552,11 +538,11 @@ export function useYoubaiLiveSession({
       document.removeEventListener('visibilitychange', handleVisibilityChange)
       cleanupResources()
     }
-  }, [open, cleanupResources, exitSession, handleSpeechStart, handleUtteranceReady, pushCapsule, updatePhase])
+  }, [open, cleanupResources, exitSession, handleSpeechStart, handleUtteranceReady, setNewReply, updatePhase])
 
   return {
     phase,
-    capsules,
+    reply,
     isSpeaking,
     exitSession,
   }

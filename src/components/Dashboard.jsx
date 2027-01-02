@@ -85,6 +85,8 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
   const { rendered: sidebarScrimRendered, dataState: sidebarScrimState } = useOverlayPresence(sidebarOpen, 200)
   const [aiOpen, setAiOpen] = useState(false)
   const [aiLiveOpen, setAiLiveOpen] = useState(false)
+  const [aiLiveOrigin, setAiLiveOrigin] = useState(null)
+  const [aiLiveLaunchToken, setAiLiveLaunchToken] = useState(0)
   const [aiMounted, setAiMounted] = useState(false)
   const [aiOrigin, setAiOrigin] = useState(null)
   const [aiStatus, setAiStatus] = useState({
@@ -107,8 +109,10 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
     setAiOpen(true)
   }, [])
 
-  const openAiLive = useCallback(() => {
+  const openAiLive = useCallback((origin) => {
     setAiOpen(false)
+    setAiLiveOrigin(origin || null)
+    setAiLiveLaunchToken((n) => n + 1)
     setAiLiveOpen(true)
   }, [])
 
@@ -592,6 +596,8 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
           <Suspense fallback={null}>
             <YoubaiLiveOverlay
               open={aiLiveOpen}
+              origin={aiLiveOrigin}
+              launchToken={aiLiveLaunchToken}
               allowed={Boolean(aiStatus.allowed)}
               serviceEnabled={Boolean(aiStatus.enabled)}
               onRemainingChange={(remainingToday) => setAiStatus((prev) => ({ ...prev, remainingToday }))}

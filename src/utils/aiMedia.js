@@ -949,6 +949,88 @@ export function createContinuousVoiceMonitor({
   }
 }
 
+let sharedYoubaiChimeCtx = null
+
+function getOrCreateYoubaiChimeContext() {
+  if (typeof window === 'undefined') return null
+  const AudioCtx = window.AudioContext || window.webkitAudioContext
+  if (!AudioCtx) return null
+  if (!sharedYoubaiChimeCtx || sharedYoubaiChimeCtx.state === 'closed') {
+    sharedYoubaiChimeCtx = new AudioCtx()
+  }
+  return sharedYoubaiChimeCtx
+}
+
+/**
+ * 在同步 pointerdown 手势内预热共享 AudioContext，避免 iOS Safari
+ * 在 450ms setTimeout 长按回调内播放提示音时被自动播放策略拦截。
+ */
+export function primeYoubaiLiveAudio() {
+  try {
+    const ctx = getOrCreateYoubaiChimeContext()
+    if (ctx && ctx.state === 'suspended') {
+      const p = ctx.resume()
+      if (p && typeof p.catch === 'function') p.catch(() => {})
+    }
+  } catch {
+    /* 静音/不支持环境静默兜底 */
+  }
+}
+
+/**
+ * 使用 Web Audio API 合成极短促轻柔的升调双音 chime（D5 -> A5，总时长约 240ms）。
+ * 无外部音频文件依赖，任何异常/不支持/静音环境均静默兜底。
+ */
+export function playYoubaiLiveStartChime() {
+  try {
+    if (typeof window !== 'undefined') {
+      window.__YOUBAI_LIVE_TEST_BRIDGE__?.onChime?.()
+    }
+  } catch {
+    /* 测试观测回调不影响真实音效 */
+  }
+  try {
+    const ctx = getOrCreateYoubaiChimeContext()
+    if (!ctx) return
+    const triggerNotes = () => {
+      try {
+        const now = ctx.currentTime
+        const notes = [
+          { freq: 587.33, start: 0, end: 0.13, peak: 0.055 }, // D5
+          { freq: 880, start: 0.085, end: 0.25, peak: 0.065 }, // A5
+        ]
+        for (const note of notes) {
+          const osc = ctx.createOscillator()
+          const gain = ctx.createGain()
+          osc.type = 'sine'
+          osc.frequency.setValueAtTime(note.freq, now + note.start)
+          gain.gain.setValueAtTime(0.0001, now + note.start)
+          gain.gain.linearRampToValueAtTime(note.peak, now + note.start + 0.016)
+          gain.gain.exponentialRampToValueAtTime(0.0001, now + note.end)
+          osc.connect(gain)
+          gain.connect(ctx.destination)
+          osc.start(now + note.start)
+          osc.stop(now + note.end + 0.02)
+        }
+      } catch {
+        /* ignore scheduling errors */
+      }
+    }
+    if (ctx.state === 'suspended') {
+      const p = ctx.resume()
+      if (p && typeof p.then === 'function') {
+        p.then(triggerNotes).catch(() => {})
+      } else {
+        triggerNotes()
+      }
+    } else {
+      triggerNotes()
+    }
+  } catch {
+    /* 静音/不支持环境静默兜底 */
+  }
+}
+
 function loadImageFromObjectUrl(url) {
   return new Promise((resolve, reject) => {
     const img = new Image()
