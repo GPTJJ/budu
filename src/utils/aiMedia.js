@@ -18,7 +18,7 @@ function mergeFloat32Chunks(chunks, totalLength) {
   return merged
 }
 
-function downsampleBuffer(samples, inputRate, outputRate = TARGET_SAMPLE_RATE) {
+export function downsampleBuffer(samples, inputRate, outputRate = TARGET_SAMPLE_RATE) {
   if (!samples.length) return new Float32Array(0)
   if (!inputRate || inputRate <= outputRate) return samples
   const ratio = inputRate / outputRate
@@ -572,6 +572,381 @@ export function createWavRecorder({
   }
 
   return { start, stop, cancel }
+}
+
+/**
+ * 连续语音监听与打断器（供顶部「柚白 Live」悬浮胶囊模式复用现有 VAD + WAV 编码链路）：
+ * - listening 模式：持续维护 pre-roll 环形缓冲，开口后收集句内音频，连续静音 1200ms 自动打包 16kHz PCM WAV 触发 onUtteranceReady；累计未开口满 idleSilenceTimeoutMs（默认 60s）触发 onIdleTimeout。
+ * - barge_in 模式：流式回复期间保持监听但不累计 60s 退出计时；检测到用户再次开口立刻携带 pre-roll 切回 listening 并回调 onSpeechStart({ interrupted: true })。
+ * - paused 模式：转写中暂停断句与静音计时，保持 MediaStream 存活避免反复弹窗。
+ */
+export function createContinuousVoiceMonitor({
+  vad = null,
+  maxUtteranceSeconds = 45,
+  idleSilenceTimeoutMs = 60000,
+  preRollMs = 320,
+  onSpeechStart,
+  onUtteranceReady,
+  onVadChange,
+  onIdleTimeout,
+  onError,
+} = {}) {
+  const safeMaxUtteranceSec = Math.max(5, Number(maxUtteranceSeconds) || 45)
+  const safeIdleTimeoutMs = Math.max(100, Number(idleSilenceTimeoutMs) || 60000)
+  const safePreRollMs = Math.max(0, Number(preRollMs) || 320)
+  const vadOverrides = typeof vad === 'object' && vad ? vad : {}
+  const baseVadConfig = {
+    ...DEFAULT_VAD_CONFIG,
+    ...vadOverrides,
+    noSpeechTimeoutMs: Number.POSITIVE_INFINITY,
+  }
+
+  let stream = null
+  let audioCtx = null
+  let sourceNode = null
+  let processorNode = null
+  let gainNode = null
+  let idleTimer = null
+  let stopped = false
+  let mode = 'listening' // 'listening' | 'barge_in' | 'paused'
+  let inputSampleRate = TARGET_SAMPLE_RATE
+
+  let vadState = createSilenceVadState(baseVadConfig)
+  let lastVadReportKey = ''
+  let preRollChunks = []
+  let preRollSamples = 0
+  let utteranceChunks = []
+  let utteranceSamples = 0
+  let utteranceStartedAt = 0
+
+  const clearIdleTimer = () => {
+    if (idleTimer) {
+      window.clearTimeout(idleTimer)
+      idleTimer = null
+    }
+  }
+
+  const armIdleTimer = () => {
+    clearIdleTimer()
+    if (stopped || mode !== 'listening' || vadState.hasSpoken) return
+    idleTimer = window.setTimeout(() => {
+      idleTimer = null
+      if (stopped || mode !== 'listening' || vadState.hasSpoken) return
+      mode = 'paused'
+      onIdleTimeout?.()
+    }, safeIdleTimeoutMs)
+  }
+
+  const resetVadState = () => {
+    const prevFloor = vadState?.noiseFloor ?? null
+    vadState = {
+      ...createSilenceVadState(baseVadConfig),
+      noiseFloor: prevFloor,
+    }
+    lastVadReportKey = ''
+  }
+
+  const clearUtterance = () => {
+    utteranceChunks = []
+    utteranceSamples = 0
+    utteranceStartedAt = 0
+  }
+
+  const clearPreRoll = () => {
+    preRollChunks = []
+    preRollSamples = 0
+  }
+
+  const pushPreRoll = (chunk) => {
+    if (safePreRollMs <= 0) return
+    const maxPreRollSamples = Math.max(1, Math.round(((inputSampleRate || TARGET_SAMPLE_RATE) * safePreRollMs) / 1000))
+    preRollChunks.push(chunk)
+    preRollSamples += chunk.length
+    while (preRollChunks.length > 1 && preRollSamples - preRollChunks[0].length >= maxPreRollSamples) {
+      const removed = preRollChunks.shift()
+      preRollSamples -= removed.length
+    }
+  }
+
+  const promotePreRollToUtterance = () => {
+    utteranceChunks = preRollChunks.slice()
+    utteranceSamples = preRollSamples
+    utteranceStartedAt = Date.now()
+    clearPreRoll()
+  }
+
+  const emitUtterance = () => {
+    if (utteranceSamples === 0) {
+      clearUtterance()
+      resetVadState()
+      if (mode === 'listening') armIdleTimer()
+      return
+    }
+    const capturedChunks = utteranceChunks
+    const capturedLength = utteranceSamples
+    const capturedRate = inputSampleRate || TARGET_SAMPLE_RATE
+    clearUtterance()
+    resetVadState()
+    clearIdleTimer()
+    mode = 'paused'
+
+    const merged = mergeFloat32Chunks(capturedChunks, capturedLength)
+    const rawDurationSec = merged.length / capturedRate
+    if (rawDurationSec < 0.15) {
+      mode = 'listening'
+      armIdleTimer()
+      return
+    }
+    try {
+      const resampled = downsampleBuffer(merged, capturedRate, TARGET_SAMPLE_RATE)
+      const trimmed = trimSilenceSamples(resampled, TARGET_SAMPLE_RATE)
+      const blob = encodePcmWavBlob(trimmed, TARGET_SAMPLE_RATE)
+      onUtteranceReady?.({
+        blob,
+        durationSec: trimmed.length / TARGET_SAMPLE_RATE,
+        rawDurationSec,
+      })
+    } catch (err) {
+      mode = 'listening'
+      armIdleTimer()
+      onError?.(err)
+    }
+  }
+
+  const release = async () => {
+    clearIdleTimer()
+    clearPreRoll()
+    clearUtterance()
+    try {
+      if (processorNode) {
+        processorNode.onaudioprocess = null
+        processorNode.disconnect()
+      }
+      sourceNode?.disconnect()
+      gainNode?.disconnect()
+    } catch {
+      /* 忽略已断开节点 */
+    }
+    processorNode = null
+    sourceNode = null
+    gainNode = null
+    if (stream) {
+      stream.getTracks().forEach((track) => {
+        try {
+          track.stop()
+        } catch {
+          /* 忽略 */
+        }
+      })
+      stream = null
+    }
+    if (audioCtx) {
+      const ctx = audioCtx
+      audioCtx = null
+      try {
+        if (ctx.state !== 'closed') {
+          await Promise.resolve(ctx.close()).catch(() => {})
+        }
+      } catch {
+        /* 忽略 */
+      }
+    }
+  }
+
+  const setMode = (nextMode) => {
+    if (stopped) return
+    if (nextMode !== 'listening' && nextMode !== 'barge_in' && nextMode !== 'paused') return
+    mode = nextMode
+    if (nextMode === 'paused') {
+      clearIdleTimer()
+      clearUtterance()
+      resetVadState()
+      return
+    }
+    if (nextMode === 'barge_in') {
+      clearIdleTimer()
+      clearUtterance()
+      resetVadState()
+      return
+    }
+    // listening
+    if (!vadState.hasSpoken) {
+      resetVadState()
+      armIdleTimer()
+    }
+  }
+
+  const resetIdleTimer = () => {
+    if (stopped) return
+    if (mode === 'listening' && !vadState.hasSpoken) {
+      armIdleTimer()
+    }
+  }
+
+  const start = async () => {
+    if (stopped) return { aborted: true }
+    if (!isAudioRecordingSupported()) {
+      throw new Error('当前浏览器不支持录音，请改用文字输入')
+    }
+    const AudioCtx = window.AudioContext || window.webkitAudioContext
+    // 同步手势内预先创建并唤醒 AudioContext，兼顾 iOS Safari 手势上下文。
+    try {
+      audioCtx = new AudioCtx()
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {})
+      }
+    } catch {
+      audioCtx = null
+    }
+
+    let acquiredStream = null
+    try {
+      acquiredStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+        },
+      })
+    } catch (err) {
+      await release()
+      if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
+        throw new Error('未获得麦克风权限，请在系统设置中允许访问麦克风')
+      }
+      if (err?.name === 'NotFoundError' || err?.name === 'DevicesNotFoundError') {
+        throw new Error('未检测到可用麦克风设备')
+      }
+      throw new Error('无法启动麦克风，请重试')
+    }
+
+    if (stopped) {
+      acquiredStream.getTracks().forEach((track) => {
+        try {
+          track.stop()
+        } catch {
+          /* 忽略 */
+        }
+      })
+      await release()
+      return { aborted: true }
+    }
+
+    stream = acquiredStream
+    if (!audioCtx || audioCtx.state === 'closed') {
+      audioCtx = new AudioCtx()
+    }
+    if (audioCtx.state === 'suspended') {
+      let resumeTimer = null
+      try {
+        await Promise.race([
+          audioCtx.resume(),
+          new Promise((resolve) => {
+            resumeTimer = window.setTimeout(resolve, 1500)
+          }),
+        ])
+      } catch {
+        /* 忽略 */
+      } finally {
+        if (resumeTimer) window.clearTimeout(resumeTimer)
+      }
+    }
+    if (stopped) {
+      await release()
+      return { aborted: true }
+    }
+
+    inputSampleRate = audioCtx.sampleRate || TARGET_SAMPLE_RATE
+    sourceNode = audioCtx.createMediaStreamSource(stream)
+    processorNode = audioCtx.createScriptProcessor(2048, 1, 1)
+    gainNode = audioCtx.createGain()
+    gainNode.gain.value = 0
+
+    clearPreRoll()
+    clearUtterance()
+    resetVadState()
+    mode = 'listening'
+    armIdleTimer()
+
+    processorNode.onaudioprocess = (event) => {
+      if (stopped || mode === 'paused') return
+      const input = event.inputBuffer.getChannelData(0)
+      if (!input || input.length === 0) return
+      const copy = new Float32Array(input)
+      const rms = computeRms(copy)
+      const frameDurationMs = (copy.length / (inputSampleRate || TARGET_SAMPLE_RATE)) * 1000
+      const wasSpoken = vadState.hasSpoken
+      const evalRes = evaluateVadFrame(vadState, { rms, frameDurationMs })
+      vadState = evalRes.nextState
+
+      if (mode === 'barge_in') {
+        pushPreRoll(copy)
+        if (!wasSpoken && evalRes.hasSpoken) {
+          promotePreRollToUtterance()
+          mode = 'listening'
+          clearIdleTimer()
+          onSpeechStart?.({ interrupted: true })
+          onVadChange?.({
+            hasSpoken: true,
+            isSilentAfterSpeech: false,
+            silenceProgress: 0,
+          })
+        }
+        return
+      }
+
+      // listening mode
+      if (!evalRes.hasSpoken) {
+        pushPreRoll(copy)
+      } else if (!wasSpoken && evalRes.hasSpoken) {
+        clearIdleTimer()
+        promotePreRollToUtterance()
+        utteranceChunks.push(copy)
+        utteranceSamples += copy.length
+        onSpeechStart?.({ interrupted: false })
+      } else {
+        utteranceChunks.push(copy)
+        utteranceSamples += copy.length
+      }
+
+      const bucket = Math.floor(evalRes.silenceProgress * 4)
+      const reportKey = `${evalRes.hasSpoken ? 1 : 0}:${evalRes.isSilentAfterSpeech ? 1 : 0}:${bucket}`
+      if (reportKey !== lastVadReportKey) {
+        lastVadReportKey = reportKey
+        onVadChange?.({
+          hasSpoken: evalRes.hasSpoken,
+          isSilentAfterSpeech: evalRes.isSilentAfterSpeech,
+          silenceProgress: evalRes.silenceProgress,
+        })
+      }
+
+      if (evalRes.action === 'auto_stop') {
+        emitUtterance()
+        return
+      }
+      if (evalRes.hasSpoken && utteranceStartedAt > 0 && Date.now() - utteranceStartedAt >= safeMaxUtteranceSec * 1000) {
+        emitUtterance()
+      }
+    }
+
+    sourceNode.connect(processorNode)
+    processorNode.connect(gainNode)
+    gainNode.connect(audioCtx.destination)
+
+    return { aborted: false }
+  }
+
+  const stop = async () => {
+    if (stopped) return
+    stopped = true
+    await release()
+  }
+
+  return {
+    start,
+    stop,
+    setMode,
+    resetIdleTimer,
+  }
 }
 
 function loadImageFromObjectUrl(url) {

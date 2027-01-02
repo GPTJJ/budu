@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>BUDU Youbai Live Overlay Test</title>
+  </head>
+  <body class="m-0 bg-canvas">
+    <div id="root"></div>
+    <script type="module">
+      import React, { useState } from 'react'
+      import { createRoot } from 'react-dom/client'
+      import MobileBottomNav from '/src/components/MobileBottomNav.jsx'
+      import YoubaiLiveOverlay from '/src/components/ai/YoubaiLiveOverlay.jsx'
+      import { OverlayStackManager } from '/src/components/overlay/OverlayPrimitives.jsx'
+      import '/src/index.css'
+
+      const state = {
+        monitorCalls: 0,
+        startCalls: 0,
+        stopCalls: 0,
+        modes: [],
+        resetIdleCalls: 0,
+        transcribeCalls: 0,
+        streamCalls: 0,
+        streamAborts: [],
+        streamPayloads: [],
+        drawerOpens: 0,
+        vibrateCalls: [],
+        callbacks: null,
+        pendingStreamControllers: [],
+        nextTranscripts: [],
+        idleSilenceTimeoutMs: 60000,
+      }
+
+      try {
+        Object.defineProperty(navigator, 'vibrate', {
+          configurable: true,
+          value: (pattern) => {
+            state.vibrateCalls.push(pattern)
+            return true
+          },
+        })
+      } catch {
+        // ignore if non-configurable
+      }
+
+      window.__YOUBAI_TEST_STATE__ = state
+      window.__YOUBAI_LIVE_TEST_BRIDGE__ = {
+        get idleSilenceTimeoutMs() {
+          return state.idleSilenceTimeoutMs
+        },
+        createMonitor(options) {
+          state.monitorCalls += 1
+          state.callbacks = options
+          let timer = null
+          const clearTimer = () => {
+            if (timer) {
+              clearTimeout(timer)
+              timer = null
+            }
+          }
+          const armTimer = () => {
+            clearTimer()
+            if (state.idleSilenceTimeoutMs < 5000) {
+              timer = setTimeout(() => {
+                options.onIdleTimeout?.()
+              }, state.idleSilenceTimeoutMs)
+            }
+          }
+          return {
+            start: async () => {
+              state.startCalls += 1
+              armTimer()
+              return { aborted: false }
+            },
+            stop: async () => {
+              state.stopCalls += 1
+              clearTimer()
+            },
+            setMode: (mode) => {
+              state.modes.push(mode)
+              if (mode === 'listening') armTimer()
+              else clearTimer()
+            },
+            resetIdleTimer: () => {
+              state.resetIdleCalls += 1
+              armTimer()
+            },
+          }
+        },
+      }
+
+      window.__YOUBAI_EMIT_UTTERANCE__ = () => {
+        state.callbacks?.onSpeechStart?.({ interrupted: false })
+        state.callbacks?.onUtteranceReady?.({
+          blob: new Blob([new Uint8Array(64)], { type: 'audio/wav' }),
+          durationSec: 1.2,
+          rawDurationSec: 1.4,
+        })
+      }
+
+      window.__YOUBAI_EMIT_BARGE_IN__ = () => {
+        state.callbacks?.onSpeechStart?.({ interrupted: true })
+      }
+
+      window.__YOUBAI_EMIT_IDLE_TIMEOUT__ = () => {
+        state.callbacks?.onIdleTimeout?.()
+      }
+
+      const encoder = new TextEncoder()
+      window.fetch = async (url, init = {}) => {
+        const path = new URL(url, location.origin).pathname
+        if (path === '/api/v2/ai/transcribe') {
+          state.transcribeCalls += 1
+          const text = state.nextTranscripts.length > 0
+            ? state.nextTranscripts.shift()
+            : `测试提问 ${state.transcribeCalls}`
+          return new Response(JSON.stringify({ ok: true, text }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        if (path === '/api/v2/ai/chat/stream') {
+          state.streamCalls += 1
+          const callIndex = state.streamCalls
+          const payload = init.body ? JSON.parse(init.body) : {}
+          state.streamPayloads.push(payload)
+          const signal = init.signal
+          const abortRecord = { callIndex, aborted: false }
+          state.streamAborts.push(abortRecord)
+          if (signal) {
+            signal.addEventListener('abort', () => {
+              abortRecord.aborted = true
+            })
+          }
+          const stream = new ReadableStream({
+            start(controller) {
+              const send = (event, data) => {
+                try {
+                  controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`))
+                } catch {
+                  // stream already closed or errored
+                }
+              }
+              const close = () => {
+                try {
+                  controller.close()
+                } catch {
+                  // already closed
+                }
+              }
+              state.pendingStreamControllers.push({ callIndex, send, close, signal })
+            },
+          })
+          return new Response(stream, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+          })
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+
+      const user = {
+        id: 'dev-1',
+        username: 'budu',
+        role: 'developer',
+        status: 'active',
+        storeKeys: ['tongying'],
+      }
+
+      function TestApp() {
+        const [drawerOpen, setDrawerOpen] = useState(false)
+        const [liveOpen, setLiveOpen] = useState(false)
+        const [underClicks, setUnderClicks] = useState(0)
+
+        return React.createElement(
+          React.Fragment,
+          null,
+          React.createElement(OverlayStackManager),
+          React.createElement(
+            'div',
+            { className: 'min-h-[1600px] bg-canvas p-4 pb-32' },
+            React.createElement('h1', { className: 'text-lg font-bold text-ink' }, '测试仪表盘背景页'),
+            React.createElement(
+              'button',
+              {
+                type: 'button',
+                'data-testid': 'underlay-action-btn',
+                onClick: () => setUnderClicks((c) => c + 1),
+                className: 'mt-4 rounded-xl bg-white px-4 py-3 text-sm font-semibold text-ink shadow-sm',
+              },
+              `底层按钮点击次数: ${underClicks}`,
+            ),
+            React.createElement(
+              'div',
+              { className: 'mt-6 space-y-4' },
+              Array.from({ length: 12 }).map((_, i) =>
+                React.createElement(
+                  'div',
+                  { key: i, className: 'rounded-2xl bg-white p-6 text-sm text-ink-secondary shadow-sm' },
+                  `底层卡片 ${i + 1}：Live 悬浮时应仍可点击与滚动`,
+                ),
+              ),
+            ),
+          ),
+          drawerOpen && React.createElement(
+            'div',
+            {
+              'data-testid': 'mock-ai-drawer',
+              className: 'fixed inset-x-0 bottom-0 z-50 rounded-t-3xl bg-white p-6 shadow-2xl',
+            },
+            React.createElement('p', { className: 'text-sm font-semibold' }, '原柚白对话框已打开'),
+            React.createElement(
+              'button',
+              {
+                type: 'button',
+                'data-testid': 'mock-ai-drawer-close',
+                onClick: () => setDrawerOpen(false),
+                className: 'mt-3 rounded-lg bg-slate-100 px-3 py-1.5 text-xs',
+              },
+              '关闭抽屉',
+            ),
+          ),
+          React.createElement(MobileBottomNav, {
+            view: 'overview',
+            user,
+            aiOpen: drawerOpen,
+            liveOpen,
+            onNavigate: () => {},
+            onMore: () => {},
+            onOpenAi: () => {
+              state.drawerOpens += 1
+              setLiveOpen(false)
+              setDrawerOpen(true)
+            },
+            onLongPressAi: () => {
+              setDrawerOpen(false)
+              setLiveOpen(true)
+            },
+          }),
+          liveOpen && React.createElement(YoubaiLiveOverlay, {
+            open: liveOpen,
+            allowed: true,
+            serviceEnabled: true,
+            onClose: () => setLiveOpen(false),
+          }),
+        )
+      }
+
+      createRoot(document.getElementById('root')).render(React.createElement(TestApp))
+    </script>
+  </body>
+</html>

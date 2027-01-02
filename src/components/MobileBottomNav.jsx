@@ -1,4 +1,4 @@
-import { useRef } from 'react'
+import { useEffect, useRef } from 'react'
 import {
   BarChart3,
   LayoutDashboard,
@@ -9,6 +9,9 @@ import { t } from '../utils/text'
 import { hasModuleAccess } from '../../shared/accountPermissions'
 import youbaiOrbImg from '../assets/youbai-orb.png'
 
+const LONG_PRESS_MS = 450
+const LONG_PRESS_MOVE_CANCEL_PX = 10
+
 const NAV_ITEMS_LEFT = [
   { key: 'overview', label: '首页', icon: LayoutDashboard },
   { key: 'store-entry', label: '录入', icon: BarChart3 },
@@ -16,9 +19,55 @@ const NAV_ITEMS_LEFT = [
 
 const NAV_ITEM_RIGHT = { key: 'store-pos', label: 'POS点单', icon: ShoppingCart }
 
-export default function MobileBottomNav({ view, user, onNavigate, onMore, onOpenAi, aiOpen = false }) {
+export default function MobileBottomNav({
+  view,
+  user,
+  onNavigate,
+  onMore,
+  onOpenAi,
+  onLongPressAi,
+  aiOpen = false,
+  liveOpen = false,
+}) {
   const orbBtnRef = useRef(null)
+  const pressRef = useRef({
+    timerId: null,
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    triggered: false,
+  })
+  const suppressClickRef = useRef(false)
+  const suppressClickTimerRef = useRef(null)
   const quickKeys = new Set(['overview', 'store-entry', 'store-pos'])
+
+  const clearLongPressTimer = () => {
+    if (pressRef.current.timerId != null) {
+      window.clearTimeout(pressRef.current.timerId)
+      pressRef.current.timerId = null
+    }
+  }
+
+  const resetPressState = () => {
+    clearLongPressTimer()
+    pressRef.current.pointerId = null
+    pressRef.current.triggered = false
+  }
+
+  useEffect(() => {
+    const onWindowBlur = () => {
+      resetPressState()
+    }
+    window.addEventListener('blur', onWindowBlur)
+    return () => {
+      window.removeEventListener('blur', onWindowBlur)
+      clearLongPressTimer()
+      if (suppressClickTimerRef.current != null) {
+        window.clearTimeout(suppressClickTimerRef.current)
+        suppressClickTimerRef.current = null
+      }
+    }
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   const renderTab = (item) => {
     const Icon = item.icon
@@ -49,7 +98,72 @@ export default function MobileBottomNav({ view, user, onNavigate, onMore, onOpen
     )
   }
 
-  const handleOpenYoubai = () => {
+  const handleYoubaiPointerDown = (e) => {
+    if (!onLongPressAi) return
+    if (e.pointerType === 'mouse' && e.button !== 0) return
+    clearLongPressTimer()
+    pressRef.current = {
+      timerId: null,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      triggered: false,
+    }
+    pressRef.current.timerId = window.setTimeout(() => {
+      pressRef.current.timerId = null
+      pressRef.current.triggered = true
+      suppressClickRef.current = true
+      try {
+        navigator.vibrate?.(15)
+      } catch {
+        /* 浏览器不支持震动时静默兜底 */
+      }
+      onLongPressAi?.()
+    }, LONG_PRESS_MS)
+  }
+
+  const handleYoubaiPointerMove = (e) => {
+    const p = pressRef.current
+    if (p.pointerId == null || p.pointerId !== e.pointerId) return
+    if (p.timerId == null) return
+    if (Math.hypot(e.clientX - p.startX, e.clientY - p.startY) > LONG_PRESS_MOVE_CANCEL_PX) {
+      clearLongPressTimer()
+    }
+  }
+
+  const finishYoubaiPointer = (e) => {
+    const p = pressRef.current
+    if (p.pointerId != null && e && p.pointerId !== e.pointerId) return
+    const wasTriggered = p.triggered
+    clearLongPressTimer()
+    p.pointerId = null
+    p.triggered = false
+    if (wasTriggered) {
+      if (suppressClickTimerRef.current != null) {
+        window.clearTimeout(suppressClickTimerRef.current)
+      }
+      suppressClickTimerRef.current = window.setTimeout(() => {
+        suppressClickRef.current = false
+        suppressClickTimerRef.current = null
+      }, 360)
+    }
+  }
+
+  const handleYoubaiContextMenu = (e) => {
+    e.preventDefault()
+  }
+
+  const handleOpenYoubai = (e) => {
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false
+      if (suppressClickTimerRef.current != null) {
+        window.clearTimeout(suppressClickTimerRef.current)
+        suppressClickTimerRef.current = null
+      }
+      e?.preventDefault?.()
+      e?.stopPropagation?.()
+      return
+    }
     const el = orbBtnRef.current
     if (el) {
       const rect = el.getBoundingClientRect()
@@ -75,10 +189,16 @@ export default function MobileBottomNav({ view, user, onNavigate, onMore, onOpen
           ref={orbBtnRef}
           type="button"
           data-testid="mobile-bottom-nav-youbai"
+          data-live-open={liveOpen ? 'true' : 'false'}
           aria-label={t('打开柚白')}
           title={t('打开柚白')}
           data-swipe-back-ignore="true"
           data-pull-to-refresh-ignore="true"
+          onPointerDown={handleYoubaiPointerDown}
+          onPointerMove={handleYoubaiPointerMove}
+          onPointerUp={finishYoubaiPointer}
+          onPointerCancel={finishYoubaiPointer}
+          onContextMenu={handleYoubaiContextMenu}
           onClick={handleOpenYoubai}
           className={`budu-no-callout youbai-fab-transition absolute left-1/2 top-1/2 z-[2] inline-flex h-[54px] w-[54px] min-h-[54px] min-w-[54px] -translate-x-1/2 -translate-y-[calc(50%+10px)] appearance-none select-none items-center justify-center rounded-full border-0 bg-transparent p-0 [-webkit-tap-highlight-color:transparent] ${
             aiOpen ? 'scale-[0.86] opacity-60' : 'scale-100 opacity-100 active:scale-[0.92]'

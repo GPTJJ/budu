@@ -45,6 +45,7 @@ const ApprovalCenterPage = lazy(() => import('./ApprovalCenterPage'))
 const AssetCenterPage = lazy(() => import('./AssetCenterPage'))
 const SweetCardPage = lazy(() => import('./SweetCardPage'))
 const AiAssistantDrawer = lazy(() => import('./ai/AiAssistantDrawer'))
+const YoubaiLiveOverlay = lazy(() => import('./ai/YoubaiLiveOverlay'))
 
 const pageTitles = {
   analysis: '经营分析',
@@ -83,6 +84,7 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
   const [hideBottomNav, setHideBottomNav] = useState(false)
   const { rendered: sidebarScrimRendered, dataState: sidebarScrimState } = useOverlayPresence(sidebarOpen, 200)
   const [aiOpen, setAiOpen] = useState(false)
+  const [aiLiveOpen, setAiLiveOpen] = useState(false)
   const [aiMounted, setAiMounted] = useState(false)
   const [aiOrigin, setAiOrigin] = useState(null)
   const [aiStatus, setAiStatus] = useState({
@@ -99,9 +101,19 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
   })
 
   const openAiAssistant = useCallback((origin) => {
+    setAiLiveOpen(false)
     setAiOrigin(origin || null)
     setAiMounted(true)
     setAiOpen(true)
+  }, [])
+
+  const openAiLive = useCallback(() => {
+    setAiOpen(false)
+    setAiLiveOpen(true)
+  }, [])
+
+  const closeAiLive = useCallback(() => {
+    setAiLiveOpen(false)
   }, [])
 
   const closeAiAssistant = useCallback(() => {
@@ -255,6 +267,7 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
         quickPrompts: null,
       })
       setAiOpen(false)
+      setAiLiveOpen(false)
       return undefined
     }
     let cancelled = false
@@ -564,14 +577,27 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
             view={view}
             user={user}
             aiOpen={aiOpen}
+            liveOpen={aiLiveOpen}
             onNavigate={handleNavigate}
             onMore={() => setSidebarOpen(true)}
             onOpenAi={openAiAssistant}
+            onLongPressAi={openAiLive}
           />
         )}
         <PwaInstallPrompt authenticated />
         {!isPosView && (
           <AiAssistantFab onClick={openAiAssistant} hidden={aiOpen} />
+        )}
+        {aiLiveOpen && (
+          <Suspense fallback={null}>
+            <YoubaiLiveOverlay
+              open={aiLiveOpen}
+              allowed={Boolean(aiStatus.allowed)}
+              serviceEnabled={Boolean(aiStatus.enabled)}
+              onRemainingChange={(remainingToday) => setAiStatus((prev) => ({ ...prev, remainingToday }))}
+              onClose={closeAiLive}
+            />
+          </Suspense>
         )}
         {(aiMounted || aiOpen) && (
           <Suspense fallback={null}>
