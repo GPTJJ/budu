@@ -179,6 +179,7 @@
       function TestApp() {
         const [drawerOpen, setDrawerOpen] = useState(false)
         const [liveOpen, setLiveOpen] = useState(false)
+        const [liveMounted, setLiveMounted] = useState(false)
         const [liveOrigin, setLiveOrigin] = useState(null)
         const [liveLaunchToken, setLiveLaunchToken] = useState(0)
         const [underClicks, setUnderClicks] = useState(0)
@@ -236,27 +237,31 @@
             user,
             aiOpen: drawerOpen,
             liveOpen,
+            liveOrbDetached: liveOpen || liveMounted,
             onNavigate: () => {},
             onMore: () => {},
             onOpenAi: () => {
               state.drawerOpens += 1
               setLiveOpen(false)
+              setLiveMounted(false)
               setDrawerOpen(true)
             },
             onLongPressAi: (origin) => {
               setDrawerOpen(false)
               setLiveOrigin(origin || null)
               setLiveLaunchToken((n) => n + 1)
+              setLiveMounted(true)
               setLiveOpen(true)
             },
           }),
-          liveOpen && React.createElement(YoubaiLiveOverlay, {
+          (liveMounted || liveOpen) && React.createElement(YoubaiLiveOverlay, {
             open: liveOpen,
             origin: liveOrigin,
             launchToken: liveLaunchToken,
             allowed: true,
             serviceEnabled: true,
             onClose: () => setLiveOpen(false),
+            onExited: () => setLiveMounted(false),
           }),
         )
       }

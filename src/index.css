@@ -1257,7 +1257,42 @@
 
 /* 无障碍：单一权威 prefers-reduced-motion 降级规则（禁用位移/缩放/漂浮/旋转） */
 /* ================= 柚白 · 顶部连续语音 Live 悬浮胶囊模式（禁黑底，底层可自由点击滚动） ================= */
-/* 放在 @layer components 之外，防止动态 modifier（如 --user/--assistant）被 Tailwind v3 purge。 */
+/* 放在 @layer components 之外，防止动态 modifier（如 --assistant / data-flight）被 Tailwind v3 purge。 */
+@property --youbai-edge-angle {
+  syntax: '<angle>';
+  inherits: false;
+  initial-value: 180deg;
+}
+
+/* 底部「柚白」蓄力与浅凹磨砂空槽（确保全场任意时刻仅 1 颗可见柚白球） */
+.youbai-orb-pressing {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  pointer-events: none;
+  box-shadow:
+    inset 0 2px 8px rgba(44, 34, 32, 0.14),
+    0 0 0 1px rgba(135, 209, 230, 0.35);
+}
+
+.youbai-orb-socket {
+  display: block;
+  width: 46px;
+  height: 46px;
+  border-radius: 999px;
+  background: radial-gradient(
+    circle at 50% 42%,
+    rgba(232, 240, 244, 0.56) 0%,
+    rgba(214, 224, 230, 0.42) 66%,
+    rgba(255, 255, 255, 0.52) 100%
+  );
+  border: 1px solid rgba(44, 34, 32, 0.06);
+  box-shadow:
+    inset 0 3px 8px rgba(44, 34, 32, 0.11),
+    inset 0 -1px 2px rgba(255, 255, 255, 0.72),
+    0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
 .youbai-live-root {
   position: fixed;
   top: 0;
@@ -1281,22 +1316,28 @@
 }
 
 .youbai-live-header {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
   pointer-events: none;
-  animation: youbaiLiveHeaderIn 240ms var(--motion-ease-enter) both;
 }
 
-@keyframes youbaiLiveHeaderIn {
-  from {
-    opacity: 0;
-    transform: translate3d(0, -10px, 0) scale(0.94);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
-  }
+.youbai-live-chrome {
+  opacity: 0;
+  transform: translate3d(0, -4px, 0);
+  transition:
+    opacity 120ms ease-out,
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+
+.youbai-live-chrome.is-visible {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  transition:
+    opacity 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .youbai-live-orb {
@@ -1306,6 +1347,8 @@
   display: grid;
   place-items: center;
   pointer-events: none;
+  will-change: transform;
+  transform-origin: center center;
 }
 
 .youbai-live-orb__halo {
@@ -1320,7 +1363,51 @@
     rgba(135, 209, 230, 0) 78%
   );
   animation: youbaiLiveOrbHalo 2.8s ease-in-out infinite;
+  transition: opacity 260ms ease;
   will-change: transform, opacity;
+}
+
+.youbai-live-orb.is-returning .youbai-live-orb__halo {
+  opacity: 0.35;
+}
+
+/* 上浮期间球体下方极淡、窄锥形珠光尾迹（随落地柔和消散） */
+.youbai-live-orb__trail {
+  position: absolute;
+  top: 56%;
+  left: 50%;
+  width: 24px;
+  height: 112px;
+  transform: translateX(-50%);
+  transform-origin: top center;
+  border-radius: 999px 999px 50% 50%;
+  clip-path: polygon(16% 0%, 84% 0%, 56% 100%, 44% 100%);
+  background: linear-gradient(
+    to bottom,
+    rgba(255, 255, 255, 0.58) 0%,
+    rgba(135, 209, 230, 0.34) 38%,
+    rgba(135, 209, 230, 0.08) 72%,
+    rgba(135, 209, 230, 0) 100%
+  );
+  filter: blur(4px);
+  pointer-events: none;
+  animation: youbaiLiveTrailFade 460ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: opacity, transform;
+}
+
+@keyframes youbaiLiveTrailFade {
+  0% {
+    opacity: 0.85;
+    transform: translateX(-50%) scaleY(0.55);
+  }
+  38% {
+    opacity: 0.62;
+    transform: translateX(-50%) scaleY(1.08);
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(-50%) scaleY(0.35);
+  }
 }
 
 .youbai-live-orb--querying .youbai-live-orb__halo,
@@ -1563,7 +1650,7 @@
   opacity: 0.88;
 }
 
-/* ===== 长按启动全局微光涟漪与边缘呼吸微光（pointer-events: none，不锁滚动） ===== */
+/* ===== 极细 1.5–2px 单色边缘微光一闪（严格仅珍珠白 #FFFFFF 与淡天蓝 #87D1E6，禁彩虹色） ===== */
 .youbai-live-launch-fx {
   position: fixed;
   top: 0;
@@ -1575,62 +1662,75 @@
   pointer-events: none;
 }
 
-.youbai-live-launch-fx__edge {
+.youbai-live-launch-fx__edge-sweep {
   position: absolute;
   inset: 0;
+  box-sizing: border-box;
   pointer-events: none;
+  /* 兜底：纯 2px 静态珍珠白/天蓝极细描边淡入淡出 */
   box-shadow:
-    inset 0 0 0 1px rgba(135, 209, 230, 0.28),
-    inset 0 0 42px rgba(135, 209, 230, 0.24),
-    inset 0 0 92px rgba(135, 209, 230, 0.14);
-  animation: youbaiLiveEdgeGlow 840ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    inset 0 0 0 1.75px rgba(135, 209, 230, 0.7),
+    inset 0 0 0 0.75px rgba(255, 255, 255, 0.85),
+    inset 0 0 10px rgba(135, 209, 230, 0.22);
+  animation: youbaiLiveEdgeSweepFallback 1000ms ease-out both;
   will-change: opacity;
 }
 
-@keyframes youbaiLiveEdgeGlow {
+@supports ((mask-composite: exclude) or (-webkit-mask-composite: xor)) {
+  .youbai-live-launch-fx__edge-sweep {
+    padding: 2px;
+    box-shadow: inset 0 0 10px rgba(135, 209, 230, 0.16);
+    background: conic-gradient(
+      from var(--youbai-edge-angle),
+      rgba(135, 209, 230, 0.1) 0deg,
+      rgba(135, 209, 230, 0.22) 110deg,
+      rgba(135, 209, 230, 0.88) 185deg,
+      rgba(255, 255, 255, 0.98) 215deg,
+      rgba(135, 209, 230, 0.86) 245deg,
+      rgba(135, 209, 230, 0.18) 315deg,
+      rgba(135, 209, 230, 0.1) 360deg
+    );
+    -webkit-mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    mask-composite: exclude;
+    animation: youbaiLiveEdgeSweep 1020ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+}
+
+@keyframes youbaiLiveEdgeSweep {
   0% {
+    --youbai-edge-angle: 180deg;
     opacity: 0;
   }
-  28% {
-    opacity: 1;
+  16% {
+    opacity: 0.95;
+  }
+  68% {
+    opacity: 0.82;
   }
   100% {
+    --youbai-edge-angle: 540deg;
     opacity: 0;
   }
 }
 
-.youbai-live-launch-fx__ripple {
-  position: absolute;
-  left: var(--youbai-origin-x, 50%);
-  top: var(--youbai-origin-y, calc(100% - 44px));
-  width: 68px;
-  height: 68px;
-  border-radius: 999px;
-  pointer-events: none;
-  background: radial-gradient(
-    circle,
-    rgba(135, 209, 230, 0.34) 0%,
-    rgba(135, 209, 230, 0.18) 46%,
-    rgba(135, 209, 230, 0.04) 68%,
-    rgba(135, 209, 230, 0) 76%
-  );
-  border: 1.5px solid rgba(135, 209, 230, 0.42);
-  transform: translate(-50%, -50%) scale(0.6);
-  animation: youbaiLiveRipple 780ms cubic-bezier(0.18, 0.88, 0.32, 1) both;
-  will-change: transform, opacity;
-}
-
-@keyframes youbaiLiveRipple {
+@keyframes youbaiLiveEdgeSweepFallback {
   0% {
-    opacity: 0.92;
-    transform: translate(-50%, -50%) scale(0.55);
+    opacity: 0;
   }
-  45% {
-    opacity: 0.46;
+  20% {
+    opacity: 0.9;
+  }
+  65% {
+    opacity: 0.72;
   }
   100% {
     opacity: 0;
-    transform: translate(-50%, -50%) scale(19);
   }
 }
 
@@ -1775,24 +1875,29 @@
   .youbai-drawer-orb-halo,
   .youbai-drawer-orb-spin,
   .youbai-live-header,
+  .youbai-live-orb,
   .youbai-live-orb__halo,
   .youbai-live-orb__img,
+  .youbai-live-orb__trail,
   .youbai-live-status-dot,
   .youbai-live-status-arc,
   .youbai-live-lead-dot,
   .youbai-live-lead-dot__halo,
   .youbai-live-lead-dot__core,
-  .youbai-live-launch-fx__edge,
-  .youbai-live-launch-fx__ripple {
+  .youbai-live-launch-fx__edge-sweep {
     animation: none !important;
     transform: none !important;
+    transition: opacity 120ms ease !important;
   }
+  .youbai-live-orb__trail,
   .youbai-live-launch-fx {
     display: none !important;
   }
+  .youbai-live-chrome,
   .youbai-live-capsule,
   .youbai-live-capsule-slot {
     transition: opacity 120ms ease !important;
+    transform: none !important;
   }
   .youbai-live-lead-dot {
     display: none !important;

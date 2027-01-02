@@ -85,6 +85,7 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
   const { rendered: sidebarScrimRendered, dataState: sidebarScrimState } = useOverlayPresence(sidebarOpen, 200)
   const [aiOpen, setAiOpen] = useState(false)
   const [aiLiveOpen, setAiLiveOpen] = useState(false)
+  const [aiLiveMounted, setAiLiveMounted] = useState(false)
   const [aiLiveOrigin, setAiLiveOrigin] = useState(null)
   const [aiLiveLaunchToken, setAiLiveLaunchToken] = useState(0)
   const [aiMounted, setAiMounted] = useState(false)
@@ -104,6 +105,7 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
 
   const openAiAssistant = useCallback((origin) => {
     setAiLiveOpen(false)
+    setAiLiveMounted(false)
     setAiOrigin(origin || null)
     setAiMounted(true)
     setAiOpen(true)
@@ -113,11 +115,16 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
     setAiOpen(false)
     setAiLiveOrigin(origin || null)
     setAiLiveLaunchToken((n) => n + 1)
+    setAiLiveMounted(true)
     setAiLiveOpen(true)
   }, [])
 
   const closeAiLive = useCallback(() => {
     setAiLiveOpen(false)
+  }, [])
+
+  const handleAiLiveExited = useCallback(() => {
+    setAiLiveMounted(false)
   }, [])
 
   const closeAiAssistant = useCallback(() => {
@@ -272,6 +279,7 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
       })
       setAiOpen(false)
       setAiLiveOpen(false)
+      setAiLiveMounted(false)
       return undefined
     }
     let cancelled = false
@@ -582,6 +590,7 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
             user={user}
             aiOpen={aiOpen}
             liveOpen={aiLiveOpen}
+            liveOrbDetached={aiLiveOpen || aiLiveMounted}
             onNavigate={handleNavigate}
             onMore={() => setSidebarOpen(true)}
             onOpenAi={openAiAssistant}
@@ -592,7 +601,7 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
         {!isPosView && (
           <AiAssistantFab onClick={openAiAssistant} hidden={aiOpen} />
         )}
-        {aiLiveOpen && (
+        {(aiLiveMounted || aiLiveOpen) && (
           <Suspense fallback={null}>
             <YoubaiLiveOverlay
               open={aiLiveOpen}
@@ -602,6 +611,7 @@ export default function Dashboard({ user, onLogout, onUserChange }) {
               serviceEnabled={Boolean(aiStatus.enabled)}
               onRemainingChange={(remainingToday) => setAiStatus((prev) => ({ ...prev, remainingToday }))}
               onClose={closeAiLive}
+              onExited={handleAiLiveExited}
             />
           </Suspense>
         )}

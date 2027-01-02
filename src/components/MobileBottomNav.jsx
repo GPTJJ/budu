@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   BarChart3,
   LayoutDashboard,
@@ -29,8 +29,11 @@ export default function MobileBottomNav({
   onLongPressAi,
   aiOpen = false,
   liveOpen = false,
+  liveOrbDetached = false,
 }) {
   const orbBtnRef = useRef(null)
+  const [pressing, setPressing] = useState(false)
+  const orbDetached = Boolean(liveOrbDetached || liveOpen)
   const pressRef = useRef({
     timerId: null,
     pointerId: null,
@@ -53,7 +56,12 @@ export default function MobileBottomNav({
     clearLongPressTimer()
     pressRef.current.pointerId = null
     pressRef.current.triggered = false
+    setPressing(false)
   }
+
+  useEffect(() => {
+    if (orbDetached) setPressing(false)
+  }, [orbDetached])
 
   useEffect(() => {
     const onWindowBlur = () => {
@@ -100,10 +108,11 @@ export default function MobileBottomNav({
   }
 
   const handleYoubaiPointerDown = (e) => {
-    if (!onLongPressAi) return
+    if (!onLongPressAi || orbDetached) return
     if (e.pointerType === 'mouse' && e.button !== 0) return
     // 在同步手势内预热 AudioContext，确保 450ms 后 iOS Safari 可轻柔播放启动双音 chime
     primeYoubaiLiveAudio()
+    setPressing(true)
     clearLongPressTimer()
     pressRef.current = {
       timerId: null,
@@ -116,6 +125,7 @@ export default function MobileBottomNav({
       pressRef.current.timerId = null
       pressRef.current.triggered = true
       suppressClickRef.current = true
+      setPressing(false)
       try {
         navigator.vibrate?.(15)
       } catch {
@@ -139,6 +149,7 @@ export default function MobileBottomNav({
     if (p.timerId == null) return
     if (Math.hypot(e.clientX - p.startX, e.clientY - p.startY) > LONG_PRESS_MOVE_CANCEL_PX) {
       clearLongPressTimer()
+      setPressing(false)
     }
   }
 
@@ -149,6 +160,7 @@ export default function MobileBottomNav({
     clearLongPressTimer()
     p.pointerId = null
     p.triggered = false
+    setPressing(false)
     if (wasTriggered) {
       if (suppressClickTimerRef.current != null) {
         window.clearTimeout(suppressClickTimerRef.current)
@@ -201,6 +213,8 @@ export default function MobileBottomNav({
           type="button"
           data-testid="mobile-bottom-nav-youbai"
           data-live-open={liveOpen ? 'true' : 'false'}
+          data-orb-detached={orbDetached ? 'true' : 'false'}
+          data-pressing={pressing ? 'true' : 'false'}
           aria-label={t('打开柚白')}
           title={t('打开柚白')}
           data-swipe-back-ignore="true"
@@ -212,7 +226,11 @@ export default function MobileBottomNav({
           onContextMenu={handleYoubaiContextMenu}
           onClick={handleOpenYoubai}
           className={`budu-no-callout youbai-fab-transition absolute left-1/2 top-1/2 z-[2] inline-flex h-[54px] w-[54px] min-h-[54px] min-w-[54px] -translate-x-1/2 -translate-y-[calc(50%+10px)] appearance-none select-none items-center justify-center rounded-full border-0 bg-transparent p-0 [-webkit-tap-highlight-color:transparent] ${
-            aiOpen ? 'scale-[0.86] opacity-60' : 'scale-100 opacity-100 active:scale-[0.92]'
+            aiOpen
+              ? 'scale-[0.86] opacity-60'
+              : pressing && !orbDetached
+                ? 'scale-[0.92] opacity-100'
+                : 'scale-100 opacity-100 active:scale-[0.92]'
           }`}
           style={{
             background: 'transparent',
@@ -226,28 +244,45 @@ export default function MobileBottomNav({
             WebkitBackdropFilter: 'none',
           }}
         >
-          <span
-            aria-hidden="true"
-            data-testid="mobile-youbai-orb-halo"
-            className="youbai-orb-halo pointer-events-none"
-            style={{ inset: '-6px' }}
-          />
-          <img
-            src={youbaiOrbImg}
-            alt=""
-            aria-hidden="true"
-            draggable={false}
-            className="youbai-orb-spin pointer-events-none relative h-[54px] w-[54px] select-none object-contain"
-            style={{
-              background: 'transparent',
-              border: 0,
-              outline: 'none',
-              boxShadow: 'none',
-              filter: 'none',
-              backdropFilter: 'none',
-              WebkitBackdropFilter: 'none',
-            }}
-          />
+          {orbDetached ? (
+            <span
+              aria-hidden="true"
+              data-testid="mobile-youbai-orb-socket"
+              className="youbai-orb-socket pointer-events-none"
+            />
+          ) : (
+            <>
+              <span
+                aria-hidden="true"
+                data-testid="mobile-youbai-orb-halo"
+                className="youbai-orb-halo pointer-events-none"
+                style={{ inset: '-6px' }}
+              />
+              {pressing && (
+                <span
+                  aria-hidden="true"
+                  className="youbai-orb-pressing pointer-events-none"
+                />
+              )}
+              <img
+                src={youbaiOrbImg}
+                alt=""
+                aria-hidden="true"
+                draggable={false}
+                className="youbai-orb-spin pointer-events-none relative h-[54px] w-[54px] select-none object-contain"
+                style={{
+                  background: 'transparent',
+                  border: 0,
+                  outline: 'none',
+                  outlineOffset: 0,
+                  boxShadow: 'none',
+                  filter: 'none',
+                  backdropFilter: 'none',
+                  WebkitBackdropFilter: 'none',
+                }}
+              />
+            </>
+          )}
         </button>
 
         {renderTab(NAV_ITEM_RIGHT)}

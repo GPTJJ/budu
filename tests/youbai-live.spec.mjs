@@ -56,7 +56,7 @@ async function pointerHold(page, locator, durationMs = 520, moveOffset = null) {
   }, { cx: x, cy: y })
 }
 
-test('390×844 单击打开原对话框、拖动取消、长按启动涟漪与音效、底层可点击滚动与 × 退出', async ({ page }) => {
+test('390×844 单球共享元素飞升、底栏浅凹空槽、极细单色边缘扫光、底层可点击滚动与落回恢复', async ({ page }) => {
   const pageErrors = []
   page.on('pageerror', (err) => pageErrors.push(err.message))
 
@@ -64,7 +64,12 @@ test('390×844 单击打开原对话框、拖动取消、长按启动涟漪与�
   await page.goto('/tests/youbai-live-harness.html')
 
   const youbaiBtn = page.getByTestId('mobile-bottom-nav-youbai')
+  const bottomOrbImg = youbaiBtn.locator('img')
   await expect(youbaiBtn).toBeVisible()
+  await expect(bottomOrbImg).toBeVisible()
+  await expect(page.getByTestId('mobile-youbai-orb-socket')).toHaveCount(0)
+
+  const initialBottomSrc = await bottomOrbImg.evaluate((el) => el.currentSrc)
 
   // 1. 单击保持打开原对话框
   await youbaiBtn.click()
@@ -73,21 +78,45 @@ test('390×844 单击打开原对话框、拖动取消、长按启动涟漪与�
   await page.getByTestId('mock-ai-drawer-close').click()
   await expect(page.getByTestId('mock-ai-drawer')).toHaveCount(0)
 
-  // 2. 按住后移动超过 10px（模拟滚动），不触发 Live 与音效
+  // 2. 按住后移动超过 10px（模拟滚动），不触发 Live、空槽或音效
   await pointerHold(page, youbaiBtn, 520, { dx: 0, dy: 24 })
   await expect(page.getByTestId('youbai-live-overlay')).toHaveCount(0)
+  await expect(bottomOrbImg).toBeVisible()
   const chimeBefore = await page.evaluate(() => window.__YOUBAI_TEST_STATE__.chimeCalls)
   expect(chimeBefore).toBe(0)
 
-  // 3. 正常长按 450ms 以上并松手，进入顶部 Live 并触发全局微光涟漪 + 启动音效 + 轻震动
+  // 3. 长按 450ms 以上：触发共享元素飞升、底栏留浅凹空槽、极细单色边缘微光与启动音效
   await pointerHold(page, youbaiBtn, 500)
   const overlay = page.getByTestId('youbai-live-overlay')
   await expect(overlay).toBeVisible()
   await expect(page.getByTestId('mock-ai-drawer')).toHaveCount(0)
-  await expect(page.getByTestId('youbai-live-status-pill')).toContainText('聆听中')
 
+  // 断言全场任意时刻仅 1 颗可见柚白球（底栏显示空槽，实体球隐藏）
+  await expect(page.getByTestId('mobile-youbai-orb-socket')).toBeVisible()
+  await expect(bottomOrbImg).toHaveCount(0)
+  const topOrbImg = page.getByTestId('youbai-live-orb-img')
+  await expect(topOrbImg).toBeVisible()
+  const orbMeta = await topOrbImg.evaluate((el) => {
+    const s = getComputedStyle(el)
+    return {
+      src: el.currentSrc,
+      outlineStyle: s.outlineStyle,
+      outlineWidth: s.outlineWidth,
+      borderTopWidth: s.borderTopWidth,
+      boxShadow: s.boxShadow,
+    }
+  })
+  expect(orbMeta.src).toBe(initialBottomSrc)
+  expect(orbMeta.outlineStyle).toBe('none')
+  expect(orbMeta.borderTopWidth).toBe('0px')
+  expect(orbMeta.boxShadow).toBe('none')
+
+  // 断言极细 1.5–2px 单色边缘微光挂载、无旧径向涟漪且 pointer-events: none
   const launchFx = page.getByTestId('youbai-live-launch-fx')
+  const edgeGlow = page.getByTestId('youbai-live-edge-glow')
   await expect(launchFx).toBeVisible()
+  await expect(edgeGlow).toBeVisible()
+  await expect(page.locator('.youbai-live-launch-fx__ripple')).toHaveCount(0)
   const fxPointerEvents = await launchFx.evaluate((el) => getComputedStyle(el).pointerEvents)
   expect(fxPointerEvents).toBe('none')
 
@@ -98,8 +127,9 @@ test('390×844 单击打开原对话框、拖动取消、长按启动涟漪与�
   expect(afterLaunch.vibrateCalls).toContain(15)
   expect(afterLaunch.chimeCalls).toBe(1)
 
-  // 涟漪自动消失不拦截点击
-  await page.waitForTimeout(950)
+  // 等待飞升完成与边缘微光自动卸载
+  await expect(page.getByTestId('youbai-live-status-pill')).toContainText('聆听中')
+  await page.waitForTimeout(1150)
   await expect(page.getByTestId('youbai-live-launch-fx')).toHaveCount(0)
 
   // 4. 验证底层页面未被锁滚动，仍可点击与滚动
@@ -118,9 +148,11 @@ test('390×844 单击打开原对话框、拖动取消、长按启动涟漪与�
   const scrollY = await page.evaluate(() => window.scrollY)
   expect(scrollY).toBeGreaterThan(100)
 
-  // 5. 点击 × 退出并释放麦克风
+  // 5. 点击 × 退出：先淡出内容并落回底栏空槽，完成后恢复底栏实体球、空槽消失
   await page.getByTestId('youbai-live-close').click()
-  await expect(overlay).toHaveCount(0)
+  await expect(overlay).toHaveCount(0, { timeout: 2000 })
+  await expect(page.getByTestId('mobile-youbai-orb-socket')).toHaveCount(0)
+  await expect(bottomOrbImg).toBeVisible()
   const stopCalls = await page.evaluate(() => window.__YOUBAI_TEST_STATE__.stopCalls)
   expect(stopCalls).toBe(1)
   expect(pageErrors).toEqual([])
@@ -133,8 +165,8 @@ test('390×844 无用户胶囊、固定单回复槽位紧贴状态签（无大�
   await pointerHold(page, page.getByTestId('mobile-bottom-nav-youbai'), 520)
   const overlay = page.getByTestId('youbai-live-overlay')
   await expect(overlay).toBeVisible()
+  await page.waitForTimeout(520)
 
-  // 第 1 轮：无用户问句胶囊，查询中保持干净留白
   await page.evaluate(() => {
     window.__YOUBAI_TEST_STATE__.nextTranscripts.push('今天官舍店营收怎么样？')
     window.__YOUBAI_EMIT_UTTERANCE__()
@@ -143,7 +175,6 @@ test('390×844 无用户胶囊、固定单回复槽位紧贴状态签（无大�
   await expect(page.locator('[data-testid="youbai-live-capsule"][data-role="user"]')).toHaveCount(0)
   await expect(page.getByTestId('youbai-live-capsule')).toHaveCount(0)
 
-  // 推送第 1 条回复（先短单行，验证领跑圆点颜色 #2C2220 + 磨砂淡海盐天蓝 + 原地多行过渡）
   await page.evaluate(() => {
     const req = window.__YOUBAI_TEST_STATE__.pendingStreamControllers[0]
     req.send('meta', { conversationId: 'conv-live-1', remainingToday: 29 })
@@ -175,7 +206,6 @@ test('390×844 无用户胶囊、固定单回复槽位紧贴状态签（无大�
   expect(singleStyle.radius).toBe('999px')
   expect(singleStyle.multiline).toBe('false')
 
-  // 原地变长成多行，节点引用未替换且圆角平滑切至 22px
   await page.evaluate(() => {
     const req = window.__YOUBAI_TEST_STATE__.pendingStreamControllers[0]
     req.send('delta', { text: '营收 12,800 元，较昨日同期增长约 14.5%，热销榜前三均为新品系列。' })
@@ -203,7 +233,6 @@ test('390×844 无用户胶囊、固定单回复槽位紧贴状态签（无大�
   })
   await expect(page.getByTestId('youbai-live-status-pill')).toContainText('聆听中')
 
-  // 第 2、3 轮回复：验证始终仅 1 条回复胶囊、复用 conversationId、且紧贴状态签底部（6-16px）
   for (let round = 2; round <= 3; round += 1) {
     await page.evaluate((r) => {
       window.__YOUBAI_TEST_STATE__.nextTranscripts.push(`追问第 ${r} 轮`)
@@ -238,12 +267,13 @@ test('390×844 无用户胶囊、固定单回复槽位紧贴状态签（无大�
   }
 })
 
-test('390×844 超长 12 行含「数据覆盖说明」回复限高不压底栏，点击可展开/收起全文', async ({ page }) => {
+test('390×844 超长 12 行含「数据覆盖说明」回复限高渐隐不压底栏，点击可展开/收起全文', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto('/tests/youbai-live-harness.html')
 
   await pointerHold(page, page.getByTestId('mobile-bottom-nav-youbai'), 520)
   await expect(page.getByTestId('youbai-live-overlay')).toBeVisible()
+  await page.waitForTimeout(520)
 
   await page.evaluate(() => {
     window.__YOUBAI_TEST_STATE__.nextTranscripts.push('给我完整经营汇总')
@@ -274,8 +304,6 @@ test('390×844 超长 12 行含「数据覆盖说明」回复限高不压底栏�
   await page.waitForTimeout(420)
   const capsule = page.getByTestId('youbai-live-capsule')
   await expect(capsule).toBeVisible()
-
-  // 收起态：隐藏「数据覆盖说明」、高度 <= 136px 且底部严格高于底栏顶部
   await expect(capsule).not.toContainText('数据覆盖说明')
   await expect(page.getByTestId('youbai-live-expand-toggle')).toContainText('展开全文')
 
@@ -293,7 +321,6 @@ test('390×844 超长 12 行含「数据覆盖说明」回复限高不压底栏�
   expect(collapsedMetrics.capBottom).toBeLessThan(collapsedMetrics.navTop)
   expect(collapsedMetrics.gapToNav).toBeGreaterThan(200)
 
-  // 点击展开全文：可见完整「数据覆盖说明」，且展开态仍不压底栏
   await capsule.click()
   await page.waitForTimeout(320)
   await expect(capsule).toHaveAttribute('data-expanded', 'true')
@@ -310,48 +337,20 @@ test('390×844 超长 12 行含「数据覆盖说明」回复限高不压底栏�
   })
   expect(expandedMetrics.capBottom).toBeLessThan(expandedMetrics.navTop)
 
-  // 再次点击收起
   await capsule.click()
   await page.waitForTimeout(320)
   await expect(capsule).toHaveAttribute('data-expanded', 'false')
   await expect(capsule).not.toContainText('数据覆盖说明')
 })
 
-test('390×844 顶部柚白球与底部导航栏一致且无 outline 杂边', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 })
-  await page.goto('/tests/youbai-live-harness.html')
-
-  await pointerHold(page, page.getByTestId('mobile-bottom-nav-youbai'), 520)
-  await expect(page.getByTestId('youbai-live-overlay')).toBeVisible()
-
-  const orbCompare = await page.evaluate(() => {
-    const topImg = document.querySelector('[data-testid="youbai-live-orb-img"]')
-    const bottomImg = document.querySelector('[data-testid="mobile-bottom-nav-youbai"] img')
-    const topStyle = topImg ? getComputedStyle(topImg) : null
-    return {
-      hasTopImg: Boolean(topImg),
-      sameSrc: Boolean(topImg && bottomImg && topImg.currentSrc === bottomImg.currentSrc),
-      outlineStyle: topStyle?.outlineStyle,
-      outlineWidth: topStyle?.outlineWidth,
-      borderTopWidth: topStyle?.borderTopWidth,
-      boxShadow: topStyle?.boxShadow,
-    }
-  })
-  expect(orbCompare.hasTopImg).toBe(true)
-  expect(orbCompare.sameSrc).toBe(true)
-  expect(orbCompare.outlineStyle).toBe('none')
-  expect(orbCompare.borderTopWidth).toBe('0px')
-  expect(orbCompare.boxShadow).toBe('none')
-})
-
-test('390×844 barge-in 立即 abort 上一条请求、60s 静音超时退出、reduced-motion 关闭涟漪与领跑圆点', async ({ page }) => {
-  // 1. barge-in 与静音退出
+test('390×844 barge-in 立即 abort 上一条请求、60s 静音退出落回恢复底栏球、reduced-motion 关闭位移与扫光', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto('/tests/youbai-live-harness.html')
 
   await pointerHold(page, page.getByTestId('mobile-bottom-nav-youbai'), 520)
   const overlay = page.getByTestId('youbai-live-overlay')
   await expect(overlay).toBeVisible()
+  await page.waitForTimeout(520)
 
   await page.evaluate(() => {
     window.__YOUBAI_TEST_STATE__.nextTranscripts.push('查一下本月排班')
@@ -372,25 +371,24 @@ test('390×844 barge-in 立即 abort 上一条请求、60s 静音超时退出、
   const aborted = await page.evaluate(() => window.__YOUBAI_TEST_STATE__.streamAborts[0]?.aborted)
   expect(aborted).toBe(true)
 
+  // 静音满 60 秒自动退出并落回底栏球
   await page.evaluate(() => {
     window.__YOUBAI_EMIT_IDLE_TIMEOUT__()
   })
-  await expect(overlay).toHaveCount(0)
+  await expect(overlay).toHaveCount(0, { timeout: 2000 })
+  await expect(page.getByTestId('mobile-youbai-orb-socket')).toHaveCount(0)
+  await expect(page.getByTestId('mobile-bottom-nav-youbai').locator('img')).toBeVisible()
   const stopCalls = await page.evaluate(() => window.__YOUBAI_TEST_STATE__.stopCalls)
   expect(stopCalls).toBe(1)
 
-  // 2. prefers-reduced-motion: reduce 关闭涟漪、呼吸与领跑圆点
+  // prefers-reduced-motion: reduce 关闭尾迹、边缘扫光、飞升位移与领跑圆点
   await page.emulateMedia({ reducedMotion: 'reduce' })
   await page.goto('/tests/youbai-live-harness.html')
   await pointerHold(page, page.getByTestId('mobile-bottom-nav-youbai'), 520)
   await expect(page.getByTestId('youbai-live-overlay')).toBeVisible()
   await expect(page.getByTestId('youbai-live-launch-fx')).toHaveCount(0)
-
-  const orbImgAnim = await page.evaluate(() => {
-    const img = document.querySelector('[data-testid="youbai-live-orb-img"]')
-    return img ? getComputedStyle(img).animationName : null
-  })
-  expect(orbImgAnim).toBe('none')
+  await expect(page.getByTestId('youbai-live-orb-trail')).toHaveCount(0)
+  await expect(page.getByTestId('youbai-live-orb')).toHaveAttribute('data-flight', 'docked')
 
   await page.evaluate(() => {
     window.__YOUBAI_TEST_STATE__.nextTranscripts.push('简洁模式测试')
