@@ -109,6 +109,30 @@ const ASCII_KEY_RE = /^[a-z0-9_-]+$/i
 const HAN_RE = /[\u4e00-\u9fff]/
 const UNKNOWN_STORE_NAME = '未知门店'
 const reverseStoreNameToKey = new WeakMap()
+const storeEntriesByMap = new WeakMap()
+const ALL_STORE_KEYWORDS = new Set(['all', '全部', '全部门店', '所有门店', '全门店', '全部店铺'])
+const STORE_CITY_PREFIX_RE = /^(?:北京市?|上海市?|广州市?|深圳市?|杭州市?|成都市?|南京市?|武汉市?|重庆市?|天津市?|苏州市?|西安市?)/
+const STORE_SUFFIX_RE = /(?:中心店|旗舰店|体验店|专卖店|形象店|概念店|总店|分店|门店|商店|中心|店)$/
+
+function normalizeStoreRawToken(raw) {
+  return String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s\u3000·•\-_—–−－()（）]+/g, '')
+}
+
+function normalizeStoreCoreToken(raw) {
+  let token = normalizeStoreRawToken(raw)
+  if (!token) return ''
+  const withoutCity = token.replace(STORE_CITY_PREFIX_RE, '')
+  if (withoutCity.length >= 2) token = withoutCity
+  for (let i = 0; i < 3; i += 1) {
+    const stripped = token.replace(STORE_SUFFIX_RE, '')
+    if (stripped === token || stripped.length < 2) break
+    token = stripped
+  }
+  return token
+}
 
 function registerStoreAlias(map, alias, name) {
   const cleanAlias = String(alias ?? '').trim()
@@ -125,15 +149,54 @@ function registerCanonicalName(reverseMap, name, canonicalKey) {
   reverseMap.set(cleanName.toLowerCase(), cleanKey)
 }
 
+function upsertStoreEntry(entryMap, { key, name, aliases = [] }) {
+  const cleanKey = String(key ?? '').trim()
+  const cleanName = String(name ?? '').trim()
+  if (!cleanKey || !cleanName) return
+  const existing = entryMap.get(cleanKey)
+  if (existing) {
+    existing.name = cleanName
+    existing.fullNorm = normalizeStoreRawToken(cleanName)
+    existing.coreNorm = normalizeStoreCoreToken(cleanName)
+    existing.aliases.add(cleanKey)
+    existing.aliases.add(cleanKey.toLowerCase())
+    for (const a of aliases) {
+      const ca = String(a ?? '').trim()
+      if (ca) {
+        existing.aliases.add(ca)
+        existing.aliases.add(ca.toLowerCase())
+      }
+    }
+    return
+  }
+  const aliasSet = new Set([cleanKey, cleanKey.toLowerCase()])
+  for (const a of aliases) {
+    const ca = String(a ?? '').trim()
+    if (ca) {
+      aliasSet.add(ca)
+      aliasSet.add(ca.toLowerCase())
+    }
+  }
+  entryMap.set(cleanKey, {
+    key: cleanKey,
+    name: cleanName,
+    fullNorm: normalizeStoreRawToken(cleanName),
+    coreNorm: normalizeStoreCoreToken(cleanName),
+    aliases: aliasSet,
+  })
+}
+
 export async function loadStoreDisplayNameMap(db = prisma) {
   const map = new Map()
   const reverse = new Map()
+  const entryMap = new Map()
   for (const s of FIXED_STORES) {
     const key = String(s?.key || '').trim()
     const name = String(s?.name || '').trim()
     if (key && name) {
       registerStoreAlias(map, key, name)
       registerCanonicalName(reverse, name, key)
+      upsertStoreEntry(entryMap, { key, name, aliases: [key] })
     }
   }
   if (db?.store?.findMany) {
@@ -148,6 +211,11 @@ export async function loadStoreDisplayNameMap(db = prisma) {
         registerStoreAlias(map, row?.code, name)
         if (canonicalKey) {
           registerCanonicalName(reverse, name, canonicalKey)
+          upsertStoreEntry(entryMap, {
+            key: canonicalKey,
+            name,
+            aliases: [row?.key, row?.id, row?.code],
+          })
         }
       }
     } catch {
@@ -155,6 +223,7 @@ export async function loadStoreDisplayNameMap(db = prisma) {
     }
   }
   reverseStoreNameToKey.set(map, reverse)
+  storeEntriesByMap.set(map, [...entryMap.values()])
   return map
 }
 
@@ -199,20 +268,221 @@ export function resolveStoreDisplayName(rawKey, storeNameMap, fallbackName = '',
   return UNKNOWN_STORE_NAME
 }
 
-function resolveStoreFilterParam(rawStore, storeNameMap) {
+function listAvailableStoreNames(storeNameMap, allowedStores = null) {
+  const entries = storeNameMap instanceof Map ? (storeEntriesByMap.get(storeNameMap) || []) : []
+  const allowedSet = Array.isArray(allowedStores) && allowedStores.length > 0
+    ? new Set(allowedStores.map((k) => String(k || '').trim()).filter(Boolean))
+    : null
+  const names = []
+  const seen = new Set()
+  for (const entry of entries) {
+    if (allowedSet && !allowedSet.has(entry.key)) continue
+    if (!seen.has(entry.name)) {
+      seen.add(entry.name)
+      names.push(entry.name)
+    }
+  }
+  return names
+}
+
+function buildStoreResolveError(resolved, { label = '门店', allowedStores = null, storeNameMap = null } = {}) {
+  const availableStores = listAvailableStoreNames(storeNameMap, allowedStores)
+  if (resolved.errorCode === 'STORE_AMBIGUOUS') {
+    const allowedSet = Array.isArray(allowedStores) && allowedStores.length > 0
+      ? new Set(allowedStores.map((k) => String(k || '').trim()).filter(Boolean))
+      : null
+    const visibleCandidates = resolved.ambiguousMatches
+      .filter((m) => (!allowedSet || allowedSet.has(m.key)))
+      .map((m) => m.name)
+    const candidateNames = visibleCandidates.length > 0 ? visibleCandidates : availableStores
+    return {
+      ok: false,
+      status: 400,
+      code: 'STORE_AMBIGUOUS',
+      error: `${label}「${resolved.unresolvedTokens.join('、')}」匹配到多家门店，请确认具体门店${candidateNames.length > 0 ? `：${candidateNames.join('、')}` : ''}`,
+      availableStores: candidateNames,
+    }
+  }
+  return {
+    ok: false,
+    status: 400,
+    code: 'STORE_NOT_FOUND',
+    error: `未找到${label}「${resolved.unresolvedTokens.join('、')}」，请改用以下门店名称之一重试${availableStores.length > 0 ? `：${availableStores.join('、')}` : ''}`,
+    availableStores,
+  }
+}
+
+/**
+ * 统一门店筛选解析（供全部 AI 查询工具复用）：
+ * - 支持英文 key / id / code、中文全称、以及去「北京」前缀和末尾「店 / 中心店 / 中心」后的唯一核心词匹配；
+ * - 遇到歧义或未命中绝不静默透传成无效字符串去查 DB 制造假 0 条，而是返回结构化错误。
+ */
+export function resolveStoreFilterDetailed(rawStore, storeNameMap) {
   const cleaned = cleanOptionalStore(rawStore)
-  if (!cleaned) return ''
+  const availableStores = listAvailableStoreNames(storeNameMap)
+  if (!cleaned) {
+    return {
+      ok: true,
+      value: '',
+      keys: [],
+      errorCode: '',
+      error: '',
+      unresolvedTokens: [],
+      ambiguousMatches: [],
+      availableStores,
+    }
+  }
+  const normalizedWhole = normalizeStoreRawToken(cleaned)
+  if (ALL_STORE_KEYWORDS.has(cleaned.toLowerCase()) || ALL_STORE_KEYWORDS.has(normalizedWhole)) {
+    return {
+      ok: true,
+      value: '',
+      keys: [],
+      errorCode: '',
+      error: '',
+      unresolvedTokens: [],
+      ambiguousMatches: [],
+      availableStores,
+    }
+  }
+
   const reverse = storeNameMap instanceof Map ? reverseStoreNameToKey.get(storeNameMap) : null
-  if (!reverse) return cleaned
-  return cleaned
-    .split(',')
-    .map((part) => {
-      const token = part.trim()
-      if (!token) return ''
-      return reverse.get(token) || reverse.get(token.toLowerCase()) || token
-    })
-    .filter(Boolean)
-    .join(',')
+  const entries = storeNameMap instanceof Map ? (storeEntriesByMap.get(storeNameMap) || []) : []
+  const tokens = cleaned.split(/[,，、]+/).map((part) => part.trim()).filter(Boolean)
+  if (tokens.length === 0) {
+    return {
+      ok: true,
+      value: '',
+      keys: [],
+      errorCode: '',
+      error: '',
+      unresolvedTokens: [],
+      ambiguousMatches: [],
+      availableStores,
+    }
+  }
+
+  const resolvedKeys = []
+  const seenKeys = new Set()
+  const addKey = (key) => {
+    const k = String(key || '').trim()
+    if (!k || seenKeys.has(k)) return
+    seenKeys.add(k)
+    resolvedKeys.push(k)
+  }
+
+  for (const token of tokens) {
+    const lowerToken = token.toLowerCase()
+    const fullNorm = normalizeStoreRawToken(token)
+    const coreNorm = normalizeStoreCoreToken(token)
+
+    // 1. 精确命中 alias (key / id / code) 或完整中文名
+    const exactAlias = entries.filter((e) => e.aliases.has(token) || e.aliases.has(lowerToken) || e.name === token || e.name.toLowerCase() === lowerToken)
+    if (exactAlias.length === 1) {
+      addKey(exactAlias[0].key)
+      continue
+    }
+    if (reverse) {
+      const revHit = reverse.get(token) || reverse.get(lowerToken)
+      if (revHit) {
+        addKey(revHit)
+        continue
+      }
+    }
+
+    // 2. 归一化全称精确匹配
+    if (fullNorm) {
+      const fullNormHits = entries.filter((e) => e.fullNorm === fullNorm)
+      if (fullNormHits.length === 1) {
+        addKey(fullNormHits[0].key)
+        continue
+      }
+      if (fullNormHits.length > 1) {
+        const res = {
+          ok: false,
+          value: '',
+          keys: [],
+          errorCode: 'STORE_AMBIGUOUS',
+          unresolvedTokens: [token],
+          ambiguousMatches: fullNormHits.map((e) => ({ key: e.key, name: e.name })),
+          availableStores,
+        }
+        return { ...res, error: buildStoreResolveError(res, { storeNameMap }).error }
+      }
+    }
+
+    // 3. 核心词精确匹配（去「北京」前缀与末尾「店 / 中心店 / 中心」）
+    if (coreNorm.length >= 2) {
+      const coreHits = entries.filter((e) => e.coreNorm === coreNorm)
+      if (coreHits.length === 1) {
+        addKey(coreHits[0].key)
+        continue
+      }
+      if (coreHits.length > 1) {
+        const res = {
+          ok: false,
+          value: '',
+          keys: [],
+          errorCode: 'STORE_AMBIGUOUS',
+          unresolvedTokens: [token],
+          ambiguousMatches: coreHits.map((e) => ({ key: e.key, name: e.name })),
+          availableStores,
+        }
+        return { ...res, error: buildStoreResolveError(res, { storeNameMap }).error }
+      }
+
+      // 4. 核心词/全称模糊包含匹配（唯一才命中，多家报歧义）
+      const fuzzyHits = entries.filter((e) => (
+        e.fullNorm.includes(coreNorm)
+        || e.coreNorm.includes(coreNorm)
+        || (e.coreNorm.length >= 2 && coreNorm.includes(e.coreNorm))
+      ))
+      if (fuzzyHits.length === 1) {
+        addKey(fuzzyHits[0].key)
+        continue
+      }
+      if (fuzzyHits.length > 1) {
+        const res = {
+          ok: false,
+          value: '',
+          keys: [],
+          errorCode: 'STORE_AMBIGUOUS',
+          unresolvedTokens: [token],
+          ambiguousMatches: fuzzyHits.map((e) => ({ key: e.key, name: e.name })),
+          availableStores,
+        }
+        return { ...res, error: buildStoreResolveError(res, { storeNameMap }).error }
+      }
+    }
+
+    // 5. 未命中：严禁静默透传无效 token 查出假 0 条
+    const res = {
+      ok: false,
+      value: '',
+      keys: [],
+      errorCode: 'STORE_NOT_FOUND',
+      unresolvedTokens: [token],
+      ambiguousMatches: [],
+      availableStores,
+    }
+    return { ...res, error: buildStoreResolveError(res, { storeNameMap }).error }
+  }
+
+  return {
+    ok: true,
+    value: resolvedKeys.join(','),
+    keys: resolvedKeys,
+    errorCode: '',
+    error: '',
+    unresolvedTokens: [],
+    ambiguousMatches: [],
+    availableStores,
+  }
+}
+
+export function resolveStoreFilterParam(rawStore, storeNameMap) {
+  const res = resolveStoreFilterDetailed(rawStore, storeNameMap)
+  return res.ok ? res.value : ''
 }
 
 function round2(value) {
@@ -527,17 +797,19 @@ export const AI_TOOL_DEFINITIONS = Object.freeze([
     type: 'function',
     function: {
       name: 'get_store_transfers',
-      description: '查询真实门店库存调拨记录（来自 TransferRequest，含调出/调入中文门店名、状态、货品明细与数量汇总）。支持按门店（中文名或 key）、日期区间（默认本月）、方向（all/in/out）、状态和关键词筛选（权限由服务端实时校验，请直接调用）。',
+      description: '查询真实门店库存调拨记录（来自 TransferRequest，含调出/调入中文门店名、状态、货品明细与数量汇总）。支持按门店（简称如「官舍/通盈/西单」、中文全称或 key）、可选调出/调入门店（fromStore / toStore）、日期区间（默认本月）、方向（all/in/out）、状态和关键词筛选（权限由服务端实时校验，请直接调用）。',
       parameters: {
         type: 'object',
         properties: {
-          store: { type: 'string', description: '可选，门店中文名或 key（留空查权限内全部门店）' },
+          store: { type: 'string', description: '可选，门店简称、中文全称或 key（如「官舍」「通盈店」「北京西单店」；留空查权限内全部门店）' },
+          fromStore: { type: 'string', description: '可选，调出门店简称、中文全称或 key（如「官舍」「官舍店」「北京官舍店」）' },
+          toStore: { type: 'string', description: '可选，调入门店简称、中文全称或 key（如「通盈」「通盈店」「北京通盈中心店」）' },
           from: { type: 'string', description: '可选，开始日期 YYYY-MM-DD，默认北京时间本月 1 日' },
           to: { type: 'string', description: '可选，结束日期 YYYY-MM-DD，默认北京时间今日，最长 180 天' },
           direction: {
             type: 'string',
             enum: ['all', 'in', 'out'],
-            description: '可选，调拨方向：all（全部，默认）/ in（调入）/ out（调出）',
+            description: '可选，调拨方向（配合 store 使用）：all（全部，默认）/ in（调入）/ out（调出）',
           },
           status: {
             type: 'string',
@@ -1146,7 +1418,9 @@ export function createAiToolRegistry({
       const to = cleanOptionalDate(args.to, from || today)
       if (!from || !to) return { ok: false, status: 400, error: '日期格式应为 YYYY-MM-DD' }
       const storeNameMap = await loadStoreDisplayNameMap(db)
-      const store = resolveStoreFilterParam(args.store, storeNameMap)
+      const storeResolved = resolveStoreFilterDetailed(args.store, storeNameMap)
+      if (!storeResolved.ok) return buildStoreResolveError(storeResolved, { label: '门店', storeNameMap })
+      const store = storeResolved.value
       const compare = ['none', 'previous', 'year'].includes(args.compare) ? args.compare : 'none'
       const includeTrend = args.includeTrend === true
       const includeProfit = args.includeProfit === true
@@ -1439,7 +1713,9 @@ export function createAiToolRegistry({
       const date = cleanOptionalDate(args.date, today)
       if (!date) return { ok: false, status: 400, error: '日期格式应为 YYYY-MM-DD' }
       const storeNameMap = await loadStoreDisplayNameMap(db)
-      const storeKey = resolveStoreFilterParam(args.storeKey, storeNameMap)
+      const storeResolved = resolveStoreFilterDetailed(args.storeKey, storeNameMap)
+      if (!storeResolved.ok) return buildStoreResolveError(storeResolved, { label: '门店', storeNameMap })
+      const storeKey = storeResolved.value
       const candyOnly = args.candyOnly === true
       const includeStockLedger = args.includeStockLedger === true
       const includeCatalogHealth = args.includeCatalogHealth === true
@@ -1580,7 +1856,9 @@ export function createAiToolRegistry({
 
     async get_pending_approvals_and_alerts(user, args = {}, context = null) {
       const storeNameMap = await loadStoreDisplayNameMap(db)
-      const store = resolveStoreFilterParam(args.store, storeNameMap)
+      const storeResolved = resolveStoreFilterDetailed(args.store, storeNameMap)
+      if (!storeResolved.ok) return buildStoreResolveError(storeResolved, { label: '门店', storeNameMap })
+      const store = storeResolved.value
       const approvalScope = args.approvalScope === 'all' ? 'all' : 'todo'
       const approvalStatus = ['pending', 'approved', 'rejected', 'all'].includes(args.approvalStatus)
         ? args.approvalStatus
@@ -1757,7 +2035,9 @@ export function createAiToolRegistry({
       const to = cleanOptionalDate(args.to, today)
       if (!from || !to) return { ok: false, status: 400, error: '日期格式应为 YYYY-MM-DD' }
       const storeNameMap = await loadStoreDisplayNameMap(db)
-      const store = resolveStoreFilterParam(args.store, storeNameMap)
+      const storeResolved = resolveStoreFilterDetailed(args.store, storeNameMap)
+      if (!storeResolved.ok) return buildStoreResolveError(storeResolved, { label: '门店', storeNameMap })
+      const store = storeResolved.value
       const sort = ['productRevenue', 'salesQuantity', 'salesCents'].includes(args.sort)
         ? args.sort
         : 'productRevenue'
@@ -1825,7 +2105,9 @@ export function createAiToolRegistry({
       const to = weekStart ? '' : cleanOptionalDate(args.to, from || today)
       if (!weekStart && (!from || !to)) return { ok: false, status: 400, error: '日期格式应为 YYYY-MM-DD' }
       const storeNameMap = await loadStoreDisplayNameMap(db)
-      const store = resolveStoreFilterParam(args.store, storeNameMap)
+      const storeResolved = resolveStoreFilterDetailed(args.store, storeNameMap)
+      if (!storeResolved.ok) return buildStoreResolveError(storeResolved, { label: '门店', storeNameMap })
+      const store = storeResolved.value
       const staffName = String(args.staffName ?? '').trim().slice(0, 30)
       const includeActual = args.includeActualAttendanceSummary === true
 
@@ -1911,10 +2193,18 @@ export function createAiToolRegistry({
       }
       const storeNameMap = await loadStoreDisplayNameMap(db)
       const canAllStores = hasReportAllStores(user)
-      const requestedStore = resolveStoreFilterParam(args.store, storeNameMap)
       const allowedStores = Array.isArray(user?.storeKeys)
         ? user.storeKeys.map((k) => String(k || '').trim()).filter(Boolean)
         : []
+      const storeResolved = resolveStoreFilterDetailed(args.store, storeNameMap)
+      if (!storeResolved.ok) {
+        return buildStoreResolveError(storeResolved, {
+          label: '门店',
+          allowedStores: canAllStores ? null : allowedStores,
+          storeNameMap,
+        })
+      }
+      const requestedStore = storeResolved.value
       const allowedSet = new Set(allowedStores)
       if (!canAllStores) {
         if (allowedStores.length === 0) {
@@ -2715,7 +3005,9 @@ export function createAiToolRegistry({
 
     async get_sweet_card_and_service_queue(user, args = {}, context = null) {
       const storeNameMap = await loadStoreDisplayNameMap(db)
-      const store = resolveStoreFilterParam(args.store, storeNameMap)
+      const storeResolved = resolveStoreFilterDetailed(args.store, storeNameMap)
+      if (!storeResolved.ok) return buildStoreResolveError(storeResolved, { label: '门店', storeNameMap })
+      const store = storeResolved.value
       const includeSweetCard = args.includeSweetCard !== false
       const includeBatches = args.includeBatches === true
       const includePolicies = args.includePolicies === true
@@ -2992,7 +3284,6 @@ export function createAiToolRegistry({
       }
 
       const storeNameMap = await loadStoreDisplayNameMap(db)
-      const requestedStore = resolveStoreFilterParam(args.store, storeNameMap)
       const canAll = user.role === 'developer'
         || user.permissions?.inventoryTransferAll === true
         || (hasInventoryTransferAll(user) && hasReportAllStores(user))
@@ -3000,12 +3291,42 @@ export function createAiToolRegistry({
         ? user.storeKeys.map((k) => String(k || '').trim()).filter(Boolean)
         : []
       const allowedSet = new Set(allowedStores)
+      const scopedAllowed = canAll ? null : allowedStores
+
+      const storeResolved = resolveStoreFilterDetailed(args.store, storeNameMap)
+      if (!storeResolved.ok) {
+        return buildStoreResolveError(storeResolved, { label: '门店', allowedStores: scopedAllowed, storeNameMap })
+      }
+      const fromStoreResolved = resolveStoreFilterDetailed(args.fromStore, storeNameMap)
+      if (!fromStoreResolved.ok) {
+        return buildStoreResolveError(fromStoreResolved, { label: '调出门店', allowedStores: scopedAllowed, storeNameMap })
+      }
+      const toStoreResolved = resolveStoreFilterDetailed(args.toStore, storeNameMap)
+      if (!toStoreResolved.ok) {
+        return buildStoreResolveError(toStoreResolved, { label: '调入门店', allowedStores: scopedAllowed, storeNameMap })
+      }
+
+      const storeKeys = storeResolved.keys
+      const fromStoreKeys = fromStoreResolved.keys
+      const toStoreKeys = toStoreResolved.keys
+      const hasAnyStoreFilter = storeKeys.length > 0 || fromStoreKeys.length > 0 || toStoreKeys.length > 0
+
       if (!canAll) {
         if (allowedStores.length === 0) {
           return { ok: false, status: 403, error: '当前账号未绑定可查看门店，无权查询调拨记录' }
         }
-        if (requestedStore && !allowedSet.has(requestedStore)) {
+        if (storeKeys.length > 0 && storeKeys.some((k) => !allowedSet.has(k))) {
           return { ok: false, status: 403, error: '无权查看所选门店调拨记录' }
+        }
+        if (fromStoreKeys.length > 0 && toStoreKeys.length > 0) {
+          const touchesAllowed = fromStoreKeys.some((k) => allowedSet.has(k)) || toStoreKeys.some((k) => allowedSet.has(k))
+          if (!touchesAllowed) {
+            return { ok: false, status: 403, error: '无权查看所选门店调拨记录' }
+          }
+        } else if (fromStoreKeys.length > 0 && fromStoreKeys.some((k) => !allowedSet.has(k))) {
+          return { ok: false, status: 403, error: '无权查看所选调出门店记录' }
+        } else if (toStoreKeys.length > 0 && toStoreKeys.some((k) => !allowedSet.has(k))) {
+          return { ok: false, status: 403, error: '无权查看所选调入门店记录' }
         }
       }
 
@@ -3022,6 +3343,7 @@ export function createAiToolRegistry({
       const statusFilter = ['pending', 'shipped', 'received', 'withdrawn'].includes(args.status) ? args.status : ''
       const search = String(args.search ?? '').trim().slice(0, 50).toLowerCase()
 
+      const matchStoreField = (keys) => (keys.length === 1 ? keys[0] : { in: keys })
       const where = {
         deletedAt: null,
         purpose: 'REAL',
@@ -3032,11 +3354,25 @@ export function createAiToolRegistry({
       }
       if (statusFilter) where.status = statusFilter
       else where.status = { not: 'draft' }
-      if (requestedStore) {
-        if (direction === 'in') where.toStoreKey = requestedStore
-        else if (direction === 'out') where.fromStoreKey = requestedStore
-        else where.OR = [{ fromStoreKey: requestedStore }, { toStoreKey: requestedStore }]
-      } else if (!canAll) {
+
+      if (fromStoreKeys.length > 0) where.fromStoreKey = matchStoreField(fromStoreKeys)
+      if (toStoreKeys.length > 0) where.toStoreKey = matchStoreField(toStoreKeys)
+
+      if (storeKeys.length > 0) {
+        const matcher = matchStoreField(storeKeys)
+        if (fromStoreKeys.length === 0 && toStoreKeys.length === 0) {
+          if (direction === 'in') where.toStoreKey = matcher
+          else if (direction === 'out') where.fromStoreKey = matcher
+          else where.OR = [{ fromStoreKey: matcher }, { toStoreKey: matcher }]
+        } else {
+          const storeCond = direction === 'in'
+            ? { toStoreKey: matcher }
+            : direction === 'out'
+              ? { fromStoreKey: matcher }
+              : { OR: [{ fromStoreKey: matcher }, { toStoreKey: matcher }] }
+          where.AND = [...(Array.isArray(where.AND) ? where.AND : []), storeCond]
+        }
+      } else if (!hasAnyStoreFilter && !canAll) {
         if (direction === 'in') where.toStoreKey = { in: allowedStores }
         else if (direction === 'out') where.fromStoreKey = { in: allowedStores }
         else where.OR = [{ fromStoreKey: { in: allowedStores } }, { toStoreKey: { in: allowedStores } }]
@@ -3232,11 +3568,18 @@ export function createAiToolRegistry({
         })
       }
 
+      const resolveDisplayNames = (keys) => keys.map((k) => resolveStoreDisplayName(k, storeNameMap)).filter(Boolean)
+
       return {
         ok: true,
         ...(exportDatasetId ? { exportDatasetId } : {}),
         range: { from, to },
         direction,
+        filters: {
+          ...(storeKeys.length > 0 ? { store: resolveDisplayNames(storeKeys).join('、') } : {}),
+          ...(fromStoreKeys.length > 0 ? { fromStore: resolveDisplayNames(fromStoreKeys).join('、') } : {}),
+          ...(toStoreKeys.length > 0 ? { toStore: resolveDisplayNames(toStoreKeys).join('、') } : {}),
+        },
         summary: {
           totalCount: rows.length,
           byStatus,
